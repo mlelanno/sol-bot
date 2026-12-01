@@ -10,5 +10,7 @@ __pycache__/
 # Logs et état dynamique de paper trading
 logs/
 data/active_positions.json
+data/paper_ledger.json
+data/paper_ledger.json.tmp
 # Décommente la ligne ci-dessous si tu veux garder ta liste de 1898 wallets privée :
 # data/smart_wallets.json

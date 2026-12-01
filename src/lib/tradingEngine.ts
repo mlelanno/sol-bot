@@ -1,0 +1,876 @@
+export interface TraderConfig {
+  botPaused: boolean;
+  initialCapitalSol: number;
+  maxPositionPct: number; // Tier S max allocation (default 10%)
+  reserveFloorPct: number; // Locked treasury reserve (default 50%)
+  maxOpenPositions: number; // Max simultaneous positions (default 4)
+  dailyKillSwitchPct: number; // Default -30%
+  maxTokenAgeMinutes: number; // Default 10 min ultra-early trenches
+  minScore: number; // Default 60
+  tp1Multiple: number; // Default 2.0x
+  tp1SellPct: number; // Default 50%
+  tp2TargetMcUsd: number; // Default $60,000+ runner target
+  botSlMinPct: number; // Default -15%
+  botSlMaxPct: number; // Default -40%
+  timeStopMinutes: number; // Default 8 min
+  useTrailingStop: false; // Explicitly disabled per trader profile
+  ollamaUrl: string;
+  ollamaModel: string;
+}
+
+export const DEFAULT_TRADER_CONFIG: TraderConfig = {
+  botPaused: false,
+  initialCapitalSol: 2.0,
+  maxPositionPct: 10,
+  reserveFloorPct: 50,
+  maxOpenPositions: 4,
+  dailyKillSwitchPct: -30,
+  maxTokenAgeMinutes: 10,
+  minScore: 60,
+  tp1Multiple: 2.0,
+  tp1SellPct: 50,
+  tp2TargetMcUsd: 60000,
+  botSlMinPct: -15,
+  botSlMaxPct: -40,
+  timeStopMinutes: 8,
+  useTrailingStop: false,
+  ollamaUrl: 'http://localhost:11434/api/generate',
+  ollamaModel: 'qwen3.5:9b',
+};
+
+export interface KolSignal {
+  wallet: string;
+  name: string;
+  solSpent: number;
+  fromJ7Tracker?: boolean;
+}
+
+export interface TwitterPulse {
+  mentions5m: number;
+  smartFollowers: number;
+  caPosted: boolean;
+  catalystSummary: string;
+  hasOfficialX?: boolean;
+  xUrl?: string;
+  boostsActive?: number;
+  uniqueTraders5m?: number;
+}
+
+export interface TrenchToken {
+  mint: string;
+  ticker: string;
+  name: string;
+  launchpad: 'pump.fun' | 'raydium' | 'other';
+  dexId?: string;
+  poolAddress?: string;
+  dexUrl?: string;
+  ageMinutes: number;
+  priceUsd: number;
+  marketCapUsd: number;
+  liquidityUsd: number;
+  volume5mUsd: number;
+  buys5m: number;
+  sells5m: number;
+  top10HoldersPct: number;
+  bundledWallets: number;
+  mintAuthorityActive: boolean;
+  freezeAuthorityActive: boolean;
+  narrativeScore: number; // 0-45
+  kolSignals: KolSignal[];
+  twitterPulse?: TwitterPulse;
+  agentScore: number; // 0-100
+  discoveredAt: number; // epoch ms
+  isLive?: boolean;
+  rugChecked?: boolean;
+}
+
+export interface ActivePosition {
+  mint: string;
+  ticker: string;
+  name: string;
+  entryPriceUsd: number;
+  currentPriceUsd: number;
+  entryMcUsd: number;
+  currentMcUsd: number;
+  investedSol: number;
+  remainingSol: number;
+  pnlPct: number;
+  tp1Hit: boolean;
+  botStopLossPct: number;
+  score: number;
+  kols: string[];
+  openedAt: number; // epoch ms
+  exitPlan: string;
+}
+
+export interface TradeRecord {
+  id: string;
+  timestamp: string;
+  action: 'BUY' | 'SELL';
+  mint: string;
+  ticker: string;
+  priceUsd: number;
+  mcUsd: number;
+  amountSol: number;
+  pnlSol: number;
+  pnlPct: number;
+  feesSol: number;
+  reason: string;
+  kols: string[];
+}
+
+export interface WalletTradeSample {
+  mint: string;
+  ticker: string;
+  buySol: number;
+  sellSol: number;
+  holdSeconds: number;
+  isRug: boolean;
+  timestamp: string;
+}
+
+export interface WalletAnalysis {
+  address: string;
+  label: string;
+  source: 'live-rpc' | 'local-index';
+  totalTrades: number;
+  winratePct: number;
+  realizedPnlSol: number;
+  medianHoldSeconds: number;
+  avgBuySol: number;
+  rugRatePct: number;
+  copyabilityScore: number;
+  verdict: 'TIER_1_COPIABLE' | 'WATCHLIST' | 'FARMER';
+  verdictReason: string;
+  recentTrades: WalletTradeSample[];
+}
+
+export type ConvictionTier = 'TIER_S' | 'TIER_A' | 'TIER_B' | 'REJECTED';
+
+export interface CapitalHierarchy {
+  totalSol: number;
+  reserveFloorPct: number;
+  reserveSol: number;
+  trenchPoolSol: number;
+  lockedSol: number;
+  deployableSol: number;
+  tierSSol: number;
+  tierASol: number;
+  tierBSol: number;
+  maxOpenPositions: number;
+}
+
+export function computeCapitalHierarchy(
+  metrics: Pick<PortfolioMetrics, 'solBalance' | 'availableSol' | 'lockedSol'>,
+  config: Pick<TraderConfig, 'maxPositionPct' | 'reserveFloorPct' | 'maxOpenPositions'>
+): CapitalHierarchy {
+  const totalSol = Math.max(0, metrics.solBalance);
+  const reserveFloorPct = Math.min(80, Math.max(10, config.reserveFloorPct ?? 50));
+  const reserveSol = Number((totalSol * (reserveFloorPct / 100)).toFixed(4));
+  const trenchPoolSol = Number(Math.max(0, totalSol - reserveSol).toFixed(4));
+  const deployableSol = Number(Math.max(0, metrics.availableSol - reserveSol).toFixed(4));
+
+  const tierSPct = Math.min(10, Math.max(2, config.maxPositionPct));
+  const tierAPct = Math.max(2, Number((tierSPct * 0.6).toFixed(1)));
+  const tierBPct = Math.max(1, Number((tierSPct * 0.3).toFixed(1)));
+
+  return {
+    totalSol: Number(totalSol.toFixed(4)),
+    reserveFloorPct,
+    reserveSol,
+    trenchPoolSol,
+    lockedSol: Number((metrics.lockedSol ?? 0).toFixed(4)),
+    deployableSol,
+    tierSSol: Number((totalSol * (tierSPct / 100)).toFixed(4)),
+    tierASol: Number((totalSol * (tierAPct / 100)).toFixed(4)),
+    tierBSol: Number((totalSol * (tierBPct / 100)).toFixed(4)),
+    maxOpenPositions: Math.max(1, config.maxOpenPositions ?? 4),
+  };
+}
+
+export function classifyConvictionTier(
+  token: TrenchToken,
+  config: TraderConfig,
+  effectiveNarrativeScore: number
+): { tier: ConvictionTier; allocationPct: number; label: string } {
+  const maxPct = Math.min(10, Math.max(2, config.maxPositionPct));
+  const hasJ7OrMultiKol =
+    token.kolSignals.length >= 2 || token.kolSignals.some((k) => k.fromJ7Tracker);
+  const xStrong =
+    (token.twitterPulse?.mentions5m ?? (effectiveNarrativeScore >= 30 ? 35 : 15)) >= 25 &&
+    (token.twitterPulse?.caPosted ?? effectiveNarrativeScore >= 25);
+
+  if (
+    token.agentScore >= 80 &&
+    effectiveNarrativeScore >= 30 &&
+    hasJ7OrMultiKol &&
+    xStrong &&
+    token.bundledWallets === 0 &&
+    token.top10HoldersPct <= 18 &&
+    token.liquidityUsd >= 10000
+  ) {
+    return { tier: 'TIER_S', allocationPct: maxPct, label: `Tier S (${maxPct}% · A+ Confluence)` };
+  }
+
+  if (
+    token.agentScore >= 68 &&
+    effectiveNarrativeScore >= 24 &&
+    token.bundledWallets <= 1 &&
+    token.top10HoldersPct <= 22
+  ) {
+    const tierAPct = Math.max(2, Number((maxPct * 0.6).toFixed(1)));
+    return { tier: 'TIER_A', allocationPct: tierAPct, label: `Tier A (${tierAPct}% · Standard)` };
+  }
+
+  if (token.agentScore >= config.minScore && effectiveNarrativeScore >= 18) {
+    const tierBPct = Math.max(1, Number((maxPct * 0.3).toFixed(1)));
+    return { tier: 'TIER_B', allocationPct: tierBPct, label: `Tier B (${tierBPct}% · Scout Probe)` };
+  }
+
+  return { tier: 'REJECTED', allocationPct: 0, label: 'Rejeté' };
+}
+
+export interface RiskDecision {
+  approved: boolean;
+  reasons: string[];
+  allocatedSol: number;
+  allocationPct: number;
+  convictionTier: ConvictionTier;
+  botStopLossPct: number;
+}
+
+export interface PortfolioMetrics {
+  solBalance: number;
+  availableSol: number;
+  lockedSol: number;
+  totalPnlSol: number;
+  totalPnlPct: number;
+  dailyPnlSol: number;
+  dailyDrawdownPct: number;
+  dailyKillSwitchTriggered: boolean;
+  winratePct: number;
+  profitFactor: number;
+  maxDrawdownPct: number;
+  closedTradesCount: number;
+  activePositionsCount: number;
+}
+
+export function computeBotDynamicStopLoss(token: TrenchToken, config: TraderConfig): number {
+  const minSl = Math.max(-45, Math.min(-10, config.botSlMinPct)); // e.g. -15
+  const maxSl = Math.min(minSl, Math.max(-50, config.botSlMaxPct)); // e.g. -40
+  const spread = Math.abs(maxSl - minSl);
+
+  // Higher liquidity + strong narrative/KOL score => wider breathing room against early wicks
+  const liqFactor = Math.min(1, Math.max(0, (token.liquidityUsd - 5000) / 30000));
+  const scoreFactor = Math.min(1, Math.max(0, (token.agentScore - 50) / 50));
+  const allowance = 0.55 * scoreFactor + 0.45 * liqFactor;
+
+  const dynamicSl = minSl - spread * allowance;
+  return Number(dynamicSl.toFixed(1));
+}
+
+export function evaluateRiskGuard(
+  token: TrenchToken,
+  config: TraderConfig,
+  metrics: Pick<PortfolioMetrics, 'solBalance' | 'availableSol' | 'dailyDrawdownPct'> & {
+    activePositionsCount?: number;
+    lockedSol?: number;
+  },
+  alreadyOpen: boolean,
+  effectiveNarrativeScore?: number
+): RiskDecision {
+  const reasons: string[] = [];
+
+  if (config.botPaused) {
+    reasons.push('Engine paused (Kill Switch active)');
+  }
+  if (metrics.dailyDrawdownPct <= config.dailyKillSwitchPct) {
+    reasons.push(
+      `Daily Kill Switch triggered (${metrics.dailyDrawdownPct.toFixed(1)}% <= ${config.dailyKillSwitchPct}%)`
+    );
+  }
+  if (alreadyOpen) {
+    reasons.push('Position already open for this mint');
+  }
+  const maxOpen = Math.max(1, config.maxOpenPositions ?? 4);
+  if ((metrics.activePositionsCount ?? 0) >= maxOpen) {
+    reasons.push(`Max open positions reached (${metrics.activePositionsCount}/${maxOpen})`);
+  }
+  if (token.launchpad !== 'pump.fun' && token.ageMinutes > config.maxTokenAgeMinutes) {
+    reasons.push(`Not an ultra-early Pump.fun trench (${token.ageMinutes.toFixed(1)}m)`);
+  } else if (token.ageMinutes > config.maxTokenAgeMinutes) {
+    reasons.push(`Token too old (${token.ageMinutes.toFixed(1)}m > ${config.maxTokenAgeMinutes}m max)`);
+  }
+  if (token.mintAuthorityActive) {
+    reasons.push('Mint authority active');
+  }
+  if (token.freezeAuthorityActive) {
+    reasons.push('Freeze authority active');
+  }
+  if (token.top10HoldersPct > 25) {
+    reasons.push(`Top 10 concentration too high (${token.top10HoldersPct.toFixed(1)}% > 25%)`);
+  }
+  if (token.bundledWallets >= 4) {
+    reasons.push(`Bundling detected (${token.bundledWallets} split wallets)`);
+  }
+  if (token.liquidityUsd < 4000) {
+    reasons.push(`Liquidity too thin ($${Math.round(token.liquidityUsd).toLocaleString()} < $4,000)`);
+  }
+  if (token.marketCapUsd < 8000) {
+    reasons.push(`Market cap below floor ($${Math.round(token.marketCapUsd).toLocaleString()} < $8,000)`);
+  }
+  if (token.agentScore < config.minScore) {
+    reasons.push(`Agent score ${token.agentScore.toFixed(0)} < ${config.minScore} threshold`);
+  }
+
+  const conviction = classifyConvictionTier(
+    token,
+    config,
+    effectiveNarrativeScore ?? token.narrativeScore
+  );
+  const capPct = conviction.allocationPct > 0 ? conviction.allocationPct : Math.min(10, Math.max(1, config.maxPositionPct));
+  const targetSol = Number((metrics.solBalance * (capPct / 100)).toFixed(4));
+  const jitoTipSol = 0.0015;
+
+  const hierarchy = computeCapitalHierarchy(
+    {
+      solBalance: metrics.solBalance,
+      availableSol: metrics.availableSol,
+      lockedSol: metrics.lockedSol ?? Math.max(0, metrics.solBalance - metrics.availableSol),
+    },
+    config
+  );
+
+  if (hierarchy.deployableSol < targetSol || metrics.availableSol < targetSol || targetSol <= jitoTipSol * 2) {
+    reasons.push(
+      `Reserve Floor ${hierarchy.reserveFloorPct}% protected (${hierarchy.deployableSol.toFixed(4)} SOL deployable, need ${targetSol.toFixed(4)} SOL)`
+    );
+  }
+
+  const botStopLossPct = computeBotDynamicStopLoss(token, config);
+  const approved = reasons.length === 0 && conviction.tier !== 'REJECTED';
+
+  return {
+    approved,
+    reasons,
+    allocatedSol: approved ? targetSol : 0,
+    allocationPct: approved ? capPct : 0,
+    convictionTier: approved ? conviction.tier : 'REJECTED',
+    botStopLossPct,
+  };
+}
+
+export interface ExitAction {
+  type: 'NONE' | 'TP1_PARTIAL' | 'TP2_RUNNER' | 'BOT_STOP_LOSS' | 'TIME_STOP';
+  sellFraction: number;
+  reason: string;
+}
+
+export function evaluatePositionExits(
+  pos: ActivePosition,
+  currentPriceUsd: number,
+  currentMcUsd: number,
+  nowMs: number,
+  config: TraderConfig
+): ExitAction {
+  if (pos.entryPriceUsd <= 0 || currentPriceUsd <= 0) {
+    return { type: 'NONE', sellFraction: 0, reason: '' };
+  }
+
+  const multiple = currentPriceUsd / pos.entryPriceUsd;
+  const pnlPct = (multiple - 1) * 100;
+  const ageMinutes = Math.max(0, (nowMs - pos.openedAt) / 60000);
+
+  // 1. TP1 Palier (2x -> sell 50%, no trailing stop) always de-risks first unless instant 5x+ moonshot
+  if (!pos.tp1Hit && multiple >= config.tp1Multiple && multiple < 5.0) {
+    const fraction = Math.min(0.9, Math.max(0.1, config.tp1SellPct / 100));
+    return {
+      type: 'TP1_PARTIAL',
+      sellFraction: fraction,
+      reason: `TP1 Palier (${multiple.toFixed(2)}x · De-risk ${Math.round(fraction * 100)}%)`,
+    };
+  }
+
+  // 2. TP2 Runner ($60k+ MC target or 5x)
+  if (currentMcUsd >= config.tp2TargetMcUsd || multiple >= 5.0) {
+    return {
+      type: 'TP2_RUNNER',
+      sellFraction: 1.0,
+      reason: `TP2 Target Reached ($${Math.round(currentMcUsd / 1000)}k MC · ${multiple.toFixed(2)}x)`,
+    };
+  }
+
+  // 3. Bot Dynamic Stop Loss
+  if (pnlPct <= pos.botStopLossPct) {
+    return {
+      type: 'BOT_STOP_LOSS',
+      sellFraction: 1.0,
+      reason: `Bot Dynamic SL (${pnlPct.toFixed(1)}% <= ${pos.botStopLossPct}%)`,
+    };
+  }
+
+  // 4. Ultra-early Momentum Time-Stop (if dead after timeStopMinutes)
+  if (!pos.tp1Hit && ageMinutes >= config.timeStopMinutes && pnlPct < 15) {
+    return {
+      type: 'TIME_STOP',
+      sellFraction: 1.0,
+      reason: `Time-Stop ${config.timeStopMinutes}m (No momentum: ${pnlPct.toFixed(1)}%)`,
+    };
+  }
+
+  return { type: 'NONE', sellFraction: 0, reason: '' };
+}
+
+export function analyzeCopytradeWallet(
+  address: string,
+  label: string,
+  samples: WalletTradeSample[],
+  source: 'live-rpc' | 'local-index' = 'local-index'
+): WalletAnalysis {
+  if (samples.length === 0) {
+    return {
+      address,
+      label,
+      source,
+      totalTrades: 0,
+      winratePct: 0,
+      realizedPnlSol: 0,
+      medianHoldSeconds: 0,
+      avgBuySol: 0,
+      rugRatePct: 0,
+      copyabilityScore: 0,
+      verdict: 'WATCHLIST',
+      verdictReason: 'No recent swap history available for this wallet.',
+      recentTrades: [],
+    };
+  }
+
+  let wins = 0;
+  let rugs = 0;
+  let totalPnlSol = 0;
+  let totalBuySol = 0;
+  const holds: number[] = [];
+
+  for (const s of samples) {
+    const pnl = s.sellSol - s.buySol;
+    totalPnlSol += pnl;
+    totalBuySol += s.buySol;
+    if (pnl > 0) wins += 1;
+    if (s.isRug) rugs += 1;
+    holds.push(s.holdSeconds);
+  }
+
+  holds.sort((a, b) => a - b);
+  const mid = Math.floor(holds.length / 2);
+  const medianHoldSeconds =
+    holds.length % 2 === 0 ? Math.round((holds[mid - 1] + holds[mid]) / 2) : Math.round(holds[mid]);
+
+  const winratePct = Number(((wins / samples.length) * 100).toFixed(1));
+  const rugRatePct = Number(((rugs / samples.length) * 100).toFixed(1));
+  const avgBuySol = Number((totalBuySol / samples.length).toFixed(2));
+  const realizedPnlSol = Number(totalPnlSol.toFixed(3));
+
+  // Farmers dump on followers in < 45 seconds
+  let verdict: WalletAnalysis['verdict'] = 'WATCHLIST';
+  let verdictReason = 'Moderate edge; keep on observation before allocating copytrade weight.';
+
+  let score = 40;
+  score += Math.min(30, winratePct * 0.45);
+  score += realizedPnlSol > 0 ? Math.min(20, realizedPnlSol * 2) : -15;
+  score -= rugRatePct * 0.4;
+  if (medianHoldSeconds < 45) {
+    score -= 35;
+    verdict = 'FARMER';
+    verdictReason = `Median hold ${medianHoldSeconds}s (< 45s): likely farming copytraders on entry spikes.`;
+  } else if (winratePct >= 45 && realizedPnlSol > 0 && medianHoldSeconds >= 60) {
+    score += 15;
+    verdict = 'TIER_1_COPIABLE';
+    verdictReason = `Healthy ${medianHoldSeconds}s median hold with ${winratePct}% winrate and +${realizedPnlSol} SOL realized.`;
+  }
+
+  const copyabilityScore = Math.max(0, Math.min(100, Math.round(score)));
+
+  return {
+    address,
+    label,
+    source,
+    totalTrades: samples.length,
+    winratePct,
+    realizedPnlSol,
+    medianHoldSeconds,
+    avgBuySol,
+    rugRatePct,
+    copyabilityScore,
+    verdict,
+    verdictReason,
+    recentTrades: samples,
+  };
+}
+
+export function computePortfolioMetrics(
+  trades: TradeRecord[],
+  positions: ActivePosition[],
+  config: TraderConfig,
+  todayPrefix: string
+): PortfolioMetrics {
+  let totalPnlSol = 0;
+  let totalBuyFeesSol = 0;
+  let dailyPnlSol = 0;
+  let wins = 0;
+  let closedCount = 0;
+  let grossProfit = 0;
+  let grossLoss = 0;
+  let equity = config.initialCapitalSol;
+  let peak = config.initialCapitalSol;
+  let maxDdPct = 0;
+
+  for (const t of trades) {
+    if (t.action === 'SELL') {
+      // SELL.pnlSol is already net realized PnL after exit Jito tip
+      closedCount += 1;
+      const netPnl = t.pnlSol || 0;
+      totalPnlSol += netPnl;
+      if (t.timestamp.startsWith(todayPrefix)) {
+        dailyPnlSol += netPnl;
+      }
+      if (netPnl > 0) {
+        wins += 1;
+        grossProfit += netPnl;
+      } else if (netPnl < 0) {
+        grossLoss += Math.abs(netPnl);
+      }
+      equity += netPnl;
+      if (equity > peak) peak = equity;
+      const dd = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
+      if (dd > maxDdPct) maxDdPct = dd;
+    } else if (t.action === 'BUY') {
+      const buyFee = t.feesSol || 0;
+      totalBuyFeesSol += buyFee;
+      equity -= buyFee;
+      if (t.timestamp.startsWith(todayPrefix)) {
+        dailyPnlSol -= buyFee;
+      }
+    }
+  }
+
+  const lockedSol = positions.reduce((sum, p) => sum + (p.remainingSol || 0), 0);
+  const solBalance = Math.max(0, config.initialCapitalSol + totalPnlSol - totalBuyFeesSol);
+  const availableSol = Math.max(0, solBalance - lockedSol);
+  const dailyDrawdownPct =
+    config.initialCapitalSol > 0 ? Number(((dailyPnlSol / config.initialCapitalSol) * 100).toFixed(2)) : 0;
+
+  return {
+    solBalance: Number(solBalance.toFixed(4)),
+    availableSol: Number(availableSol.toFixed(4)),
+    lockedSol: Number(lockedSol.toFixed(4)),
+    totalPnlSol: Number(totalPnlSol.toFixed(4)),
+    totalPnlPct: Number(((totalPnlSol / config.initialCapitalSol) * 100).toFixed(2)),
+    dailyPnlSol: Number(dailyPnlSol.toFixed(4)),
+    dailyDrawdownPct,
+    dailyKillSwitchTriggered: dailyDrawdownPct <= config.dailyKillSwitchPct,
+    winratePct: closedCount > 0 ? Number(((wins / closedCount) * 100).toFixed(1)) : 0,
+    profitFactor:
+      grossLoss > 0
+        ? Number((grossProfit / grossLoss).toFixed(2))
+        : grossProfit > 0
+          ? 99.0
+          : 0,
+    maxDrawdownPct: Number(maxDdPct.toFixed(2)),
+    closedTradesCount: closedCount,
+    activePositionsCount: positions.length,
+  };
+}
+
+export interface WalletTradeEvent {
+  id: string;
+  walletAddress: string;
+  walletName: string;
+  side: 'BUY' | 'SELL';
+  solAmount: number;
+  mint: string;
+  ticker: string;
+  mcUsd: number;
+  ageMinutes: number;
+  timestamp: string;
+  isTier1: boolean;
+}
+
+export interface ImportedWalletEntry {
+  address: string;
+  name: string;
+}
+
+export function parseTrackedWalletsImport(rawText: string): {
+  imported: ImportedWalletEntry[];
+  skipped: number;
+  evmSkipped: number;
+} {
+  const trimmed = rawText.trim();
+  if (!trimmed) return { imported: [], skipped: 0, evmSkipped: 0 };
+
+  const seen = new Set<string>();
+  const imported: ImportedWalletEntry[] = [];
+  let skipped = 0;
+  let evmSkipped = 0;
+
+  const isValidSolAddress = (addr: string) =>
+    /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr.trim());
+  const isEvmAddress = (addr: string) => /^0x[a-fA-F0-9]{40}$/.test(addr.trim());
+
+  // 1. Try JSON array or object (Padre / Axiom / GMGN / BullX export)
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { wallets?: unknown[] }).wallets)
+          ? (parsed as { wallets: unknown[] }).wallets
+          : [parsed];
+
+      for (const item of list) {
+        if (!item || typeof item !== 'object') {
+          skipped += 1;
+          continue;
+        }
+        const rec = item as Record<string, unknown>;
+        const rawAddr = String(
+          rec.address || rec.wallet || rec.trackedWalletAddress || rec.pubkey || ''
+        ).trim();
+        const rawName = String(rec.name || rec.label || rec.twitter || '').trim();
+        if (isEvmAddress(rawAddr)) {
+          evmSkipped += 1;
+          skipped += 1;
+          continue;
+        }
+        if (!isValidSolAddress(rawAddr)) {
+          skipped += 1;
+          continue;
+        }
+        if (!seen.has(rawAddr)) {
+          seen.add(rawAddr);
+          imported.push({
+            address: rawAddr,
+            name: rawName || `${rawAddr.slice(0, 4)}...${rawAddr.slice(-4)}`,
+          });
+        }
+      }
+      return { imported, skipped, evmSkipped };
+    } catch {
+      // Fall through to line-by-line parser
+    }
+  }
+
+  // 2. Line-by-line CSV / space / colon separated parser
+  const lines = trimmed.split(/\r?\n/);
+  for (const line of lines) {
+    const clean = line.trim();
+    if (!clean || clean.startsWith('#')) continue;
+    const parts = clean.split(/[,;\t|]+|\s+/).filter(Boolean);
+    if (parts.length === 0) continue;
+
+    if (isEvmAddress(parts[0]) || (parts.length > 1 && isEvmAddress(parts[1]))) {
+      evmSkipped += 1;
+      skipped += 1;
+      continue;
+    }
+
+    // Support either "address,name" or "name,address"
+    const firstIsAddr = isValidSolAddress(parts[0]);
+    const secondIsAddr = parts.length > 1 && isValidSolAddress(parts[1]);
+
+    if (!firstIsAddr && !secondIsAddr) {
+      skipped += 1;
+      continue;
+    }
+
+    const address = firstIsAddr ? parts[0].trim() : parts[1].trim();
+    const restParts = firstIsAddr ? parts.slice(1) : [parts[0], ...parts.slice(2)];
+    const name = restParts.join(' ').trim() || `${address.slice(0, 4)}...${address.slice(-4)}`;
+
+    if (!seen.has(address)) {
+      seen.add(address);
+      imported.push({ address, name });
+    }
+  }
+
+  return { imported, skipped, evmSkipped };
+}
+
+export type AgentRoleId = 'scout' | 'chain' | 'narrative' | 'risk' | 'executor';
+
+export interface AgentCheckItem {
+  label: string;
+  actual: string;
+  target: string;
+  passed: boolean;
+}
+
+export interface AgentStepReport {
+  agentId: AgentRoleId;
+  agentName: string;
+  roleTitle: string;
+  verdict: 'PASS' | 'VETO' | 'INFO';
+  summary: string;
+  metric: string;
+  checks?: AgentCheckItem[];
+}
+
+export interface SquadCycleReport {
+  id: string;
+  timestamp: string;
+  mint: string;
+  ticker: string;
+  mcUsd: number;
+  ageMinutes: number;
+  provider: string;
+  convictionTier: ConvictionTier;
+  allocationPct: number;
+  xMentions5m: number;
+  xCaPosted: boolean;
+  outcome: 'PAPER_BUY' | 'VETOED' | 'TP1_CASH_OUT' | 'TP2_CASH_OUT' | 'SL_EXIT';
+  allocatedSol: number;
+  steps: AgentStepReport[];
+}
+
+export function evaluateFiveAgentSquad(
+  token: TrenchToken,
+  config: TraderConfig,
+  metrics: Pick<PortfolioMetrics, 'solBalance' | 'availableSol' | 'dailyDrawdownPct'> & {
+    activePositionsCount?: number;
+    lockedSol?: number;
+  },
+  alreadyOpen: boolean,
+  narrativeOverride?: { provider: string; strength: number; shill: boolean; summary: string }
+): {
+  approved: boolean;
+  allocatedSol: number;
+  allocationPct: number;
+  convictionTier: ConvictionTier;
+  botStopLossPct: number;
+  steps: AgentStepReport[];
+} {
+  const effectiveNarrativeScore = narrativeOverride
+    ? narrativeOverride.strength
+    : token.narrativeScore;
+  const risk = evaluateRiskGuard(token, config, metrics, alreadyOpen, effectiveNarrativeScore);
+  const isShill = narrativeOverride ? narrativeOverride.shill : effectiveNarrativeScore < 15;
+
+  const scoutPass = token.ageMinutes <= config.maxTokenAgeMinutes && token.marketCapUsd >= 8000;
+  const kolNames = token.kolSignals.map((k) => k.name).slice(0, 3).join(', ') || `${token.buys5m} buys/5m`;
+  const j7Count = token.kolSignals.filter((k) => k.fromJ7Tracker).length;
+
+  const chainPass =
+    !token.mintAuthorityActive &&
+    !token.freezeAuthorityActive &&
+    token.top10HoldersPct <= 25 &&
+    token.bundledWallets < 4 &&
+    token.liquidityUsd >= 4000;
+
+  const hasOfficialX = token.twitterPulse?.hasOfficialX ?? (token.twitterPulse?.caPosted ?? effectiveNarrativeScore >= 20);
+  const boostsActive = token.twitterPulse?.boostsActive ?? 0;
+  const xMentions = token.twitterPulse?.mentions5m ?? (effectiveNarrativeScore >= 25 ? 38 : 9);
+  const narrativePass = !isShill && effectiveNarrativeScore >= 18;
+
+  const riskPass = risk.approved;
+  const allApproved = scoutPass && chainPass && narrativePass && riskPass;
+
+  const steps: AgentStepReport[] = [
+    {
+      agentId: 'scout',
+      agentName: '01. Trench Radar',
+      roleTitle: 'Full New Trench <10m',
+      verdict: scoutPass ? 'PASS' : 'VETO',
+      metric: `${token.ageMinutes.toFixed(1)}m · $${(token.marketCapUsd / 1000).toFixed(1)}k`,
+      summary: scoutPass
+        ? `Nouveau token ${token.dexId || token.launchpad} (${token.ageMinutes.toFixed(1)}m) · ${kolNames}.`
+        : `Hors fenêtre Full New Trench (${token.ageMinutes.toFixed(1)}m · $${(token.marketCapUsd / 1000).toFixed(1)}k MC).`,
+      checks: [
+        { label: 'Âge Live', actual: `${token.ageMinutes.toFixed(1)}m`, target: `<= ${config.maxTokenAgeMinutes}m`, passed: token.ageMinutes <= config.maxTokenAgeMinutes },
+        { label: 'Market Cap', actual: `$${(token.marketCapUsd / 1000).toFixed(1)}k`, target: '>= $8k', passed: token.marketCapUsd >= 8000 },
+        { label: 'Flux 5m', actual: `${token.buys5m}B / ${token.sells5m}S`, target: '>= 5 buys', passed: token.buys5m >= 5 || token.kolSignals.length >= 1 },
+      ],
+    },
+    {
+      agentId: 'chain',
+      agentName: '02. Chain X-Ray',
+      roleTitle: 'Anti-Bundle & Top10',
+      verdict: chainPass ? 'PASS' : 'VETO',
+      metric:
+        token.rugChecked === false
+          ? 'RugCheck en attente'
+          : `Top10 ${token.top10HoldersPct}% · ${token.bundledWallets} bundles`,
+      summary: chainPass
+        ? token.rugChecked === false
+          ? `Liquidité $${Math.round(token.liquidityUsd / 1000)}k · rapport RugCheck en attente (taux public).`
+          : `Contrat sain : Mint/Freeze révoqués, Top10 ${token.top10HoldersPct}%, liquidité $${Math.round(token.liquidityUsd / 1000)}k.`
+        : `Risque structurel : ${token.bundledWallets} bundles · Top10 ${token.top10HoldersPct}% · Liq $${Math.round(token.liquidityUsd / 1000)}k.`,
+      checks: [
+        { label: 'Mint / Freeze', actual: !token.mintAuthorityActive && !token.freezeAuthorityActive ? 'Révoqués' : 'Actifs', target: 'Révoqués', passed: !token.mintAuthorityActive && !token.freezeAuthorityActive },
+        { label: 'Top 10', actual: token.rugChecked === false ? 'N/A' : `${token.top10HoldersPct.toFixed(1)}%`, target: '<= 25%', passed: token.top10HoldersPct <= 25 },
+        { label: 'Bundles', actual: token.rugChecked === false ? 'N/A' : `${token.bundledWallets}`, target: '< 4 wallets', passed: token.bundledWallets < 4 },
+      ],
+    },
+    {
+      agentId: 'narrative',
+      agentName: '03. Twitter & IA',
+      roleTitle: narrativeOverride ? narrativeOverride.provider : 'X Social & Vélocité',
+      verdict: narrativePass ? 'PASS' : 'VETO',
+      metric: `${effectiveNarrativeScore}/45 pts · ${hasOfficialX ? 'X OK' : 'Sans X'}`,
+      summary: narrativeOverride
+        ? narrativeOverride.summary
+        : token.twitterPulse?.catalystSummary ||
+          (narrativePass
+            ? `Traction vérifiée (${token.buys5m} achats/5m, ${hasOfficialX ? 'lien X officiel' : 'flux organique'}, ${j7Count} J7).`
+            : `Signal narratif/social insuffisant (${effectiveNarrativeScore}/45 pts, ${xMentions} tx/act).`),
+      checks: [
+        { label: 'Lien X / Social', actual: hasOfficialX ? 'Vérifié' : 'Absent', target: 'X ou Flux', passed: hasOfficialX || token.buys5m >= 15 },
+        { label: 'Narratif', actual: `${effectiveNarrativeScore}/45`, target: '>= 18/45', passed: effectiveNarrativeScore >= 18 },
+        { label: 'Boosts / KOL', actual: `${boostsActive}B / ${token.kolSignals.length}K`, target: 'Organique', passed: !isShill },
+      ],
+    },
+    {
+      agentId: 'risk',
+      agentName: '04. Capital & Risk',
+      roleTitle: `Réserve ${config.reserveFloorPct ?? 50}% · Tiers`,
+      verdict: riskPass ? 'PASS' : 'VETO',
+      metric: riskPass
+        ? `${risk.convictionTier.replace('_', ' ')} (${risk.allocationPct}%) · ${risk.allocatedSol.toFixed(3)} SOL`
+        : 'BLOQUÉ',
+      summary: riskPass
+        ? `Sizing ${risk.convictionTier.replace('_', ' ')} : ${risk.allocatedSol.toFixed(4)} SOL (${risk.allocationPct}% du capital), coffre ${config.reserveFloorPct ?? 50}% protégé, SL bot ${risk.botStopLossPct}%.`
+        : `Veto Risk Guard : ${risk.reasons.join(' · ')}.`,
+      checks: [
+        { label: 'Palier', actual: riskPass ? `${risk.convictionTier.replace('_', ' ')} (${risk.allocationPct}%)` : 'Bloqué', target: '10% / 6% / 3%', passed: riskPass },
+        { label: 'Bot SL', actual: `${risk.botStopLossPct}%`, target: '-15% à -40%', passed: true },
+        { label: 'PnL Jour', actual: `${metrics.dailyDrawdownPct.toFixed(1)}%`, target: `> ${config.dailyKillSwitchPct}%`, passed: metrics.dailyDrawdownPct > config.dailyKillSwitchPct },
+      ],
+    },
+    {
+      agentId: 'executor',
+      agentName: '05. Executor TP/SL',
+      roleTitle: `TP1 ${config.tp1Multiple}x (${config.tp1SellPct}%) -> $${Math.round(config.tp2TargetMcUsd / 1000)}k+`,
+      verdict: allApproved ? 'PASS' : 'VETO',
+      metric: allApproved ? `BUY ${risk.allocatedSol.toFixed(3)} SOL` : 'NO TRADE',
+      summary: allApproved
+        ? `Paper Buy exécuté (${risk.allocatedSol.toFixed(4)} SOL). Cash-out 50% à ${config.tp1Multiple}x puis $${Math.round(config.tp2TargetMcUsd / 1000)}k+ MC, sans trailing stop.`
+        : 'Aucune exécution : un agent amont a posé son veto.',
+      checks: [
+        { label: 'Palier TP1', actual: `${config.tp1Multiple}x (${config.tp1SellPct}%)`, target: 'Sécurise mise', passed: allApproved },
+        { label: 'Palier TP2', actual: `$${Math.round(config.tp2TargetMcUsd / 1000)}k+ MC`, target: 'Runner exit', passed: allApproved },
+        { label: 'Trailing', actual: 'Désactivé', target: 'Strict Non', passed: true },
+      ],
+    },
+  ];
+
+  return {
+    approved: allApproved,
+    allocatedSol: allApproved ? risk.allocatedSol : 0,
+    allocationPct: allApproved ? risk.allocationPct : 0,
+    convictionTier: allApproved ? risk.convictionTier : 'REJECTED',
+    botStopLossPct: risk.botStopLossPct,
+    steps,
+  };
+}
+
+
+

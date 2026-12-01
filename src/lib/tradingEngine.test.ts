@@ -1,0 +1,460 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_TRADER_CONFIG,
+  analyzeCopytradeWallet,
+  computeBotDynamicStopLoss,
+  computeCapitalHierarchy,
+  computePortfolioMetrics,
+  evaluatePositionExits,
+  evaluateRiskGuard,
+  evaluateFiveAgentSquad,
+  parseTrackedWalletsImport,
+  type ActivePosition,
+  type TradeRecord,
+  type TrenchToken,
+} from './tradingEngine';
+import {
+  SOL_MINT,
+  analyzeRugCheckHolders,
+  mapDexAndGeckoToTrenchToken,
+  parseGeckoSwapTrade,
+} from './liveSolanaFeed';
+
+const sampleToken: TrenchToken = {
+  mint: '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU',
+  ticker: 'CATWIF',
+  name: 'Cat Wif Hat',
+  launchpad: 'pump.fun',
+  ageMinutes: 3.5,
+  priceUsd: 0.000024,
+  marketCapUsd: 24000,
+  liquidityUsd: 16500,
+  volume5mUsd: 42000,
+  buys5m: 185,
+  sells5m: 62,
+  top10HoldersPct: 14.2,
+  bundledWallets: 0,
+  mintAuthorityActive: false,
+  freezeAuthorityActive: false,
+  narrativeScore: 34,
+  kolSignals: [
+    { wallet: 'W1', name: 'Keanu', solSpent: 1.8, fromJ7Tracker: true },
+    { wallet: 'W2', name: 'Cupsey', solSpent: 1.2 },
+  ],
+  agentScore: 84,
+  discoveredAt: Date.now() - 210_000,
+};
+
+test('RiskGuard approves valid <10m Pump.fun trench and caps position at 10%', () => {
+  const decision = evaluateRiskGuard(
+    sampleToken,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(decision.approved, true);
+  assert.equal(decision.allocatedSol, 0.2); // 10% of 2.0 SOL
+  assert.ok(decision.botStopLossPct <= -15 && decision.botStopLossPct >= -40);
+});
+
+test('RiskGuard enforces -30% daily kill switch and >10m age cutoff', () => {
+  const killed = evaluateRiskGuard(
+    sampleToken,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 1.4, availableSol: 1.4, dailyDrawdownPct: -31.5 },
+    false
+  );
+  assert.equal(killed.approved, false);
+  assert.ok(killed.reasons.some((r) => r.includes('Daily Kill Switch')));
+
+  const staleToken: TrenchToken = { ...sampleToken, ageMinutes: 14.2 };
+  const staleDecision = evaluateRiskGuard(
+    staleToken,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(staleDecision.approved, false);
+  assert.ok(staleDecision.reasons.some((r) => r.includes('too old')));
+});
+
+test('Tiered exit logic hits TP1 at 2x without trailing stop and TP2 at 60k+ MC', () => {
+  const now = Date.now();
+  const pos: ActivePosition = {
+    mint: sampleToken.mint,
+    ticker: 'CATWIF',
+    name: 'Cat Wif Hat',
+    entryPriceUsd: 0.00002,
+    currentPriceUsd: 0.000042,
+    entryMcUsd: 20000,
+    currentMcUsd: 42000,
+    investedSol: 0.2,
+    remainingSol: 0.2,
+    pnlPct: 110,
+    tp1Hit: false,
+    botStopLossPct: computeBotDynamicStopLoss(sampleToken, DEFAULT_TRADER_CONFIG),
+    score: 84,
+    kols: ['Keanu', 'Cupsey'],
+    openedAt: now - 120_000,
+    exitPlan: 'TP1 2.0x (50%) -> TP2 $60k MC',
+  };
+
+  const tp1 = evaluatePositionExits(pos, 0.000042, 42000, now, DEFAULT_TRADER_CONFIG);
+  assert.equal(tp1.type, 'TP1_PARTIAL');
+  assert.equal(tp1.sellFraction, 0.5);
+
+  const tp2 = evaluatePositionExits(
+    { ...pos, tp1Hit: true, remainingSol: 0.1 },
+    0.000062,
+    62000,
+    now,
+    DEFAULT_TRADER_CONFIG
+  );
+  assert.equal(tp2.type, 'TP2_RUNNER');
+  assert.equal(tp2.sellFraction, 1.0);
+});
+
+test('Time-stop cuts stagnant ultra-early position after 8 minutes', () => {
+  const now = Date.now();
+  const pos: ActivePosition = {
+    mint: sampleToken.mint,
+    ticker: 'DEAD',
+    name: 'Dead Coin',
+    entryPriceUsd: 0.00002,
+    currentPriceUsd: 0.000021,
+    entryMcUsd: 20000,
+    currentMcUsd: 21000,
+    investedSol: 0.2,
+    remainingSol: 0.2,
+    pnlPct: 5,
+    tp1Hit: false,
+    botStopLossPct: -25,
+    score: 65,
+    kols: ['Keanu'],
+    openedAt: now - 9 * 60_000,
+    exitPlan: 'TP1 2.0x -> TP2 $60k MC',
+  };
+
+  const action = evaluatePositionExits(pos, 0.000021, 21000, now, DEFAULT_TRADER_CONFIG);
+  assert.equal(action.type, 'TIME_STOP');
+});
+
+test('Copytrade analyzer flags sub-45s farmers and promotes consistent holders', () => {
+  const farmer = analyzeCopytradeWallet('FarmerAddr111', 'QuickDumper', [
+    { mint: 'M1', ticker: 'A', buySol: 1.5, sellSol: 2.1, holdSeconds: 18, isRug: false, timestamp: '2026-11-30T10:00:00Z' },
+    { mint: 'M2', ticker: 'B', buySol: 2.0, sellSol: 2.4, holdSeconds: 25, isRug: false, timestamp: '2026-11-30T10:05:00Z' },
+  ]);
+  assert.equal(farmer.verdict, 'FARMER');
+
+  const tier1 = analyzeCopytradeWallet('GoodAddr222', 'SmartTrencher', [
+    { mint: 'M3', ticker: 'C', buySol: 1.0, sellSol: 2.6, holdSeconds: 190, isRug: false, timestamp: '2026-11-30T10:00:00Z' },
+    { mint: 'M4', ticker: 'D', buySol: 1.0, sellSol: 1.9, holdSeconds: 240, isRug: false, timestamp: '2026-11-30T10:20:00Z' },
+    { mint: 'M5', ticker: 'E', buySol: 1.0, sellSol: 0.6, holdSeconds: 130, isRug: false, timestamp: '2026-11-30T10:40:00Z' },
+  ]);
+  assert.equal(tier1.verdict, 'TIER_1_COPIABLE');
+  assert.ok(tier1.copyabilityScore >= 70);
+});
+
+test('Portfolio metrics calculate daily drawdown and trigger -30% kill switch', () => {
+  const trades: TradeRecord[] = [
+    {
+      id: 't1',
+      timestamp: '2026-11-30T09:00:00Z',
+      action: 'SELL',
+      mint: 'M1',
+      ticker: 'RUG1',
+      priceUsd: 0.00001,
+      mcUsd: 10000,
+      amountSol: 0.2,
+      pnlSol: -0.62,
+      pnlPct: -80,
+      feesSol: 0.002,
+      reason: 'BOT_STOP_LOSS',
+      kols: [],
+    },
+  ];
+  const metrics = computePortfolioMetrics(trades, [], DEFAULT_TRADER_CONFIG, '2026-11-30');
+  assert.equal(metrics.dailyKillSwitchTriggered, true);
+  assert.ok(metrics.dailyDrawdownPct <= -30);
+});
+
+test('Portfolio metrics do not double-subtract exit jitoTip fees on round-trip BUY -> TP1 -> TP2', () => {
+  const roundTripTrades: TradeRecord[] = [
+    {
+      id: 'b1',
+      timestamp: '2026-11-30T10:00:00Z',
+      action: 'BUY',
+      mint: 'M_ROUND',
+      ticker: 'ROUND',
+      priceUsd: 0.00001,
+      mcUsd: 10000,
+      amountSol: 0.2,
+      pnlSol: 0,
+      pnlPct: 0,
+      feesSol: 0.0015,
+      reason: 'SQUAD_BUY',
+      kols: [],
+    },
+    {
+      id: 's1',
+      timestamp: '2026-11-30T10:02:00Z',
+      action: 'SELL',
+      mint: 'M_ROUND',
+      ticker: 'ROUND',
+      priceUsd: 0.00002,
+      mcUsd: 20000,
+      amountSol: 0.1,
+      pnlSol: 0.0985, // gross +0.10 SOL profit minus 0.0015 jitoTip already deducted in server.ts
+      pnlPct: 100,
+      feesSol: 0.0015,
+      reason: 'TP1_PARTIAL',
+      kols: [],
+    },
+    {
+      id: 's2',
+      timestamp: '2026-11-30T10:04:00Z',
+      action: 'SELL',
+      mint: 'M_ROUND',
+      ticker: 'ROUND',
+      priceUsd: 0.00003,
+      mcUsd: 30000,
+      amountSol: 0.1,
+      pnlSol: 0.1975, // gross +0.20 SOL profit minus 0.0025 jitoTip already deducted
+      pnlPct: 200,
+      feesSol: 0.0025,
+      reason: 'TP2_RUNNER',
+      kols: [],
+    },
+  ];
+  const m = computePortfolioMetrics(roundTripTrades, [], DEFAULT_TRADER_CONFIG, '2026-11-30');
+  // Expected: 2.0000 + 0.0985 + 0.1975 - 0.0015 (BUY fee only) = 2.2945
+  assert.equal(m.solBalance, 2.2945);
+  assert.equal(m.availableSol, 2.2945);
+});
+
+test('parseTrackedWalletsImport parses JSON exports and CSV/TXT wallet lists', () => {
+  const jsonInput = JSON.stringify([
+    { trackedWalletAddress: '2fg5QD1eD7rzNNCsvnhmXFm5hqNgwTTG8p7kQ6f3rx6f', name: 'Centit' },
+    { address: '6tRZkbqwy99hWuExk8TnKYpUHHcQ6jb4FjnNwjh4RkHY', name: 'Mega' },
+    { address: 'bad-address', name: 'Invalid' },
+  ]);
+  const resJson = parseTrackedWalletsImport(jsonInput);
+  assert.equal(resJson.imported.length, 2);
+  assert.equal(resJson.skipped, 1);
+  assert.equal(resJson.imported[0].name, 'Centit');
+
+  const txtInput = [
+    '# My tracked wallets',
+    '4BdKaxN8G6ka4GYtQQWk4G4dZRUTX2vQH9GcXdBREFUk,Alex Cooks',
+    'Cupsey 2fg5QD1eD7rzNNCsvnhmXFm5hqNgwTTG8p7kQ6f3rx6f',
+  ].join('\n');
+  const resTxt = parseTrackedWalletsImport(txtInput);
+  assert.equal(resTxt.imported.length, 2);
+  assert.equal(resTxt.imported[0].name, 'Alex Cooks');
+  assert.equal(resTxt.imported[1].name, 'Cupsey');
+});
+
+test('evaluateFiveAgentSquad approves clean trench and vetoes bundled launches', () => {
+  const ok = evaluateFiveAgentSquad(
+    sampleToken,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(ok.approved, true);
+  assert.equal(ok.steps.length, 5);
+  assert.equal(ok.steps.every((s) => s.verdict === 'PASS'), true);
+
+  const bundled: TrenchToken = { ...sampleToken, bundledWallets: 5, top10HoldersPct: 32 };
+  const veto = evaluateFiveAgentSquad(
+    bundled,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(veto.approved, false);
+  assert.equal(veto.steps.find((s) => s.agentId === 'chain')?.verdict, 'VETO');
+  assert.equal(veto.steps.find((s) => s.agentId === 'executor')?.verdict, 'VETO');
+});
+
+test('Money Hierarchy scales Tier S (10%), Tier A (6%), Tier B (3%) and protects 50% Reserve Floor', () => {
+  const hierarchy = computeCapitalHierarchy(
+    { solBalance: 2.0, availableSol: 1.6, lockedSol: 0.4 },
+    DEFAULT_TRADER_CONFIG
+  );
+  assert.equal(hierarchy.reserveSol, 1.0);
+  assert.equal(hierarchy.deployableSol, 0.6);
+  assert.equal(hierarchy.tierSSol, 0.2);
+  assert.equal(hierarchy.tierASol, 0.12);
+  assert.equal(hierarchy.tierBSol, 0.06);
+
+  const tierAToken: TrenchToken = {
+    ...sampleToken,
+    agentScore: 72,
+    narrativeScore: 26,
+    top10HoldersPct: 20,
+    twitterPulse: { mentions5m: 22, smartFollowers: 2, caPosted: true, catalystSummary: 'Organic X traction' },
+  };
+  const decA = evaluateRiskGuard(
+    tierAToken,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0, activePositionsCount: 1 },
+    false
+  );
+  assert.equal(decA.approved, true);
+  assert.equal(decA.convictionTier, 'TIER_A');
+  assert.equal(decA.allocatedSol, 0.12);
+
+  const tierBToken: TrenchToken = {
+    ...sampleToken,
+    agentScore: 62,
+    narrativeScore: 19,
+    top10HoldersPct: 23,
+    twitterPulse: { mentions5m: 14, smartFollowers: 1, caPosted: false, catalystSummary: 'Early scout' },
+  };
+  const decB = evaluateRiskGuard(
+    tierBToken,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0, activePositionsCount: 1 },
+    false
+  );
+  assert.equal(decB.approved, true);
+  assert.equal(decB.convictionTier, 'TIER_B');
+  assert.equal(decB.allocatedSol, 0.06);
+
+  // Protect 50% Reserve Floor: if only 1.05 SOL available out of 2.0 SOL, deployable is 0.05 < 0.20 Tier S
+  const blockedReserve = evaluateRiskGuard(
+    sampleToken,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 1.05, dailyDrawdownPct: 0, activePositionsCount: 3 },
+    false
+  );
+  assert.equal(blockedReserve.approved, false);
+  assert.ok(blockedReserve.reasons.some((r) => r.includes('Reserve Floor')));
+});
+
+test('parseTrackedWalletsImport detects and counts EVM/PancakeSwap 0x addresses separately', () => {
+  const mixed = [
+    '0x71C7656EC7ab88b098defB751B7401B5f6d8976F,BSCWhale',
+    'CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o,Cented',
+  ].join('\n');
+  const res = parseTrackedWalletsImport(mixed);
+  assert.equal(res.imported.length, 1);
+  assert.equal(res.evmSkipped, 1);
+  assert.equal(res.imported[0].name, 'Cented');
+});
+
+test('analyzeRugCheckHolders excludes #1 LP and flags >=4 bundled wallets within +-1.5%', () => {
+  // #1 holder is bonding curve / LP at 68%, followed by 5 bundled wallets ~2.0% each + 2 small holders
+  const holders = [
+    { pct: 68.0 },
+    { pct: 2.02 },
+    { pct: 2.00 },
+    { pct: 1.99 },
+    { pct: 2.01 },
+    { pct: 2.00 },
+    { pct: 1.1 },
+    { pct: 0.7 },
+  ];
+  const bundled = analyzeRugCheckHolders(holders);
+  assert.equal(bundled.top10HoldersPct, 11.8);
+  assert.equal(bundled.bundledWallets, 5);
+
+  const organic = analyzeRugCheckHolders([
+    { pct: 55.0 },
+    { pct: 4.5 },
+    { pct: 3.1 },
+    { pct: 2.2 },
+    { pct: 1.4 },
+    { pct: 0.9 },
+  ]);
+  assert.equal(organic.top10HoldersPct, 12.1);
+  assert.equal(organic.bundledWallets, 0);
+});
+
+test('parseGeckoSwapTrade matches 1897 KOL directory wallets and ignores dust', () => {
+  const dir = new Map([['CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o', { address: 'CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o', name: 'Cented' }]]);
+  const tier1 = new Set(['CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o']);
+
+  const kolBuy = parseGeckoSwapTrade(
+    {
+      id: 'tx-1',
+      attributes: {
+        tx_hash: 'sig123',
+        tx_from_address: 'CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o',
+        kind: 'buy',
+        from_token_address: SOL_MINT,
+        from_token_amount: '1.75',
+        block_timestamp: '2026-11-30T11:50:00Z',
+      },
+    },
+    { mint: 'MintABC111', ticker: 'REAL', mcUsd: 22000, ageMinutes: 2.5 },
+    dir,
+    tier1
+  );
+  assert.ok(kolBuy);
+  assert.equal(kolBuy.walletName, 'Cented');
+  assert.equal(kolBuy.isTier1, true);
+  assert.equal(kolBuy.solAmount, 1.75);
+  assert.equal(kolBuy.side, 'BUY');
+
+  const dust = parseGeckoSwapTrade(
+    {
+      id: 'tx-2',
+      attributes: {
+        tx_hash: 'sigDust',
+        tx_from_address: 'Unknown111111111111111111111111111111111111',
+        kind: 'sell',
+        to_token_address: SOL_MINT,
+        to_token_amount: '0.001',
+      },
+    },
+    { mint: 'MintABC111', ticker: 'REAL', mcUsd: 22000, ageMinutes: 2.5 },
+    dir,
+    tier1
+  );
+  assert.equal(dust, null);
+});
+
+test('mapDexAndGeckoToTrenchToken maps live DexScreener + RugCheck metadata accurately', () => {
+  const now = Date.now();
+  const tok = mapDexAndGeckoToTrenchToken({
+    mint: 'LiveMintPump1111111111111111111111111111pump',
+    nowMs: now,
+    pair: {
+      dexId: 'pumpfun',
+      url: 'https://dexscreener.com/solana/LiveMintPump1111111111111111111111111111pump',
+      pairAddress: 'PoolAddr111',
+      baseToken: { address: 'LiveMintPump1111111111111111111111111111pump', name: 'Live Trench', symbol: 'LTRENCH' },
+      priceUsd: '0.000031',
+      marketCap: 31000,
+      liquidity: { usd: 14500 },
+      volume: { m5: 19200 },
+      txns: { m5: { buys: 78, sells: 31 } },
+      pairCreatedAt: now - 4 * 60_000,
+      boosts: { active: 20 },
+      info: { socials: [{ type: 'twitter', url: 'https://x.com/livetrenchsol' }] },
+    },
+    rug: {
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      top10HoldersPct: 14.5,
+      bundledWallets: 0,
+      risks: [],
+      fetchedAt: now,
+    },
+  });
+
+  assert.equal(tok.isLive, true);
+  assert.equal(tok.launchpad, 'pump.fun');
+  assert.equal(tok.ticker, 'LTRENCH');
+  assert.equal(tok.ageMinutes, 4);
+  assert.equal(tok.twitterPulse?.hasOfficialX, true);
+  assert.equal(tok.twitterPulse?.xUrl, 'https://x.com/livetrenchsol');
+  assert.equal(tok.top10HoldersPct, 14.5);
+  assert.ok(tok.agentScore >= 60);
+});
+
+
+

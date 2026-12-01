@@ -1,1 +1,50 @@
-[]
+[
+  {
+    "address": "CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o",
+    "name": "Cented",
+    "winrate": 64.0,
+    "totalPnl": 28.6,
+    "calls": 34,
+    "medianHoldSeconds": 185
+  },
+  {
+    "address": "suqh5sHtr8HyJ7q8scBimULPkPpA557prMG47xCHQfK",
+    "name": "Cupsey",
+    "winrate": 61.5,
+    "totalPnl": 24.4,
+    "calls": 29,
+    "medianHoldSeconds": 168
+  },
+  {
+    "address": "89HbgWduLwoxcofWpmn1EiF9wEdpgkNDEyPjzZ72mkDi",
+    "name": "Alex Cooks (alxcooks)",
+    "winrate": 58.2,
+    "totalPnl": 19.7,
+    "calls": 24,
+    "medianHoldSeconds": 174
+  },
+  {
+    "address": "6tRZkbqwy99hWuExk8TnKYpUHHcQ6jb4FjnNwjh4RkHY",
+    "name": "Keanu",
+    "winrate": 57.1,
+    "totalPnl": 16.2,
+    "calls": 21,
+    "medianHoldSeconds": 210
+  },
+  {
+    "address": "BCagckXeMChUKrHEd6fKFA1uiWDtcmCXMsqaheLiUPJd",
+    "name": "Dvces",
+    "winrate": 59.0,
+    "totalPnl": 15.8,
+    "calls": 19,
+    "medianHoldSeconds": 160
+  },
+  {
+    "address": "AkKHWpsHwV4cXJFhAKWpBPHQ4D6WXiGqE1cs6EEbtwoA",
+    "name": "Cloux",
+    "winrate": 56.4,
+    "totalPnl": 14.5,
+    "calls": 22,
+    "medianHoldSeconds": 152
+  }
+]
