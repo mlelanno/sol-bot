@@ -1,4 +1,11 @@
-import type { KolSignal, TrenchToken, WalletTradeEvent, WalletTradeSample } from './tradingEngine';
+import {
+  classifyTerminalToken,
+  type KolSignal,
+  type TerminalFiltersConfig,
+  type TrenchToken,
+  type WalletTradeEvent,
+  type WalletTradeSample,
+} from './tradingEngine';
 
 export const SOL_MINT = 'So11111111111111111111111111111111111111112';
 
@@ -43,11 +50,19 @@ export interface RugCheckTopHolder {
   insider?: boolean;
 }
 
+export interface RugCheckInsiderNetwork {
+  totalTokenPercentage?: number;
+  activeAccounts?: number;
+}
+
 export interface RugCheckSummary {
   mintAuthorityActive: boolean;
   freezeAuthorityActive: boolean;
   top10HoldersPct: number;
   bundledWallets: number;
+  devHoldingPct?: number;
+  snipersHoldingPct?: number;
+  bundlesHoldingPct?: number;
   risks: string[];
   fetchedAt: number;
 }
@@ -62,7 +77,7 @@ export interface GeckoPoolRaw {
     fdv_usd?: string;
     market_cap_usd?: string | null;
     reserve_in_usd?: string;
-    volume_usd?: { m5?: string; h1?: string };
+    volume_usd?: { m5?: string; h1?: string; h6?: string; h24?: string };
     transactions?: {
       m5?: { buys?: number; sells?: number; buyers?: number; sellers?: number; unique_traders?: number };
     };
@@ -81,7 +96,7 @@ export interface DexPairRaw {
   baseToken?: { address?: string; name?: string; symbol?: string };
   priceUsd?: string;
   txns?: { m5?: { buys?: number; sells?: number } };
-  volume?: { m5?: number; h1?: number };
+  volume?: { m5?: number; h1?: number; h6?: number; h24?: number };
   liquidity?: { usd?: number };
   fdv?: number;
   marketCap?: number;
@@ -125,7 +140,7 @@ export function analyzeRugCheckHolders(topHolders: RugCheckTopHolder[]): {
     .sort((a, b) => b - a);
 
   if (valid.length < 2) {
-    return { top10HoldersPct: 0, bundledWallets: 0 };
+    return { top10HoldersPct: 100, bundledWallets: 0 };
   }
 
   // Exclude index 0 (Bonding Curve / Raydium / PumpSwap LP holding 20-85% of supply)
@@ -147,6 +162,89 @@ export function analyzeRugCheckHolders(topHolders: RugCheckTopHolder[]): {
   }
 
   return { top10HoldersPct, bundledWallets };
+}
+
+export function analyzeRugCheckTerminalMetrics(
+  topHolders: RugCheckTopHolder[],
+  creator?: string | null,
+  insiderNetworks?: RugCheckInsiderNetwork[]
+): {
+  top10HoldersPct: number;
+  bundledWallets: number;
+  devHoldingPct: number;
+  snipersHoldingPct: number;
+  bundlesHoldingPct: number;
+} {
+  const base = analyzeRugCheckHolders(topHolders);
+  const sortedHolders = [...(topHolders || [])]
+    .filter((h) => Number.isFinite(Number(h?.pct ?? 0)) && Number(h?.pct ?? 0) > 0)
+    .sort((a, b) => Number(b.pct ?? 0) - Number(a.pct ?? 0));
+
+  if (sortedHolders.length < 2) {
+    return {
+      ...base,
+      devHoldingPct: 0,
+      snipersHoldingPct: 0,
+      bundlesHoldingPct: 0,
+    };
+  }
+
+  // Exclude index 0 (Bonding Curve / Raydium / PumpSwap LP)
+  const nonLp = sortedHolders.slice(1);
+  const cleanCreator = (creator || '').trim();
+
+  let devHoldingPct = 0;
+  let snipersHoldingPct = 0;
+  const clusteredIndices = new Set<number>();
+
+  for (let i = 0; i < nonLp.length; i++) {
+    const h = nonLp[i];
+    const pct = Number(h.pct ?? 0);
+    const isCreator = Boolean(
+      cleanCreator && (h.owner === cleanCreator || h.address === cleanCreator)
+    );
+    if (isCreator) {
+      devHoldingPct += pct;
+    } else if (h.insider) {
+      snipersHoldingPct += pct;
+    }
+
+    if (pct >= 0.4 && i < 15) {
+      const clusterMatches: number[] = [];
+      for (let j = 0; j < Math.min(15, nonLp.length); j++) {
+        const otherPct = Number(nonLp[j].pct ?? 0);
+        if (Math.abs(otherPct - pct) / pct <= 0.015) {
+          clusterMatches.push(j);
+        }
+      }
+      if (clusterMatches.length >= 4) {
+        clusterMatches.forEach((idx) => clusteredIndices.add(idx));
+      }
+    }
+  }
+
+  let clusteredBundlePct = 0;
+  clusteredIndices.forEach((idx) => {
+    clusteredBundlePct += Number(nonLp[idx]?.pct ?? 0);
+  });
+
+  const insiderNetworkPct = (insiderNetworks || []).reduce(
+    (sum, net) => sum + (Number.isFinite(Number(net?.totalTokenPercentage)) ? Number(net.totalTokenPercentage) : 0),
+    0
+  );
+
+  const bundlesHoldingPct = Math.min(
+    100,
+    Number(Math.max(clusteredBundlePct, insiderNetworkPct).toFixed(1))
+  );
+
+  return {
+    top10HoldersPct: base.top10HoldersPct,
+    bundledWallets: base.bundledWallets,
+    devHoldingPct: Math.min(100, Number(devHoldingPct.toFixed(1))),
+    snipersHoldingPct: Math.min(100, Number(snipersHoldingPct.toFixed(1))),
+    bundlesHoldingPct,
+  };
 }
 
 export function parseGeckoSwapTrade(
@@ -256,6 +354,8 @@ export function mapDexAndGeckoToTrenchToken(params: {
   rug?: RugCheckSummary | null;
   kolSignals?: KolSignal[];
   nowMs?: number;
+  migratedMints?: Set<string>;
+  terminalFilters?: Partial<TerminalFiltersConfig>;
 }): TrenchToken {
   const nowMs = params.nowMs ?? Date.now();
   const pair = params.pair;
@@ -277,6 +377,16 @@ export function mapDexAndGeckoToTrenchToken(params: {
   const vol5mUsd = Math.round(
     Number(pair?.volume?.m5 || ga?.volume_usd?.m5 || 0)
   );
+  const volume1hUsd = Math.round(
+    Number(pair?.volume?.h1 || ga?.volume_usd?.h1 || vol5mUsd)
+  );
+  const volume24hUsd = Math.round(
+    Number(pair?.volume?.h24 || ga?.volume_usd?.h24 || pair?.volume?.h6 || ga?.volume_usd?.h6 || volume1hUsd)
+  );
+  const solUsd = Number(process.env.SOL_PRICE_USD || 185) || 185;
+  const totalFeesSol = Number(
+    ((Math.max(volume24hUsd, volume1hUsd, vol5mUsd) * 0.01) / solUsd).toFixed(2)
+  );
   const buys5m = Number(pair?.txns?.m5?.buys ?? ga?.transactions?.m5?.buys ?? 0);
   const sells5m = Number(pair?.txns?.m5?.sells ?? ga?.transactions?.m5?.sells ?? 0);
   const uniqueTraders5m = Number(ga?.transactions?.m5?.unique_traders ?? buys5m + sells5m);
@@ -294,18 +404,28 @@ export function mapDexAndGeckoToTrenchToken(params: {
   const dexId = pair?.dexId || gecko?.relationships?.dex?.data?.id || 'pumpfun';
   const rawName = pair?.baseToken?.name || (ga?.name ? ga.name.split('/')[0].trim() : params.mint.slice(0, 6));
   const rawTicker = pair?.baseToken?.symbol || rawName.slice(0, 10);
+  const dexLower = dexId.toLowerCase();
+  const isMigrated =
+    Boolean(params.migratedMints?.has(params.mint)) ||
+    (/pumpswap|raydium|meteora|orca/.test(dexLower) && !/pumpfun|pump\.fun/.test(dexLower));
 
   const rug = params.rug;
-  const top10HoldersPct = rug ? rug.top10HoldersPct : 19.5;
+  const top10HoldersPct = rug ? rug.top10HoldersPct : 100;
   const bundledWallets = rug ? rug.bundledWallets : 0;
-  const mintAuthorityActive = rug ? rug.mintAuthorityActive : false;
-  const freezeAuthorityActive = rug ? rug.freezeAuthorityActive : false;
+  const devHoldingPct = rug?.devHoldingPct ?? 0;
+  const snipersHoldingPct = rug?.snipersHoldingPct ?? 0;
+  const bundlesHoldingPct = rug?.bundlesHoldingPct ?? (bundledWallets >= 4 ? 40 : 0);
+  const mintAuthorityActive = rug ? rug.mintAuthorityActive : true;
+  const freezeAuthorityActive = rug ? rug.freezeAuthorityActive : true;
+  const mayhemMode = Boolean(
+    rug?.risks?.some((r) => /mayhem/i.test(r)) || /mayhem/i.test(dexLower)
+  );
 
   const kolSignals = params.kolSignals || [];
   const { narrativeScore, agentScore } = computeRealNarrativeAndScore({
     mcUsd,
     liqUsd,
-    vol5mUsd,
+    vol5mUsd: Math.max(vol5mUsd, volume1hUsd),
     buys5m,
     sells5m,
     hasOfficialX,
@@ -324,7 +444,7 @@ export function mapDexAndGeckoToTrenchToken(params: {
   xSummaryParts.push(`${buys5m} achats / ${sells5m} ventes (5m)`);
   if (boostsActive > 0) xSummaryParts.push(`${boostsActive} boosts actifs`);
 
-  return {
+  const baseToken: TrenchToken = {
     mint: params.mint,
     ticker: rawTicker.slice(0, 12),
     name: rawName.slice(0, 32),
@@ -337,10 +457,18 @@ export function mapDexAndGeckoToTrenchToken(params: {
     marketCapUsd: mcUsd,
     liquidityUsd: liqUsd,
     volume5mUsd: vol5mUsd,
+    volume1hUsd,
+    volume24hUsd,
+    totalFeesSol,
     buys5m,
     sells5m,
     top10HoldersPct,
     bundledWallets,
+    devHoldingPct,
+    snipersHoldingPct,
+    bundlesHoldingPct,
+    isMigrated,
+    mayhemMode,
     mintAuthorityActive,
     freezeAuthorityActive,
     narrativeScore,
@@ -360,12 +488,16 @@ export function mapDexAndGeckoToTrenchToken(params: {
     isLive: true,
     rugChecked: Boolean(rug),
   };
+
+  baseToken.terminalStage = classifyTerminalToken(baseToken, params.terminalFilters).stage;
+  return baseToken;
 }
 
 // ── Network Fetchers (Cached + Timeout Protected) ─────────────────────────────
 
 const rugCache = new Map<string, RugCheckSummary>();
 const pumpPortalBuffer: Array<{ mint: string; ticker: string; name: string; mcUsd: number; createdAt: number }> = [];
+const pumpPortalMigratedMints = new Map<string, number>();
 let geckoPoolsCache: { fetchedAt: number; pools: GeckoPoolRaw[] } | null = null;
 let geckoTradesCache: { fetchedAt: number; trades: WalletTradeEvent[] } | null = null;
 
@@ -381,9 +513,21 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 5000): Promise<T
       signal: controller.signal,
     });
     if (!res.ok) return null;
-    const json = (await res.json()) as T & { status?: { error_code?: number } };
-    if (json && typeof json === 'object' && 'status' in json && json.status?.error_code === 429) {
-      return null;
+    const json = (await res.json()) as T & {
+      status?: { error_code?: number };
+      errors?: unknown[];
+      error?: unknown;
+    };
+    if (json && typeof json === 'object' && !Array.isArray(json)) {
+      if (json.status?.error_code === 429) {
+        return null;
+      }
+      if (Array.isArray(json.errors) && json.errors.length > 0) {
+        return null;
+      }
+      if (json.error) {
+        return null;
+      }
     }
     return json;
   } catch {
@@ -400,20 +544,37 @@ export async function fetchRugCheckReport(mint: string): Promise<RugCheckSummary
   }
 
   const data = await fetchJsonWithTimeout<{
+    error?: unknown;
+    creator?: string | null;
     mintAuthority?: string | null;
     freezeAuthority?: string | null;
     topHolders?: RugCheckTopHolder[];
+    insiderNetworks?: RugCheckInsiderNetwork[];
     risks?: Array<{ name?: string; level?: string }>;
   }>(`https://api.rugcheck.xyz/v1/tokens/${encodeURIComponent(mint)}/report`, 4500);
 
-  if (!data) return null;
+  if (!data || data.error) return null;
 
-  const { top10HoldersPct, bundledWallets } = analyzeRugCheckHolders(data.topHolders || []);
+  const validHoldersCount = (data.topHolders || []).filter(
+    (h) => Number.isFinite(Number(h?.pct ?? 0)) && Number(h?.pct ?? 0) > 0
+  ).length;
+  if (validHoldersCount < 5) {
+    return null;
+  }
+
+  const holderStats = analyzeRugCheckTerminalMetrics(
+    data.topHolders || [],
+    data.creator,
+    data.insiderNetworks
+  );
   const summary: RugCheckSummary = {
     mintAuthorityActive: Boolean(data.mintAuthority),
     freezeAuthorityActive: Boolean(data.freezeAuthority),
-    top10HoldersPct,
-    bundledWallets,
+    top10HoldersPct: holderStats.top10HoldersPct,
+    bundledWallets: holderStats.bundledWallets,
+    devHoldingPct: holderStats.devHoldingPct,
+    snipersHoldingPct: holderStats.snipersHoldingPct,
+    bundlesHoldingPct: holderStats.bundlesHoldingPct,
     risks: (data.risks || []).map((r) => String(r.name || '')).filter(Boolean).slice(0, 4),
     fetchedAt: Date.now(),
   };
@@ -427,9 +588,10 @@ export async function fetchRugCheckReport(mint: string): Promise<RugCheckSummary
 }
 
 export async function fetchLiveTokenPrices(
-  mints: string[]
-): Promise<Map<string, { priceUsd: number; marketCapUsd: number; liquidityUsd: number }>> {
-  const out = new Map<string, { priceUsd: number; marketCapUsd: number; liquidityUsd: number }>();
+  mints: string[],
+  preferredPoolsByMint?: Map<string, string>
+): Promise<Map<string, { priceUsd: number; marketCapUsd: number; liquidityUsd: number; pairAddress?: string }>> {
+  const out = new Map<string, { priceUsd: number; marketCapUsd: number; liquidityUsd: number; pairAddress?: string }>();
   if (mints.length === 0) return out;
 
   const unique = Array.from(new Set(mints)).slice(0, 30);
@@ -445,11 +607,22 @@ export async function fetchLiveTokenPrices(
     const priceUsd = Number(pair.priceUsd || 0);
     const marketCapUsd = Math.round(Number(pair.marketCap || pair.fdv || 0));
     const liquidityUsd = Math.round(Number(pair.liquidity?.usd || 0));
+    const pairAddress = pair.pairAddress;
     if (priceUsd <= 0) continue;
 
+    const preferredPool = preferredPoolsByMint?.get(mint);
     const existing = out.get(mint);
-    if (!existing || liquidityUsd > existing.liquidityUsd) {
-      out.set(mint, { priceUsd, marketCapUsd, liquidityUsd });
+    const isPreferred = Boolean(preferredPool && pairAddress === preferredPool && liquidityUsd >= 300);
+    const existingIsPreferred = Boolean(
+      preferredPool && existing?.pairAddress === preferredPool && existing.liquidityUsd >= 300
+    );
+
+    if (
+      !existing ||
+      (isPreferred && !existingIsPreferred) ||
+      (!existingIsPreferred && liquidityUsd > existing.liquidityUsd)
+    ) {
+      out.set(mint, { priceUsd, marketCapUsd, liquidityUsd, pairAddress });
     }
   }
   return out;
@@ -531,6 +704,7 @@ export async function fetchLiveMarketSnapshot(params: {
   walletDirectory: Map<string, { address: string; name: string }>;
   tier1Addresses: Set<string>;
   existingSignalsByMint: Map<string, KolSignal[]>;
+  terminalFilters?: Partial<TerminalFiltersConfig>;
 }): Promise<{
   tokens: TrenchToken[];
   trades: WalletTradeEvent[];
@@ -539,11 +713,23 @@ export async function fetchLiveMarketSnapshot(params: {
   const now = Date.now();
   const useCachedPools = Boolean(geckoPoolsCache && now - geckoPoolsCache.fetchedAt < 35_000);
 
-  const [gtNew1, gtTrending, dsProfiles, dsBoosts] = await Promise.all([
+  const [gtNew1, gtNew2, gtPumpSwap, gtTrending, dsProfiles, dsBoosts] = await Promise.all([
     useCachedPools
       ? Promise.resolve(null)
       : fetchJsonWithTimeout<{ data?: GeckoPoolRaw[] }>(
           'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1',
+          5500
+        ),
+    useCachedPools
+      ? Promise.resolve(null)
+      : fetchJsonWithTimeout<{ data?: GeckoPoolRaw[] }>(
+          'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=2',
+          5500
+        ),
+    useCachedPools
+      ? Promise.resolve(null)
+      : fetchJsonWithTimeout<{ data?: GeckoPoolRaw[] }>(
+          'https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=1',
           5500
         ),
     useCachedPools
@@ -562,7 +748,12 @@ export async function fetchLiveMarketSnapshot(params: {
     ),
   ]);
 
-  const freshPools = [...(gtNew1?.data || []), ...(gtTrending?.data || [])];
+  const freshPools = [
+    ...(gtNew1?.data || []),
+    ...(gtNew2?.data || []),
+    ...(gtPumpSwap?.data || []),
+    ...(gtTrending?.data || []),
+  ];
   if (freshPools.length > 0) {
     geckoPoolsCache = { fetchedAt: now, pools: freshPools };
   }
@@ -583,24 +774,37 @@ export async function fetchLiveMarketSnapshot(params: {
     }
   }
 
+  // Prune stale PumpPortal migration timestamps (> 60m)
+  const migratedSet = new Set<string>();
+  for (const [m, ts] of pumpPortalMigratedMints.entries()) {
+    if (now - ts > 60 * 60_000) {
+      pumpPortalMigratedMints.delete(m);
+    } else {
+      migratedSet.add(m);
+    }
+  }
+
   const candidateMints = new Set<string>();
 
-  // Prioritize PumpPortal WS new tokens captured recently
-  const recentCutoff = Date.now() - 12 * 60_000;
+  // Prioritize PumpPortal WS new tokens & migrations captured recently
+  const recentCutoff = now - 15 * 60_000;
   for (const pp of pumpPortalBuffer) {
     if (pp.createdAt >= recentCutoff && !IGNORED_MINTS.has(pp.mint)) {
       candidateMints.add(pp.mint);
     }
   }
+  for (const m of migratedSet) {
+    if (!IGNORED_MINTS.has(m)) candidateMints.add(m);
+  }
 
-  // Add GeckoTerminal new & active pools (always include fresh new_pools)
+  // Add GeckoTerminal new, soon (<45m), & migrated PumpSwap pools
   for (const [mint, pool] of geckoByMint.entries()) {
     const fdv = Number(pool.attributes?.fdv_usd || 0);
     const buys = Number(pool.attributes?.transactions?.m5?.buys || 0);
     if (fdv >= 1000 || buys >= 1) {
       candidateMints.add(mint);
     }
-    if (candidateMints.size >= 24) break;
+    if (candidateMints.size >= 45) break;
   }
 
   // Add fresh Solana profiles & boosts from DexScreener
@@ -608,28 +812,38 @@ export async function fetchLiveMarketSnapshot(params: {
     if (item?.chainId === 'solana' && item.tokenAddress && !IGNORED_MINTS.has(item.tokenAddress)) {
       candidateMints.add(item.tokenAddress);
     }
-    if (candidateMints.size >= 30) break;
+    if (candidateMints.size >= 55) break;
   }
 
-  const mintList = Array.from(candidateMints).slice(0, 30);
+  const mintListAll = Array.from(candidateMints).slice(0, 55);
+  const mintBatches: string[][] = [];
+  for (let i = 0; i < mintListAll.length; i += 30) {
+    mintBatches.push(mintListAll.slice(i, i + 30));
+  }
   const dexPairsByMint = new Map<string, DexPairRaw>();
   let dexOk = false;
 
-  if (mintList.length > 0) {
-    const batchPairs = await fetchJsonWithTimeout<DexPairRaw[]>(
-      `https://api.dexscreener.com/tokens/v1/solana/${mintList.join(',')}`,
-      5500
+  if (mintBatches.length > 0) {
+    const batchResults = await Promise.all(
+      mintBatches.map((batch) =>
+        fetchJsonWithTimeout<DexPairRaw[]>(
+          `https://api.dexscreener.com/tokens/v1/solana/${batch.join(',')}`,
+          5500
+        )
+      )
     );
-    if (Array.isArray(batchPairs)) {
-      dexOk = batchPairs.length > 0;
-      for (const pair of batchPairs) {
-        const m = pair.baseToken?.address;
-        if (!m || IGNORED_MINTS.has(m)) continue;
-        const prev = dexPairsByMint.get(m);
-        const prevLiq = Number(prev?.liquidity?.usd || 0);
-        const curLiq = Number(pair.liquidity?.usd || 0);
-        if (!prev || curLiq > prevLiq) {
-          dexPairsByMint.set(m, pair);
+    for (const batchPairs of batchResults) {
+      if (Array.isArray(batchPairs)) {
+        if (batchPairs.length > 0) dexOk = true;
+        for (const pair of batchPairs) {
+          const m = pair.baseToken?.address;
+          if (!m || IGNORED_MINTS.has(m)) continue;
+          const prev = dexPairsByMint.get(m);
+          const prevLiq = Number(prev?.liquidity?.usd || 0);
+          const curLiq = Number(pair.liquidity?.usd || 0);
+          if (!prev || curLiq > prevLiq) {
+            dexPairsByMint.set(m, pair);
+          }
         }
       }
     }
@@ -645,21 +859,34 @@ export async function fetchLiveMarketSnapshot(params: {
       const pair = dexPairsByMint.get(mint);
       const gecko = geckoByMint.get(mint);
       const mc = Number(pair?.marketCap || pair?.fdv || gecko?.attributes?.fdv_usd || 0);
-      const buys = Number(pair?.txns?.m5?.buys ?? gecko?.attributes?.transactions?.m5?.buys ?? 0);
+      const vol = Math.max(
+        Number(pair?.volume?.m5 || gecko?.attributes?.volume_usd?.m5 || 0),
+        Number(pair?.volume?.h1 || gecko?.attributes?.volume_usd?.h1 || 0)
+      );
       const liq = Number(pair?.liquidity?.usd || gecko?.attributes?.reserve_in_usd || 0);
       const created =
         pair?.pairCreatedAt ||
-        (gecko?.attributes?.pool_created_at ? Date.parse(gecko.attributes.pool_created_at) : Date.now());
-      const ageMin = Math.max(0.1, (Date.now() - created) / 60_000);
-      const scoreHint = (ageMin <= 10 ? 55 : ageMin <= 20 ? 25 : 5) + Math.min(35, buys) + (mc >= 6000 ? 15 : 0) + (liq >= 3000 ? 10 : 0);
+        (gecko?.attributes?.pool_created_at ? Date.parse(gecko.attributes.pool_created_at) : now);
+      const ageMin = Math.max(0.1, (now - created) / 60_000);
+      const dexLower = (pair?.dexId || gecko?.relationships?.dex?.data?.id || '').toLowerCase();
+      const isMigrated =
+        migratedSet.has(mint) ||
+        (/pumpswap|raydium|meteora|orca/.test(dexLower) && !/pumpfun|pump\.fun/.test(dexLower));
+      const inNewWindow = !isMigrated && ageMin <= 1 && vol >= 2500 && mc >= 4000;
+      const inSoonWindow = !isMigrated && ageMin <= 45 && vol >= 4000 && mc >= 4700;
+      const inMigratedWindow = isMigrated && mc >= 8000;
+      const scoreHint =
+        (inNewWindow ? 95 : inSoonWindow ? 80 : inMigratedWindow ? 70 : 15) +
+        Math.min(35, Math.floor(vol / 1000)) +
+        (mc >= 4700 ? 15 : 0);
       return { mint, scoreHint, ageMin, liq, mc };
     })
     .filter((x) => x.mc >= 1000)
     .sort((a, b) => b.scoreHint - a.scoreHint)
-    .slice(0, 14);
+    .slice(0, 20);
 
-  // RugCheck enrichment (top 8 candidates in parallel)
-  const rugTargetMints = rankedForEnrich.slice(0, 8).map((x) => x.mint);
+  // RugCheck enrichment (top 12 candidates in parallel)
+  const rugTargetMints = rankedForEnrich.slice(0, 12).map((x) => x.mint);
   const rugResults = await Promise.all(rugTargetMints.map((m) => fetchRugCheckReport(m)));
   const rugByMint = new Map<string, RugCheckSummary | null>();
   let rugOk = false;
@@ -746,6 +973,8 @@ export async function fetchLiveMarketSnapshot(params: {
         rug: rugByMint.get(item.mint),
         kolSignals: signalsByMint.get(item.mint),
         nowMs,
+        migratedMints: migratedSet,
+        terminalFilters: params.terminalFilters,
       })
     )
     .filter((t) => t.priceUsd > 0 && t.marketCapUsd > 0)
@@ -762,7 +991,7 @@ export async function fetchLiveMarketSnapshot(params: {
       realTokensCount: tokens.length,
       realTradesCount: liveTrades.length,
       note: geckoOk || dexOk
-        ? `Flux réel actif : ${tokens.length} tokens live (GeckoTerminal + DexScreener + RugCheck)`
+        ? `Flux marché réel actif : ${tokens.length} tokens live (GeckoTerminal + DexScreener + RugCheck)`
         : 'APIs marché momentanément injoignables',
     },
   };
@@ -791,7 +1020,15 @@ export async function fetchLiveWalletSwapsFromRpc(
     }
     const sigJson = (await sigResp.json()) as {
       result?: Array<{ signature: string; blockTime?: number; err?: unknown }>;
+      error?: { code?: number; message?: string };
     };
+    if (sigJson.error) {
+      return {
+        samples: [],
+        source: 'local-index',
+        note: `Solana RPC error ${sigJson.error.code ?? ''}: ${sigJson.error.message || 'rate limited'}`.trim(),
+      };
+    }
     const okSigs = (sigJson.result || []).filter((s) => !s.err).slice(0, 6);
     if (okSigs.length === 0) {
       return {
@@ -803,10 +1040,13 @@ export async function fetchLiveWalletSwapsFromRpc(
 
     const txBodies = await Promise.all(
       okSigs.map(async (s) => {
+        const txController = new AbortController();
+        const txTimer = setTimeout(() => txController.abort(), 4000);
         try {
           const r = await fetch(rpcUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: txController.signal,
             body: JSON.stringify({
               jsonrpc: '2.0',
               id: 1,
@@ -829,6 +1069,8 @@ export async function fetchLiveWalletSwapsFromRpc(
           };
         } catch {
           return null;
+        } finally {
+          clearTimeout(txTimer);
         }
       })
     );
@@ -920,6 +1162,7 @@ export function startPumpPortalStream(options: {
     solAmount?: number;
     signature?: string;
   }) => void;
+  onMigrationToken?: (ev: { mint: string; pool?: string; signature?: string }) => void;
   onAccountTrade?: (ev: { wallet: string; mint: string; side: 'BUY' | 'SELL'; solAmount: number }) => void;
   trackedKeys?: string[];
   pumpPortalApiKey?: string;
@@ -927,6 +1170,17 @@ export function startPumpPortalStream(options: {
   let closedByCaller = false;
   let ws: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectAttempts = 0;
+
+  const scheduleReconnect = () => {
+    if (closedByCaller || reconnectTimer) return;
+    const delayMs = Math.min(300_000, 10_000 * Math.pow(2, reconnectAttempts));
+    reconnectAttempts += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delayMs);
+  };
 
   const connect = () => {
     if (closedByCaller) return;
@@ -937,8 +1191,10 @@ export function startPumpPortalStream(options: {
       ws = new WebSocket(url);
 
       ws.onopen = () => {
+        reconnectAttempts = 0;
         options.onStatusChange(true);
         ws?.send(JSON.stringify({ method: 'subscribeNewToken' }));
+        ws?.send(JSON.stringify({ method: 'subscribeMigration' }));
         if (options.pumpPortalApiKey && options.trackedKeys && options.trackedKeys.length > 0) {
           for (let i = 0; i < Math.min(500, options.trackedKeys.length); i += 100) {
             ws?.send(
@@ -970,6 +1226,13 @@ export function startPumpPortalStream(options: {
             pumpPortalBuffer.unshift(entry);
             if (pumpPortalBuffer.length > 40) pumpPortalBuffer.pop();
             options.onNewToken(entry);
+          } else if (data.txType === 'migrate' && typeof data.mint === 'string') {
+            pumpPortalMigratedMints.set(data.mint, Date.now());
+            options.onMigrationToken?.({
+              mint: data.mint,
+              pool: typeof data.pool === 'string' ? data.pool : undefined,
+              signature: typeof data.signature === 'string' ? data.signature : undefined,
+            });
           } else if (
             (data.txType === 'buy' || data.txType === 'sell') &&
             typeof data.mint === 'string' &&
@@ -990,9 +1253,7 @@ export function startPumpPortalStream(options: {
 
       ws.onclose = () => {
         options.onStatusChange(false);
-        if (!closedByCaller) {
-          reconnectTimer = setTimeout(connect, 10_000);
-        }
+        scheduleReconnect();
       };
 
       ws.onerror = () => {
@@ -1000,9 +1261,7 @@ export function startPumpPortalStream(options: {
       };
     } catch {
       options.onStatusChange(false);
-      if (!closedByCaller) {
-        reconnectTimer = setTimeout(connect, 15_000);
-      }
+      scheduleReconnect();
     }
   };
 
@@ -1010,7 +1269,10 @@ export function startPumpPortalStream(options: {
 
   return () => {
     closedByCaller = true;
-    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     try {
       ws?.close();
     } catch {

@@ -1,0 +1,212 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  analyzeRugCheckHolders,
+  analyzeRugCheckTerminalMetrics,
+  fetchLiveTokenPrices,
+  fetchLiveWalletSwapsFromRpc,
+  fetchRugCheckReport,
+  mapDexAndGeckoToTrenchToken,
+} from './liveSolanaFeed';
+
+test('analyzeRugCheckHolders returns fail-closed top10HoldersPct=100 when fewer than 2 holders exist', () => {
+  assert.deepEqual(analyzeRugCheckHolders([]), { top10HoldersPct: 100, bundledWallets: 0 });
+  assert.deepEqual(analyzeRugCheckHolders([{ pct: 80 }]), { top10HoldersPct: 100, bundledWallets: 0 });
+});
+
+test('mapDexAndGeckoToTrenchToken refuses fabricated safe defaults when rug report is null', () => {
+  const now = Date.now();
+  const tok = mapDexAndGeckoToTrenchToken({
+    mint: 'NoRugReportMint111111111111111111111111pump',
+    nowMs: now,
+    pair: {
+      dexId: 'pumpfun',
+      pairAddress: 'PoolNoRug',
+      baseToken: { address: 'NoRugReportMint111111111111111111111111pump', name: 'Blind', symbol: 'BLND' },
+      priceUsd: '0.00002',
+      marketCap: 20_000,
+      liquidity: { usd: 14_000 },
+      volume: { m5: 10_000 },
+      txns: { m5: { buys: 40, sells: 10 } },
+      pairCreatedAt: now - 120_000,
+    },
+    rug: null,
+  });
+
+  assert.equal(tok.rugChecked, false);
+  assert.equal(tok.top10HoldersPct, 100);
+  assert.equal(tok.mintAuthorityActive, true);
+  assert.equal(tok.freezeAuthorityActive, true);
+});
+
+test('fetchRugCheckReport returns null on <5 holders, soft error payloads, or HTTP 200 status 429', async () => {
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // Case 1: Only 3 holders (< 5 required) -> must return null
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          mintAuthority: null,
+          freezeAuthority: null,
+          topHolders: [{ pct: 70 }, { pct: 3.2 }, { pct: 2.1 }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const tooFew = await fetchRugCheckReport('TooFewHoldersMint111111111111111111111pump');
+    assert.equal(tooFew, null);
+
+    // Case 2: Soft rate limit inside HTTP 200 body
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          status: { error_code: 429, error_message: 'Rate limit exceeded' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const soft429 = await fetchRugCheckReport('Soft429Mint111111111111111111111111111pump');
+    assert.equal(soft429, null);
+
+    // Case 3: Top-level error string inside HTTP 200 body
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ error: 'Token report unavailable' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const errObj = await fetchRugCheckReport('ErrObjMint1111111111111111111111111111pump');
+    assert.equal(errObj, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('fetchLiveTokenPrices prefers pinned entry poolAddress and rejects HTTP 200 errors arrays', async () => {
+  const originalFetch = globalThis.fetch;
+  const mint = 'MultiPoolMint11111111111111111111111111pump';
+
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify([
+          {
+            baseToken: { address: mint },
+            pairAddress: 'SecondaryHigherLiqPool',
+            priceUsd: '0.00062',
+            marketCap: 19_000,
+            liquidity: { usd: 45_000 },
+          },
+          {
+            baseToken: { address: mint },
+            pairAddress: 'PinnedEntryPool',
+            priceUsd: '0.000025',
+            marketCap: 25_000,
+            liquidity: { usd: 14_000 },
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const preferred = new Map([[mint, 'PinnedEntryPool']]);
+    const quotes = await fetchLiveTokenPrices([mint], preferred);
+    const quote = quotes.get(mint);
+    assert.ok(quote);
+    assert.equal(quote.pairAddress, 'PinnedEntryPool');
+    assert.equal(quote.priceUsd, 0.000025);
+
+    // HTTP 200 with non-empty errors[] -> empty map
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ errors: ['Rate limit'] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const errQuotes = await fetchLiveTokenPrices([mint], preferred);
+    assert.equal(errQuotes.size, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('fetchLiveWalletSwapsFromRpc handles JSON-RPC rate-limit errors gracefully without crashing', async () => {
+  const originalFetch = globalThis.fetch;
+
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32429, message: 'Too many requests' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const result = await fetchLiveWalletSwapsFromRpc(
+      'CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o',
+      'https://mock-rpc.example.invalid'
+    );
+    assert.deepEqual(result.samples, []);
+    assert.equal(result.source, 'local-index');
+    assert.ok(result.note?.includes('-32429'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('analyzeRugCheckTerminalMetrics computes Dev, Snipers, and Bundles holding % while excluding #1 LP', () => {
+  const creator = 'DevWallet111111111111111111111111111111111';
+  const metrics = analyzeRugCheckTerminalMetrics(
+    [
+      { owner: 'PoolLP111', pct: 62.0 }, // #1 LP excluded
+      { owner: creator, pct: 9.4 },
+      { owner: 'SniperA', pct: 5.2, insider: true },
+      { owner: 'SniperB', pct: 3.8, insider: true },
+      { owner: 'Bund1', pct: 2.5 },
+      { owner: 'Bund2', pct: 2.51 },
+      { owner: 'Bund3', pct: 2.49 },
+      { owner: 'Bund4', pct: 2.5 },
+    ],
+    creator,
+    [{ totalTokenPercentage: 11.5, activeAccounts: 4 }]
+  );
+
+  assert.equal(metrics.devHoldingPct, 9.4);
+  assert.equal(metrics.snipersHoldingPct, 9.0);
+  assert.equal(metrics.bundlesHoldingPct, 11.5);
+  assert.equal(metrics.bundledWallets, 4);
+});
+
+test('mapDexAndGeckoToTrenchToken tags migrated PumpSwap pools with totalFeesSol and MIGRATED stage', () => {
+  const now = Date.now();
+  const tok = mapDexAndGeckoToTrenchToken({
+    mint: 'MigratedPumpSwap11111111111111111111111pump',
+    nowMs: now,
+    pair: {
+      dexId: 'pumpswap',
+      pairAddress: 'PumpSwapPool111',
+      baseToken: { address: 'MigratedPumpSwap11111111111111111111111pump', name: 'Migrated Hero', symbol: 'HERO' },
+      priceUsd: '0.000015',
+      marketCap: 15_000,
+      liquidity: { usd: 8_500 },
+      volume: { m5: 12_000, h1: 48_000, h24: 65_000 },
+      txns: { m5: { buys: 42, sells: 19 } },
+      pairCreatedAt: now - 90 * 60_000,
+    },
+    rug: {
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      top10HoldersPct: 16.0,
+      bundledWallets: 0,
+      devHoldingPct: 2.5,
+      snipersHoldingPct: 4.0,
+      bundlesHoldingPct: 0,
+      risks: [],
+      fetchedAt: now,
+    },
+  });
+
+  assert.equal(tok.isMigrated, true);
+  assert.equal(tok.volume1hUsd, 48_000);
+  assert.ok((tok.totalFeesSol ?? 0) >= 2);
+  assert.equal(tok.terminalStage, 'MIGRATED');
+});
+

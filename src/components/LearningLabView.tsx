@@ -69,23 +69,49 @@ export const LearningLabView: React.FC<LearningLabViewProps> = ({
                 {learningState.readinessVerdict}
               </span>
 
-              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-mono bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
-                <Cpu className="w-3.5 h-3.5" />
-                {hardwareStatus.freeLlmReachable
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-mono border ${
+                  hardwareStatus.freeLlmState === 'online'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800/70 text-emerald-700 dark:text-emerald-300'
+                    : hardwareStatus.freeLlmState === 'backoff'
+                      ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800/70 text-amber-700 dark:text-amber-300'
+                      : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                }`}
+              >
+                <Cpu className="w-3.5 h-3.5 shrink-0" />
+                {hardwareStatus.freeLlmState === 'online'
                   ? `FreeLLMAPI (${hardwareStatus.freeLlmModel || 'auto'})`
-                  : 'Quant Replay Local'}
+                  : hardwareStatus.freeLlmState === 'backoff'
+                    ? `FreeLLMAPI Backoff (${hardwareStatus.freeLlmConsecutiveFailures} échecs · retry ${
+                        hardwareStatus.freeLlmBackoffUntil
+                          ? new Date(hardwareStatus.freeLlmBackoffUntil).toLocaleTimeString('fr-FR')
+                          : 'auto'
+                      }) — Quant Replay Actif`
+                    : 'Quant Replay Local'}
               </span>
 
               <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70">
                 Boucle Continue 3m + Post-Trade Active
               </span>
+
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-mono bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+                {learningState.validationMode === 'OOS_SPLIT'
+                  ? `Split 60/40 OOS (${learningState.trainTokensCount} Train · ${learningState.oosTokensCount} OOS)`
+                  : `Échantillon <10 (${learningState.totalReplayTokens} coins · OOS en attente)`}
+              </span>
             </div>
 
+            {hardwareStatus.freeLlmState === 'backoff' && hardwareStatus.freeLlmLastError && (
+              <div className="text-[11px] font-mono px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-amber-800 dark:text-amber-200">
+                FreeLLMAPI en backoff progressif (6m &rarr; 12m &rarr; 24m &rarr; 60m) : {hardwareStatus.freeLlmLastError}. La boucle 3m continue via Quant Replay local sans interruption.
+              </div>
+            )}
+
             <h2 className="text-base font-display font-bold text-slate-900 dark:text-white">
-              Labo d&apos;Auto-Apprentissage Continu &amp; Replay sur Mêmes Coins ({learningState.readinessScore}/100)
+              Labo d&apos;Auto-Apprentissage Continu &amp; Validation Hors-Échantillon ({learningState.readinessScore}/100)
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Tourne 24/7 sur de vrais tokens Solana : enregistre chaque trajectoire live, teste 6 archétypes + mutants continus + FreeLLMAPI toutes les 3 minutes avec coûts réels (slippage AMM + 1% DEX A/R + Jito + détection Rug/Pool mort).
+              Tourne 24/7 sur des données de marché réelles, exécution simulée : enregistre chaque trajectoire live, sépare chronologiquement 60% Train / 40% OOS, teste 6 archétypes + mutants continus + FreeLLMAPI toutes les 3 minutes avec frictions simulées (slippage AMM + 1% DEX A/R + Jito + détection Rug/Pool mort).
             </p>
           </div>
 
@@ -206,7 +232,7 @@ export const LearningLabView: React.FC<LearningLabViewProps> = ({
           <div className="flex items-center gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
             <Sparkles className="w-4 h-4 text-amber-500" />
             <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Diagnostic Réel par Tranche de Market Cap
+              Diagnostic par Tranche de Market Cap (Simulé)
             </h3>
           </div>
 
@@ -263,7 +289,7 @@ export const LearningLabView: React.FC<LearningLabViewProps> = ({
               <FileText className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Rapport du Soir — Bilan Journée Paper Trading
+                  Rapport du Soir — Données de Marché Réelles, Exécution Simulée
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Copie ce bilan en 1 clic ce soir pour qu&apos;on ajuste ensemble tes filtres exacts.
@@ -332,7 +358,7 @@ export const LearningLabView: React.FC<LearningLabViewProps> = ({
 
             <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 space-y-2">
               <div className="font-semibold text-slate-900 dark:text-white">
-                Principaux motifs de rejet (Vetos réels)
+                Principaux motifs de rejet (Vetos Squad)
               </div>
               {report.topVetoReasons.length === 0 ? (
                 <p className="text-slate-500 dark:text-slate-400">
@@ -360,10 +386,10 @@ export const LearningLabView: React.FC<LearningLabViewProps> = ({
         <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Arène de Stratégies — Replay sur les {learningState.totalReplayTokens} Mêmes Coins Observés
+              Arène de Stratégies — Sélection Train (60%) &amp; Vérification Hors-Échantillon OOS (40%)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Chaque variante est testée sur l&apos;historique exact des mêmes tokens avec friction complète (slippage AMM + 1% DEX achat &amp; vente + Jito).
+              Classement établi uniquement sur Train ({learningState.trainTokensCount} coins), puis validé sans lookahead sur OOS ({learningState.oosTokensCount} coins). Auto-Evolve requiert &ge; 30 trades OOS, PF &ge; 1.2 et delta OOS &ge; +0.02 SOL.
             </p>
           </div>
         </div>
@@ -373,12 +399,13 @@ export const LearningLabView: React.FC<LearningLabViewProps> = ({
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
                 <th className="py-2.5 px-4 font-medium">Stratégie &amp; Paramètres</th>
-                <th className="py-2.5 px-3 font-medium text-right">Trades</th>
-                <th className="py-2.5 px-3 font-medium text-right">Winrate</th>
-                <th className="py-2.5 px-3 font-medium text-right">Net PnL (SOL)</th>
-                <th className="py-2.5 px-3 font-medium text-right">PF</th>
-                <th className="py-2.5 px-3 font-medium text-right">Max DD</th>
-                <th className="py-2.5 px-3 font-medium text-right">Delta vs Active</th>
+                <th className="py-2.5 px-3 font-medium text-right">Train (Trades / PnL)</th>
+                <th className="py-2.5 px-3 font-medium text-right">OOS Trades</th>
+                <th className="py-2.5 px-3 font-medium text-right">OOS WR</th>
+                <th className="py-2.5 px-3 font-medium text-right">OOS Net PnL</th>
+                <th className="py-2.5 px-3 font-medium text-right">OOS PF</th>
+                <th className="py-2.5 px-3 font-medium text-right">OOS Max DD</th>
+                <th className="py-2.5 px-3 font-medium text-right">OOS Delta</th>
                 <th className="py-2.5 px-4 font-medium text-right">Action</th>
               </tr>
             </thead>
@@ -386,6 +413,13 @@ export const LearningLabView: React.FC<LearningLabViewProps> = ({
               {learningState.candidates.map((cand) => {
                 const isBaseline = cand.strategyId === 'baseline';
                 const isBest = learningState.bestStrategy?.strategyId === cand.strategyId;
+                const isOos = cand.validationMode === 'OOS_SPLIT';
+                const shownTrades = isOos ? cand.oosTradesCount : cand.tradesCount;
+                const shownWr = isOos ? cand.oosWinratePct : cand.winratePct;
+                const shownPnl = isOos ? cand.oosNetPnlSol : cand.netPnlSol;
+                const shownPf = isOos ? cand.oosProfitFactor : cand.profitFactor;
+                const shownDd = isOos ? cand.oosMaxDrawdownPct : cand.maxDrawdownPct;
+                const shownDelta = isOos ? cand.oosVsBaselineDeltaSol : cand.vsBaselineDeltaSol;
                 return (
                   <tr
                     key={cand.strategyId}
@@ -410,7 +444,7 @@ export const LearningLabView: React.FC<LearningLabViewProps> = ({
                             ACTIVE
                           </span>
                         )}
-                        {isBest && !isBaseline && cand.vsBaselineDeltaSol > 0 && (
+                        {isBest && !isBaseline && shownDelta > 0 && (
                           <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
                             MEILLEURE
                           </span>
@@ -423,41 +457,48 @@ export const LearningLabView: React.FC<LearningLabViewProps> = ({
                         Age &le;{cand.params.maxTokenAgeMinutes}m &middot; Score &ge;{cand.params.minScore} &middot; Liq &ge;${(cand.params.minLiquidityUsd / 1000).toFixed(0)}k ({cand.params.minLiqMcRatioPct}% MC) &middot; TP1 {cand.params.tp1Multiple}x ({cand.params.tp1SellPct}%) &middot; SL {cand.params.botSlMinPct}%..{cand.params.botSlMaxPct}%
                       </div>
                     </td>
-                    <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-200">
-                      {cand.tradesCount}
+                    <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      {cand.trainTradesCount}T / {cand.trainNetPnlSol >= 0 ? '+' : ''}
+                      {cand.trainNetPnlSol.toFixed(3)}
                     </td>
                     <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-200">
-                      {cand.winratePct.toFixed(1)}%
+                      {shownTrades}
+                      {!isOos && (
+                        <span className="block text-[9px] text-slate-400">IS (&lt;10)</span>
+                      )}
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                      {shownWr.toFixed(1)}%
                     </td>
                     <td
                       className={`py-3 px-3 text-right font-mono font-semibold tabular-nums ${
-                        cand.netPnlSol > 0
+                        shownPnl > 0
                           ? 'text-emerald-600 dark:text-emerald-400'
-                          : cand.netPnlSol < 0
+                          : shownPnl < 0
                             ? 'text-red-600 dark:text-red-400'
                             : 'text-slate-600 dark:text-slate-300'
                       }`}
                     >
-                      {cand.netPnlSol >= 0 ? '+' : ''}
-                      {cand.netPnlSol.toFixed(4)}
+                      {shownPnl >= 0 ? '+' : ''}
+                      {shownPnl.toFixed(4)}
                     </td>
                     <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-200">
-                      {cand.profitFactor >= 99 ? '∞' : cand.profitFactor.toFixed(2)}
+                      {shownPf >= 99 ? '∞' : shownPf.toFixed(2)}
                     </td>
                     <td className="py-3 px-3 text-right font-mono tabular-nums text-red-600 dark:text-red-400">
-                      -{cand.maxDrawdownPct.toFixed(1)}%
+                      -{shownDd.toFixed(1)}%
                     </td>
                     <td
                       className={`py-3 px-3 text-right font-mono font-semibold tabular-nums ${
-                        cand.vsBaselineDeltaSol > 0
+                        shownDelta > 0
                           ? 'text-emerald-600 dark:text-emerald-400'
-                          : cand.vsBaselineDeltaSol < 0
+                          : shownDelta < 0
                             ? 'text-red-600 dark:text-red-400'
                             : 'text-slate-500 dark:text-slate-400'
                       }`}
                     >
-                      {cand.vsBaselineDeltaSol >= 0 ? '+' : ''}
-                      {cand.vsBaselineDeltaSol.toFixed(4)}
+                      {shownDelta >= 0 ? '+' : ''}
+                      {shownDelta.toFixed(4)}
                     </td>
                     <td className="py-3 px-4 text-right">
                       <button

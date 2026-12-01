@@ -1,8 +1,12 @@
 import {
+  DEFAULT_TERMINAL_FILTERS,
+  classifyTerminalToken,
+  cloneTerminalFilters,
   computeBotDynamicStopLoss,
   computeRealisticExecutionCost,
   evaluatePositionExits,
   type ActivePosition,
+  type TerminalFiltersConfig,
   type TradeRecord,
   type TraderConfig,
   type TrenchToken,
@@ -19,6 +23,8 @@ export interface TokenReplaySample {
   ticker: string;
   name: string;
   launchpad: 'pump.fun' | 'raydium' | 'other';
+  dexId?: string;
+  isMigrated?: boolean;
   discoveredAt: number;
   ageMinutesAtDiscovery: number;
   initialPriceUsd: number;
@@ -27,10 +33,18 @@ export interface TokenReplaySample {
   minMcUsd: number;
   finalMcUsd: number;
   liquidityUsd: number;
+  volume5mUsd?: number;
+  volume1hUsd?: number;
+  volume24hUsd?: number;
+  totalFeesSol?: number;
   buys5m: number;
   sells5m: number;
   top10HoldersPct: number;
   bundledWallets: number;
+  devHoldingPct?: number;
+  snipersHoldingPct?: number;
+  bundlesHoldingPct?: number;
+  mayhemMode?: boolean;
   mintAuthorityActive: boolean;
   freezeAuthorityActive: boolean;
   rugChecked: boolean;
@@ -80,6 +94,18 @@ export interface BacktestReport {
   scoreComposite: number;
   vsBaselineDeltaSol: number;
   sampleTickers: string[];
+  validationMode: 'OOS_SPLIT' | 'INSUFFICIENT_FOR_OOS';
+  trainTradesCount: number;
+  trainNetPnlSol: number;
+  trainWinratePct: number;
+  trainScoreComposite: number;
+  oosTradesCount: number;
+  oosWinsCount: number;
+  oosWinratePct: number;
+  oosNetPnlSol: number;
+  oosProfitFactor: number;
+  oosMaxDrawdownPct: number;
+  oosVsBaselineDeltaSol: number;
 }
 
 export interface ReadinessCriterion {
@@ -130,6 +156,9 @@ export interface LearningState {
   trainingCycles: number;
   totalReplayTokens: number;
   totalPricePoints: number;
+  validationMode: 'OOS_SPLIT' | 'INSUFFICIENT_FOR_OOS';
+  trainTokensCount: number;
+  oosTokensCount: number;
   activeStrategyId: string;
   autoEvolveEnabled: boolean;
   readinessScore: number;
@@ -186,6 +215,8 @@ export function updateReplaySamples(
         ticker: tok.ticker,
         name: tok.name,
         launchpad: tok.launchpad,
+        dexId: tok.dexId,
+        isMigrated: tok.isMigrated,
         discoveredAt: tok.discoveredAt || nowMs,
         ageMinutesAtDiscovery: tok.ageMinutes,
         initialPriceUsd: tok.priceUsd,
@@ -194,13 +225,21 @@ export function updateReplaySamples(
         minMcUsd: tok.marketCapUsd,
         finalMcUsd: tok.marketCapUsd,
         liquidityUsd: tok.liquidityUsd,
+        volume5mUsd: tok.volume5mUsd,
+        volume1hUsd: tok.volume1hUsd,
+        volume24hUsd: tok.volume24hUsd,
+        totalFeesSol: tok.totalFeesSol,
         buys5m: tok.buys5m,
         sells5m: tok.sells5m,
         top10HoldersPct: tok.top10HoldersPct,
         bundledWallets: tok.bundledWallets,
+        devHoldingPct: tok.devHoldingPct,
+        snipersHoldingPct: tok.snipersHoldingPct,
+        bundlesHoldingPct: tok.bundlesHoldingPct,
+        mayhemMode: tok.mayhemMode,
         mintAuthorityActive: tok.mintAuthorityActive,
         freezeAuthorityActive: tok.freezeAuthorityActive,
-        rugChecked: tok.rugChecked !== false,
+        rugChecked: tok.rugChecked === true,
         narrativeScore: tok.narrativeScore,
         agentScore: tok.agentScore,
         hasOfficialX: Boolean(tok.twitterPulse?.hasOfficialX),
@@ -208,20 +247,24 @@ export function updateReplaySamples(
         priceSamples: [{ t: nowMs, priceUsd: tok.priceUsd, mcUsd: tok.marketCapUsd }],
       });
     } else {
+      // Zero-lookahead guarantee: entry-time features stay strictly frozen at t=0 discovery.
+      // Reject corrupted multi-pair price jumps whose Price/MC ratio diverges > 2.5x from entry.
+      let tickValid = true;
+      if (prev.initialPriceUsd > 0 && prev.initialMcUsd > 0) {
+        const priceRatio = tok.priceUsd / prev.initialPriceUsd;
+        const mcRatio = tok.marketCapUsd / prev.initialMcUsd;
+        if (mcRatio > 0) {
+          const supplyRatio = priceRatio / mcRatio;
+          if (supplyRatio > 2.5 || supplyRatio < 0.4) {
+            tickValid = false;
+          }
+        }
+      }
+      if (!tickValid) continue;
+
       prev.peakMcUsd = Math.max(prev.peakMcUsd, tok.marketCapUsd);
       prev.minMcUsd = Math.min(prev.minMcUsd, tok.marketCapUsd);
       prev.finalMcUsd = tok.marketCapUsd;
-      prev.liquidityUsd = Math.max(prev.liquidityUsd, tok.liquidityUsd);
-      if (tok.rugChecked) {
-        prev.rugChecked = true;
-        prev.top10HoldersPct = tok.top10HoldersPct;
-        prev.bundledWallets = tok.bundledWallets;
-        prev.mintAuthorityActive = tok.mintAuthorityActive;
-        prev.freezeAuthorityActive = tok.freezeAuthorityActive;
-      }
-      prev.agentScore = Math.max(prev.agentScore, tok.agentScore);
-      prev.narrativeScore = Math.max(prev.narrativeScore, tok.narrativeScore);
-      prev.kolCount = Math.max(prev.kolCount, tok.kolSignals.length);
 
       const lastPt = prev.priceSamples[prev.priceSamples.length - 1];
       if (!lastPt || nowMs - lastPt.t >= 8_000) {
@@ -245,9 +288,12 @@ export function updateReplaySamples(
 export function simulateStrategyOnReplaySamples(
   candidate: StrategyCandidate,
   samples: TokenReplaySample[],
-  initialCapitalSol = 2.0
+  initialCapitalSol = 2.0,
+  terminalFilters?: TerminalFiltersConfig
 ): BacktestReport {
   const p = candidate.params;
+  const activeFilters = cloneTerminalFilters(terminalFilters ?? DEFAULT_TERMINAL_FILTERS);
+  const strictTerminal = activeFilters.strictOnly !== false;
   let equity = initialCapitalSol;
   let peakEquity = initialCapitalSol;
   let maxDrawdownPct = 0;
@@ -276,6 +322,7 @@ export function simulateStrategyOnReplaySamples(
     minBuySellRatio: p.minBuySellRatio,
     maxTop10Pct: p.maxTop10Pct,
     minLiqMcRatioPct: p.minLiqMcRatioPct,
+    terminalFilters: activeFilters,
     useTrailingStop: false,
     ollamaUrl: '',
     ollamaModel: '',
@@ -287,9 +334,36 @@ export function simulateStrategyOnReplaySamples(
     if (tok.priceSamples.length < 2) continue;
     if (!tok.rugChecked || tok.mintAuthorityActive || tok.freezeAuthorityActive) continue;
     if (tok.bundledWallets >= 4 || tok.top10HoldersPct > p.maxTop10Pct) continue;
-    if (tok.ageMinutesAtDiscovery > p.maxTokenAgeMinutes) continue;
+
+    const effectiveVol5m = tok.volume5mUsd ?? tok.buys5m * 50;
+    const stageRes = classifyTerminalToken(
+      {
+        ageMinutes: tok.ageMinutesAtDiscovery,
+        marketCapUsd: tok.initialMcUsd,
+        volume5mUsd: effectiveVol5m,
+        volume1hUsd: tok.volume1hUsd,
+        volume24hUsd: tok.volume24hUsd,
+        totalFeesSol: tok.totalFeesSol,
+        dexId: tok.dexId,
+        isMigrated: tok.isMigrated,
+        mayhemMode: tok.mayhemMode,
+        devHoldingPct: tok.devHoldingPct,
+        snipersHoldingPct: tok.snipersHoldingPct,
+        bundlesHoldingPct: tok.bundlesHoldingPct,
+        bundledWallets: tok.bundledWallets,
+      },
+      activeFilters
+    );
+
+    if (strictTerminal) {
+      if (!stageRes.matched) continue;
+    } else {
+      if (tok.ageMinutesAtDiscovery > p.maxTokenAgeMinutes) continue;
+      if (tok.initialMcUsd < 8000) continue;
+    }
+
     if (tok.liquidityUsd < p.minLiquidityUsd) continue;
-    if (tok.initialMcUsd < 8000 || tok.agentScore < p.minScore) continue;
+    if (tok.agentScore < p.minScore) continue;
 
     const liqMcRatioPct = tok.initialMcUsd > 0 ? (tok.liquidityUsd / tok.initialMcUsd) * 100 : 0;
     if (liqMcRatioPct < p.minLiqMcRatioPct) continue;
@@ -307,7 +381,9 @@ export function simulateStrategyOnReplaySamples(
       liquidityUsd: tok.liquidityUsd,
       side: 'BUY',
     });
-    if (buyCost.roundTripDragPct > 15) continue;
+    const maxDrag =
+      strictTerminal && (stageRes.stage === 'NEW' || stageRes.stage === 'SOON') ? 22 : 15;
+    if (buyCost.roundTripDragPct > maxDrag) continue;
 
     const entryPrice = tok.initialPriceUsd * buyCost.effectivePriceMult;
     const netInvestedSol = Math.max(0.01, rawAllocSol - buyCost.totalFeeSol);
@@ -437,6 +513,18 @@ export function simulateStrategyOnReplaySamples(
     scoreComposite,
     vsBaselineDeltaSol: 0,
     sampleTickers: tickers.slice(-8),
+    validationMode: 'INSUFFICIENT_FOR_OOS',
+    trainTradesCount: tradesCount,
+    trainNetPnlSol: netPnlSol,
+    trainWinratePct: winratePct,
+    trainScoreComposite: scoreComposite,
+    oosTradesCount: 0,
+    oosWinsCount: 0,
+    oosWinratePct: 0,
+    oosNetPnlSol: 0,
+    oosProfitFactor: 0,
+    oosMaxDrawdownPct: 0,
+    oosVsBaselineDeltaSol: 0,
   };
 }
 
@@ -650,7 +738,8 @@ export function computeBracketInsights(closedSells: TradeRecord[]): BracketInsig
 
 export function computeMainnetReadiness(
   closedSells: TradeRecord[],
-  baselineReport: BacktestReport | null
+  baselineReport: BacktestReport | null,
+  totalBuyFeesSol = 0
 ): {
   readinessScore: number;
   isViableForMainnet: boolean;
@@ -661,9 +750,9 @@ export function computeMainnetReadiness(
   let wins = 0;
   let grossProfit = 0;
   let grossLoss = 0;
-  let netPnl = 0;
-  let equity = 2.0;
-  let peak = 2.0;
+  let netPnl = -Math.max(0, totalBuyFeesSol);
+  let equity = 2.0 - Math.max(0, totalBuyFeesSol);
+  let peak = Math.max(0.01, equity);
   let maxDd = 0;
 
   for (const t of closedSells) {
@@ -739,10 +828,10 @@ export function computeMainnetReadiness(
   const isViableForMainnet = passedCount === criteria.length;
 
   const readinessVerdict = isViableForMainnet
-    ? 'PRÊT POUR MICRO-TEST MAINNET (0.05 SOL max)'
+    ? 'CRITÈRES PAPER VALIDÉS (données de marché réelles, exécution simulée)'
     : closedCount < 30
-      ? `NON VIABLE EN RÉEL (${closedCount}/30 trades paper) — Entraînement requis`
-      : 'NON VIABLE EN RÉEL — Espérance ou Drawdown insuffisant';
+      ? `NON VIABLE (${closedCount}/30 trades paper · données de marché réelles, exécution simulée)`
+      : 'NON VIABLE — Espérance ou Drawdown hors cible (données de marché réelles, exécution simulée)';
 
   return {
     readinessScore,
@@ -754,6 +843,9 @@ export function computeMainnetReadiness(
 
 export function normalizeVetoLabel(raw: string): string {
   const txt = (raw || 'Veto').trim();
+  if (txt.startsWith('Hors filtres Terminal')) {
+    return 'Hors filtres Terminal (New/Soon/Migrated)';
+  }
   if (txt.startsWith('Hors fenêtre Full New Trench')) {
     return 'Hors fenêtre Trench (<10m / MC / Flux)';
   }
@@ -850,7 +942,7 @@ export function buildDailyDebriefReport(params: {
   const recommendedTweaks: string[] = [];
   if (closedSells.length < 30) {
     recommendedTweaks.push(
-      `Continuer le paper-trade jusqu'à 30+ trades fermés (${closedSells.length}/30 actuellement) avant tout passage réel.`
+      `Continuer l’entraînement paper jusqu'à 30+ trades fermés (${closedSells.length}/30 actuellement · données de marché réelles, exécution simulée).`
     );
   }
   const toxicMicro = params.bracketInsights.find((b) => b.bracket === 'Micro (<$20k)' && b.verdict === 'TOXIQUE');
@@ -873,12 +965,12 @@ export function buildDailyDebriefReport(params: {
   }
   if (params.bestStrategy && params.bestStrategy.strategyId !== 'baseline' && params.bestStrategy.vsBaselineDeltaSol > 0) {
     recommendedTweaks.push(
-      `Tester/conserver « ${params.bestStrategy.name} » (+${params.bestStrategy.vsBaselineDeltaSol.toFixed(4)} SOL vs active sur replay).`
+      `Tester/observer « ${params.bestStrategy.name} » (${params.bestStrategy.oosVsBaselineDeltaSol >= 0 ? '+' : ''}${params.bestStrategy.oosVsBaselineDeltaSol.toFixed(4)} SOL OOS vs active).`
     );
   }
   if (recommendedTweaks.length === 0) {
     recommendedTweaks.push(
-      'Laisser tourner le serveur en continu aujourd’hui pour accumuler plus de coins observés et de sorties TP/SL réelles.'
+      'Laisser tourner le serveur en continu aujourd’hui pour accumuler plus de coins et de sorties TP/SL (données de marché réelles, exécution simulée).'
     );
   }
 
@@ -889,8 +981,8 @@ export function buildDailyDebriefReport(params: {
 
   const mdLines = [
     `# Rapport Session TrenchDesk Paper (${new Date(generatedAt).toLocaleString('fr-FR')})`,
-    `- **Verdict Mainnet** : ${params.readinessVerdict}`,
-    `- **Durée session** : ${sessionHours}h | **Coins réels observés** : ${params.replaySamplesCount} (${params.totalPricePoints} points prix) | **Cycles IA** : ${params.trainingCycles}`,
+    `- **Verdict Gate Paper** : ${params.readinessVerdict}`,
+    `- **Durée session** : ${sessionHours}h | **Coins observés (données de marché réelles, exécution simulée)** : ${params.replaySamplesCount} (${params.totalPricePoints} points prix) | **Cycles IA** : ${params.trainingCycles}`,
     `- **Trades fermés** : ${closedSells.length} (${wins.length} gains / ${losses.length} pertes · Winrate ${winratePct}%)`,
     `- **PnL Net Paper (après slippage + 1% DEX + Jito)** : ${netPnlSol >= 0 ? '+' : ''}${netPnlSol.toFixed(4)} SOL (Frais payés : ${totalFeesPaidSol.toFixed(4)} SOL)`,
     `- **Profit Factor** : ${profitFactor} | **Max Drawdown** : -${maxDd.toFixed(1)}%`,
@@ -910,7 +1002,7 @@ export function buildDailyDebriefReport(params: {
     '',
     '## Évolutions Auto-IA',
     ...(params.evolutionLog.length > 0
-      ? params.evolutionLog.slice(0, 5).map((e) => `- ${e.fromStrategy} -> ${e.toStrategy} (+${e.deltaSol.toFixed(4)} SOL sur ${e.tradesCount} trades)`)
+      ? params.evolutionLog.slice(0, 5).map((e) => `- ${e.fromStrategy} -> ${e.toStrategy} (+${e.deltaSol.toFixed(4)} SOL OOS sur ${e.tradesCount} trades)`)
       : ['- Aucune promotion auto déclenchée (stratégie active conservée)']),
     '',
     '## Ce qu’il faut ajuster ce soir',
@@ -949,38 +1041,107 @@ export function runSelfLearningCycle(params: {
   serverStartedAt?: number;
 }): LearningState {
   const closedSells = params.trades.filter((t) => t.action === 'SELL');
+  const totalBuyFeesSol = params.trades
+    .filter((t) => t.action === 'BUY')
+    .reduce((s, t) => s + (t.feesSol || 0), 0);
+
   const challengers = generateChallengerStrategies(params.activeConfig, params.trainingCyclesPrev);
   if (params.aiCandidate) {
     challengers.push(params.aiCandidate.candidate);
   }
 
-  const rawReports = challengers.map((c) =>
-    simulateStrategyOnReplaySamples(c, params.replaySamples, params.activeConfig.initialCapitalSol)
+  // Chronological 60% Train / 40% Out-of-Sample (OOS) split to eliminate data leakage
+  const ordered = [...params.replaySamples].sort((a, b) => a.discoveredAt - b.discoveredAt);
+  const canSplitOos = ordered.length >= 10;
+  const splitIdx = canSplitOos ? Math.floor(ordered.length * 0.6) : ordered.length;
+  const trainSamples = ordered.slice(0, splitIdx);
+  const oosSamples = canSplitOos ? ordered.slice(splitIdx) : [];
+  const validationMode: LearningState['validationMode'] = canSplitOos
+    ? 'OOS_SPLIT'
+    : 'INSUFFICIENT_FOR_OOS';
+
+  const trainReports = challengers.map((c) =>
+    simulateStrategyOnReplaySamples(
+      c,
+      trainSamples,
+      params.activeConfig.initialCapitalSol,
+      params.activeConfig.terminalFilters
+    )
   );
+  const oosReports = canSplitOos
+    ? challengers.map((c) =>
+        simulateStrategyOnReplaySamples(
+          c,
+          oosSamples,
+          params.activeConfig.initialCapitalSol,
+          params.activeConfig.terminalFilters
+        )
+      )
+    : trainReports.map((tr) => ({
+        ...tr,
+        tradesCount: 0,
+        winsCount: 0,
+        winratePct: 0,
+        netPnlSol: 0,
+        profitFactor: 0,
+        maxDrawdownPct: 0,
+        sampleTickers: [],
+      }));
 
-  const baselineReport = rawReports.find((r) => r.strategyId === 'baseline') || rawReports[0] || null;
-  const baselinePnl = baselineReport?.netPnlSol ?? 0;
+  const trainBaselineIdx = trainReports.findIndex((r) => r.strategyId === 'baseline');
+  const baseIdx = trainBaselineIdx >= 0 ? trainBaselineIdx : 0;
+  const baselineTrainPnl = trainReports[baseIdx]?.netPnlSol ?? 0;
+  const baselineOosPnl = oosReports[baseIdx]?.netPnlSol ?? 0;
 
-  const reports = rawReports
-    .map((r) => ({
-      ...r,
-      vsBaselineDeltaSol: Number((r.netPnlSol - baselinePnl).toFixed(4)),
-    }))
-    .sort((a, b) => b.scoreComposite - a.scoreComposite);
+  // Merge strictly without leaking OOS metrics into selection order (sort ONLY by trainScoreComposite)
+  const mergedReports: BacktestReport[] = trainReports
+    .map((tr, i) => {
+      const oos = oosReports[i];
+      const oosDelta = canSplitOos ? Number((oos.netPnlSol - baselineOosPnl).toFixed(4)) : 0;
+      const trainDelta = Number((tr.netPnlSol - baselineTrainPnl).toFixed(4));
+      return {
+        ...tr,
+        validationMode,
+        tradesCount: canSplitOos ? oos.tradesCount : tr.tradesCount,
+        winsCount: canSplitOos ? oos.winsCount : tr.winsCount,
+        winratePct: canSplitOos ? oos.winratePct : tr.winratePct,
+        netPnlSol: canSplitOos ? oos.netPnlSol : tr.netPnlSol,
+        expectancySol: canSplitOos ? oos.expectancySol : tr.expectancySol,
+        profitFactor: canSplitOos ? oos.profitFactor : tr.profitFactor,
+        maxDrawdownPct: canSplitOos ? oos.maxDrawdownPct : tr.maxDrawdownPct,
+        vsBaselineDeltaSol: canSplitOos ? oosDelta : trainDelta,
+        sampleTickers: canSplitOos && oos.sampleTickers.length > 0 ? oos.sampleTickers : tr.sampleTickers,
+        trainTradesCount: tr.tradesCount,
+        trainNetPnlSol: tr.netPnlSol,
+        trainWinratePct: tr.winratePct,
+        trainScoreComposite: tr.scoreComposite,
+        oosTradesCount: canSplitOos ? oos.tradesCount : 0,
+        oosWinsCount: canSplitOos ? oos.winsCount : 0,
+        oosWinratePct: canSplitOos ? oos.winratePct : 0,
+        oosNetPnlSol: canSplitOos ? oos.netPnlSol : 0,
+        oosProfitFactor: canSplitOos ? oos.profitFactor : 0,
+        oosMaxDrawdownPct: canSplitOos ? oos.maxDrawdownPct : 0,
+        oosVsBaselineDeltaSol: oosDelta,
+      };
+    })
+    .sort((a, b) => b.trainScoreComposite - a.trainScoreComposite);
 
-  const bestStrategy = reports[0] || null;
-  const readiness = computeMainnetReadiness(closedSells, baselineReport);
+  const baselineReport = mergedReports.find((r) => r.strategyId === 'baseline') || mergedReports[0] || null;
+  const bestStrategy = mergedReports[0] || null;
+  const readiness = computeMainnetReadiness(closedSells, baselineReport, totalBuyFeesSol);
   const bracketInsights = computeBracketInsights(closedSells);
   const totalPricePoints = params.replaySamples.reduce((s, r) => s + r.priceSamples.length, 0);
   const evolutionLog = params.evolutionLog || [];
   const nextCycles = params.trainingCyclesPrev + 1;
 
   let defaultHypothesis =
-    params.replaySamples.length < 5
-      ? 'Collecte des trajectoires live en cours : laissez tourner 15–30 minutes pour accumuler assez de bougies réelles à rejouer.'
-      : bestStrategy && bestStrategy.strategyId !== 'baseline' && bestStrategy.vsBaselineDeltaSol > 0
-        ? `Le challenger « ${bestStrategy.name} » surpasse la stratégie active de +${bestStrategy.vsBaselineDeltaSol.toFixed(4)} SOL sur les ${params.replaySamples.length} mêmes coins observés.`
-        : `La stratégie active reste la meilleure sur les ${params.replaySamples.length} tokens observés (en attente de plus d'échantillons).`;
+    params.replaySamples.length < 10
+      ? `Collecte des trajectoires live (${params.replaySamples.length}/10 tokens requis pour le split 60% Train / 40% OOS) — données de marché réelles, exécution simulée.`
+      : bestStrategy && bestStrategy.strategyId !== 'baseline'
+        ? bestStrategy.oosTradesCount >= 30 && bestStrategy.oosVsBaselineDeltaSol > 0
+          ? `Le challenger « ${bestStrategy.name} » (sélectionné sur Train) surpasse la baseline hors-échantillon de +${bestStrategy.oosVsBaselineDeltaSol.toFixed(4)} SOL sur ${bestStrategy.oosTradesCount} trades OOS.`
+          : `Challenger Train : « ${bestStrategy.name} » (OOS : ${bestStrategy.oosVsBaselineDeltaSol >= 0 ? '+' : ''}${bestStrategy.oosVsBaselineDeltaSol.toFixed(4)} SOL sur ${bestStrategy.oosTradesCount}/30 trades OOS requis pour promotion auto).`
+        : `La stratégie active reste dominante sur la fenêtre Train (${trainSamples.length} tokens) et OOS (${oosSamples.length} tokens).`;
 
   if (params.aiCandidate?.summary) {
     defaultHypothesis = params.aiCandidate.summary;
@@ -1004,13 +1165,16 @@ export function runSelfLearningCycle(params: {
     trainingCycles: nextCycles,
     totalReplayTokens: params.replaySamples.length,
     totalPricePoints,
+    validationMode,
+    trainTokensCount: trainSamples.length,
+    oosTokensCount: oosSamples.length,
     activeStrategyId: 'baseline',
     autoEvolveEnabled: params.autoEvolveEnabled,
     readinessScore: readiness.readinessScore,
     isViableForMainnet: readiness.isViableForMainnet,
     readinessVerdict: readiness.readinessVerdict,
     readinessCriteria: readiness.readinessCriteria,
-    candidates: reports,
+    candidates: mergedReports,
     bestStrategy,
     aiHypothesisSummary: defaultHypothesis,
     aiProviderUsed: params.aiProviderUsed || 'Moteur Quant Replay (Local)',

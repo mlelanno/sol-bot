@@ -15,6 +15,7 @@ import {
   parseAiProposedStrategy,
   runSelfLearningCycle,
   simulateStrategyOnReplaySamples,
+  updateReplaySamples,
   type StrategyCandidate,
   type TokenReplaySample,
 } from './selfLearningEngine';
@@ -346,3 +347,161 @@ test('buildDailyDebriefReport summarizes wins, losses, vetos, and markdown repor
   assert.equal(report.topVetoReasons[1]?.reason, 'Top10 Holders > 25%');
   assert.ok(report.markdownReport.includes('WIN1'));
 });
+
+test('updateReplaySamples freezes discovery features (no lookahead) and rejects corrupted price jumps', () => {
+  const t0 = 1_700_000_000_000;
+  const initial = updateReplaySamples(
+    [],
+    [
+      {
+        mint: 'FreezeMint111',
+        ticker: 'FRZ',
+        name: 'Freeze Token',
+        launchpad: 'pump.fun',
+        ageMinutes: 2.0,
+        priceUsd: 0.00002,
+        marketCapUsd: 20_000,
+        liquidityUsd: 12_000,
+        volume5mUsd: 15_000,
+        buys5m: 40,
+        sells5m: 15,
+        top10HoldersPct: 16,
+        bundledWallets: 0,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        narrativeScore: 28,
+        kolSignals: [],
+        agentScore: 78,
+        discoveredAt: t0,
+        rugChecked: true,
+      },
+    ],
+    t0
+  );
+  assert.equal(initial.length, 1);
+
+  // Subsequent corrupted tick (30x price while MC drops) AND mutated future liquidity/score
+  const afterCorrupt = updateReplaySamples(
+    initial,
+    [
+      {
+        mint: 'FreezeMint111',
+        ticker: 'FRZ',
+        name: 'Freeze Token',
+        launchpad: 'pump.fun',
+        ageMinutes: 4.0,
+        priceUsd: 0.0006,
+        marketCapUsd: 19_000,
+        liquidityUsd: 99_000,
+        volume5mUsd: 90_000,
+        buys5m: 200,
+        sells5m: 20,
+        top10HoldersPct: 5,
+        bundledWallets: 0,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        narrativeScore: 45,
+        kolSignals: [{ wallet: 'W', name: 'Cented', solSpent: 2 }],
+        agentScore: 99,
+        discoveredAt: t0,
+        rugChecked: true,
+      },
+    ],
+    t0 + 15_000
+  );
+  // Corrupted tick must be skipped; entry-time features remain frozen
+  assert.equal(afterCorrupt[0].priceSamples.length, 1);
+  assert.equal(afterCorrupt[0].liquidityUsd, 12_000);
+  assert.equal(afterCorrupt[0].agentScore, 78);
+  assert.equal(afterCorrupt[0].kolCount, 0);
+
+  // Valid proportional tick (+2x price & MC) appends price point but still preserves t=0 features
+  const afterValid = updateReplaySamples(
+    afterCorrupt,
+    [
+      {
+        mint: 'FreezeMint111',
+        ticker: 'FRZ',
+        name: 'Freeze Token',
+        launchpad: 'pump.fun',
+        ageMinutes: 5.0,
+        priceUsd: 0.00004,
+        marketCapUsd: 40_000,
+        liquidityUsd: 30_000,
+        volume5mUsd: 60_000,
+        buys5m: 140,
+        sells5m: 35,
+        top10HoldersPct: 9,
+        bundledWallets: 0,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        narrativeScore: 40,
+        kolSignals: [{ wallet: 'W', name: 'Cented', solSpent: 2 }],
+        agentScore: 95,
+        discoveredAt: t0,
+        rugChecked: true,
+      },
+    ],
+    t0 + 30_000
+  );
+  assert.equal(afterValid[0].priceSamples.length, 2);
+  assert.equal(afterValid[0].liquidityUsd, 12_000);
+  assert.equal(afterValid[0].agentScore, 78);
+  assert.equal(afterValid[0].peakMcUsd, 40_000);
+});
+
+test('runSelfLearningCycle applies chronological 60/40 Train/OOS split when >= 10 tokens', () => {
+  const baseT = 1_700_000_000_000;
+  const samples: TokenReplaySample[] = Array.from({ length: 10 }, (_, idx) =>
+    buildReplaySample({
+      mint: `SplitMint${idx}`,
+      ticker: `SPL${idx}`,
+      discoveredAt: baseT + idx * 60_000,
+      liquidityUsd: 16_000,
+      ageMinutesAtDiscovery: 2.0,
+    })
+  );
+
+  const state = runSelfLearningCycle({
+    activeConfig: DEFAULT_TRADER_CONFIG,
+    trades: [],
+    replaySamples: samples,
+    trainingCyclesPrev: 0,
+    autoEvolveEnabled: false,
+  });
+
+  assert.equal(state.validationMode, 'OOS_SPLIT');
+  assert.equal(state.trainTokensCount, 6);
+  assert.equal(state.oosTokensCount, 4);
+  const baseline = state.candidates.find((c) => c.strategyId === 'baseline');
+  assert.ok(baseline);
+  assert.equal(baseline.validationMode, 'OOS_SPLIT');
+  assert.equal(baseline.trainTradesCount, 6);
+  assert.equal(baseline.oosTradesCount, 4);
+  assert.equal(baseline.tradesCount, 4); // OOS tradesCount exposed directly on report
+});
+
+test('computeMainnetReadiness deducts totalBuyFeesSol from expectancy criterion', () => {
+  const trades: TradeRecord[] = Array.from({ length: 30 }, (_, idx) => ({
+    id: `sell-${idx}`,
+    timestamp: '2026-12-01T10:00:00Z',
+    action: 'SELL',
+    mint: `Mint${idx}`,
+    ticker: `TK${idx}`,
+    priceUsd: 0.00003,
+    mcUsd: 30_000,
+    amountSol: 0.1,
+    pnlSol: 0.002,
+    pnlPct: 2,
+    feesSol: 0.001,
+    reason: 'TP1_PARTIAL',
+    kols: [],
+  }));
+  // Sum of SELL pnlSol is +0.06 SOL, but with 0.08 SOL buy fees, net PnL is -0.02 SOL -> negative expectancy!
+  const readiness = computeMainnetReadiness(trades, null, 0.08);
+  const expCrit = readiness.readinessCriteria.find((c) => c.id === 'expectancy');
+  assert.ok(expCrit);
+  assert.equal(expCrit.passed, false);
+  assert.equal(readiness.isViableForMainnet, false);
+});
+

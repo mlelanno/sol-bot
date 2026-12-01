@@ -1,3 +1,59 @@
+export type TerminalStage = 'NEW' | 'SOON' | 'MIGRATED' | 'OUT_OF_SCOPE';
+
+export interface TerminalFiltersConfig {
+  strictOnly: boolean;
+  hideMayhemMode: boolean;
+  enabledStages: {
+    newPairs: boolean;
+    soon: boolean;
+    migrated: boolean;
+  };
+  newPairs: {
+    maxAgeMinutes: number;
+    minVolumeUsd: number;
+    minMarketCapUsd: number;
+  };
+  soon: {
+    maxAgeMinutes: number;
+    maxDevHoldingPct: number;
+    maxSnipersHoldingPct: number;
+    maxBundlesHoldingPct: number;
+    minVolumeUsd: number;
+    minMarketCapUsd: number;
+  };
+  migrated: {
+    minMarketCapUsd: number;
+    minTotalFeesSol: number;
+  };
+}
+
+export const DEFAULT_TERMINAL_FILTERS: TerminalFiltersConfig = {
+  strictOnly: true,
+  hideMayhemMode: true,
+  enabledStages: {
+    newPairs: true,
+    soon: true,
+    migrated: true,
+  },
+  newPairs: {
+    maxAgeMinutes: 1,
+    minVolumeUsd: 2500,
+    minMarketCapUsd: 4000,
+  },
+  soon: {
+    maxAgeMinutes: 45,
+    maxDevHoldingPct: 15,
+    maxSnipersHoldingPct: 35,
+    maxBundlesHoldingPct: 35,
+    minVolumeUsd: 4000,
+    minMarketCapUsd: 4700,
+  },
+  migrated: {
+    minMarketCapUsd: 8000,
+    minTotalFeesSol: 2,
+  },
+};
+
 export interface TraderConfig {
   botPaused: boolean;
   initialCapitalSol: number;
@@ -17,9 +73,84 @@ export interface TraderConfig {
   minBuySellRatio?: number; // Learned min buys/sells ratio (default 1.0)
   maxTop10Pct?: number; // Learned max Top10 concentration (default 25%)
   minLiqMcRatioPct?: number; // Learned min Liquidity/MarketCap % (default 8%)
+  terminalFilters?: TerminalFiltersConfig;
   useTrailingStop: false; // Explicitly disabled per trader profile
   ollamaUrl: string;
   ollamaModel: string;
+}
+
+export function cloneTerminalFilters(
+  src?: Partial<TerminalFiltersConfig> | null
+): TerminalFiltersConfig {
+  return {
+    strictOnly: typeof src?.strictOnly === 'boolean' ? src.strictOnly : DEFAULT_TERMINAL_FILTERS.strictOnly,
+    hideMayhemMode:
+      typeof src?.hideMayhemMode === 'boolean' ? src.hideMayhemMode : DEFAULT_TERMINAL_FILTERS.hideMayhemMode,
+    enabledStages: {
+      newPairs:
+        typeof src?.enabledStages?.newPairs === 'boolean'
+          ? src.enabledStages.newPairs
+          : DEFAULT_TERMINAL_FILTERS.enabledStages.newPairs,
+      soon:
+        typeof src?.enabledStages?.soon === 'boolean'
+          ? src.enabledStages.soon
+          : DEFAULT_TERMINAL_FILTERS.enabledStages.soon,
+      migrated:
+        typeof src?.enabledStages?.migrated === 'boolean'
+          ? src.enabledStages.migrated
+          : DEFAULT_TERMINAL_FILTERS.enabledStages.migrated,
+    },
+    newPairs: {
+      maxAgeMinutes:
+        typeof src?.newPairs?.maxAgeMinutes === 'number' && Number.isFinite(src.newPairs.maxAgeMinutes)
+          ? Math.max(0.2, Math.min(30, src.newPairs.maxAgeMinutes))
+          : DEFAULT_TERMINAL_FILTERS.newPairs.maxAgeMinutes,
+      minVolumeUsd:
+        typeof src?.newPairs?.minVolumeUsd === 'number' && Number.isFinite(src.newPairs.minVolumeUsd)
+          ? Math.max(0, src.newPairs.minVolumeUsd)
+          : DEFAULT_TERMINAL_FILTERS.newPairs.minVolumeUsd,
+      minMarketCapUsd:
+        typeof src?.newPairs?.minMarketCapUsd === 'number' && Number.isFinite(src.newPairs.minMarketCapUsd)
+          ? Math.max(0, src.newPairs.minMarketCapUsd)
+          : DEFAULT_TERMINAL_FILTERS.newPairs.minMarketCapUsd,
+    },
+    soon: {
+      maxAgeMinutes:
+        typeof src?.soon?.maxAgeMinutes === 'number' && Number.isFinite(src.soon.maxAgeMinutes)
+          ? Math.max(1, Math.min(240, src.soon.maxAgeMinutes))
+          : DEFAULT_TERMINAL_FILTERS.soon.maxAgeMinutes,
+      maxDevHoldingPct:
+        typeof src?.soon?.maxDevHoldingPct === 'number' && Number.isFinite(src.soon.maxDevHoldingPct)
+          ? Math.max(0, Math.min(100, src.soon.maxDevHoldingPct))
+          : DEFAULT_TERMINAL_FILTERS.soon.maxDevHoldingPct,
+      maxSnipersHoldingPct:
+        typeof src?.soon?.maxSnipersHoldingPct === 'number' && Number.isFinite(src.soon.maxSnipersHoldingPct)
+          ? Math.max(0, Math.min(100, src.soon.maxSnipersHoldingPct))
+          : DEFAULT_TERMINAL_FILTERS.soon.maxSnipersHoldingPct,
+      maxBundlesHoldingPct:
+        typeof src?.soon?.maxBundlesHoldingPct === 'number' && Number.isFinite(src.soon.maxBundlesHoldingPct)
+          ? Math.max(0, Math.min(100, src.soon.maxBundlesHoldingPct))
+          : DEFAULT_TERMINAL_FILTERS.soon.maxBundlesHoldingPct,
+      minVolumeUsd:
+        typeof src?.soon?.minVolumeUsd === 'number' && Number.isFinite(src.soon.minVolumeUsd)
+          ? Math.max(0, src.soon.minVolumeUsd)
+          : DEFAULT_TERMINAL_FILTERS.soon.minVolumeUsd,
+      minMarketCapUsd:
+        typeof src?.soon?.minMarketCapUsd === 'number' && Number.isFinite(src.soon.minMarketCapUsd)
+          ? Math.max(0, src.soon.minMarketCapUsd)
+          : DEFAULT_TERMINAL_FILTERS.soon.minMarketCapUsd,
+    },
+    migrated: {
+      minMarketCapUsd:
+        typeof src?.migrated?.minMarketCapUsd === 'number' && Number.isFinite(src.migrated.minMarketCapUsd)
+          ? Math.max(0, src.migrated.minMarketCapUsd)
+          : DEFAULT_TERMINAL_FILTERS.migrated.minMarketCapUsd,
+      minTotalFeesSol:
+        typeof src?.migrated?.minTotalFeesSol === 'number' && Number.isFinite(src.migrated.minTotalFeesSol)
+          ? Math.max(0, src.migrated.minTotalFeesSol)
+          : DEFAULT_TERMINAL_FILTERS.migrated.minTotalFeesSol,
+    },
+  };
 }
 
 export const DEFAULT_TRADER_CONFIG: TraderConfig = {
@@ -29,7 +160,7 @@ export const DEFAULT_TRADER_CONFIG: TraderConfig = {
   reserveFloorPct: 50,
   maxOpenPositions: 4,
   dailyKillSwitchPct: -30,
-  maxTokenAgeMinutes: 10,
+  maxTokenAgeMinutes: 45,
   minScore: 60,
   tp1Multiple: 2.0,
   tp1SellPct: 50,
@@ -41,6 +172,7 @@ export const DEFAULT_TRADER_CONFIG: TraderConfig = {
   minBuySellRatio: 1.0,
   maxTop10Pct: 25,
   minLiqMcRatioPct: 8,
+  terminalFilters: cloneTerminalFilters(DEFAULT_TERMINAL_FILTERS),
   useTrailingStop: false,
   ollamaUrl: 'http://localhost:11434/api/generate',
   ollamaModel: 'qwen3.5:9b',
@@ -77,10 +209,19 @@ export interface TrenchToken {
   marketCapUsd: number;
   liquidityUsd: number;
   volume5mUsd: number;
+  volume1hUsd?: number;
+  volume24hUsd?: number;
+  totalFeesSol?: number;
   buys5m: number;
   sells5m: number;
   top10HoldersPct: number;
   bundledWallets: number;
+  devHoldingPct?: number;
+  snipersHoldingPct?: number;
+  bundlesHoldingPct?: number;
+  isMigrated?: boolean;
+  mayhemMode?: boolean;
+  terminalStage?: TerminalStage;
   mintAuthorityActive: boolean;
   freezeAuthorityActive: boolean;
   narrativeScore: number; // 0-45
@@ -92,10 +233,214 @@ export interface TrenchToken {
   rugChecked?: boolean;
 }
 
+export interface TerminalStageClassification {
+  stage: TerminalStage;
+  matched: boolean;
+  summary: string;
+  reasons: string[];
+  effectiveVolumeUsd: number;
+  effectiveFeesSol: number;
+}
+
+export function isTokenMigratedPool(
+  token: Pick<TrenchToken, 'isMigrated' | 'dexId'>
+): boolean {
+  if (token.isMigrated === true) return true;
+  if (token.isMigrated === false) return false;
+  const dex = (token.dexId || '').toLowerCase();
+  return /pumpswap|raydium|meteora|orca/.test(dex) && !/pumpfun|pump\.fun/.test(dex);
+}
+
+export function classifyTerminalToken(
+  token: Pick<
+    TrenchToken,
+    | 'ageMinutes'
+    | 'marketCapUsd'
+    | 'volume5mUsd'
+    | 'volume1hUsd'
+    | 'volume24hUsd'
+    | 'totalFeesSol'
+    | 'dexId'
+    | 'isMigrated'
+    | 'mayhemMode'
+    | 'devHoldingPct'
+    | 'snipersHoldingPct'
+    | 'bundlesHoldingPct'
+    | 'bundledWallets'
+  >,
+  rawFilters?: Partial<TerminalFiltersConfig> | null
+): TerminalStageClassification {
+  const filters = cloneTerminalFilters(rawFilters);
+  const effectiveVolumeUsd = Math.max(token.volume5mUsd || 0, token.volume1hUsd || 0);
+  const solUsd = 185;
+  const effectiveFeesSol =
+    typeof token.totalFeesSol === 'number' && Number.isFinite(token.totalFeesSol)
+      ? token.totalFeesSol
+      : Number(
+          (
+            (Math.max(token.volume24hUsd || 0, token.volume1hUsd || 0, token.volume5mUsd || 0) * 0.01) /
+            solUsd
+          ).toFixed(2)
+        );
+
+  if (filters.hideMayhemMode && token.mayhemMode) {
+    return {
+      stage: 'OUT_OF_SCOPE',
+      matched: false,
+      summary: 'Mayhem mode masqué par vos paramètres Terminal',
+      reasons: ['Mayhem mode activé (Hide)'],
+      effectiveVolumeUsd,
+      effectiveFeesSol,
+    };
+  }
+
+  const migrated = isTokenMigratedPool(token);
+
+  if (migrated) {
+    if (!filters.enabledStages.migrated) {
+      return {
+        stage: 'OUT_OF_SCOPE',
+        matched: false,
+        summary: 'Stage Migrated désactivé',
+        reasons: ['Stage Migrated désactivé'],
+        effectiveVolumeUsd,
+        effectiveFeesSol,
+      };
+    }
+
+    const reasons: string[] = [];
+    if (token.marketCapUsd < filters.migrated.minMarketCapUsd) {
+      reasons.push(
+        `Migrated MC $${Math.round(token.marketCapUsd).toLocaleString()} < $${filters.migrated.minMarketCapUsd.toLocaleString()}`
+      );
+    }
+    if (effectiveFeesSol < filters.migrated.minTotalFeesSol) {
+      reasons.push(
+        `Total fees ${effectiveFeesSol.toFixed(2)} SOL < ${filters.migrated.minTotalFeesSol} SOL`
+      );
+    }
+
+    if (reasons.length === 0) {
+      return {
+        stage: 'MIGRATED',
+        matched: true,
+        summary: `MIGRATED (${token.dexId || 'DEX'}) · MC $${(token.marketCapUsd / 1000).toFixed(1)}k · Fees ${effectiveFeesSol.toFixed(2)} SOL`,
+        reasons: [],
+        effectiveVolumeUsd,
+        effectiveFeesSol,
+      };
+    }
+
+    return {
+      stage: 'OUT_OF_SCOPE',
+      matched: false,
+      summary: `Migrated hors critères : ${reasons.join(' · ')}`,
+      reasons,
+      effectiveVolumeUsd,
+      effectiveFeesSol,
+    };
+  }
+
+  // Pre-migration bonding curve stages: New Pairs (<=1m) first, then Soon (<=45m)
+  const newReasons: string[] = [];
+  if (filters.enabledStages.newPairs && token.ageMinutes <= filters.newPairs.maxAgeMinutes) {
+    if (effectiveVolumeUsd < filters.newPairs.minVolumeUsd) {
+      newReasons.push(
+        `New Vol $${Math.round(effectiveVolumeUsd).toLocaleString()} < $${filters.newPairs.minVolumeUsd.toLocaleString()}`
+      );
+    }
+    if (token.marketCapUsd < filters.newPairs.minMarketCapUsd) {
+      newReasons.push(
+        `New MC $${Math.round(token.marketCapUsd).toLocaleString()} < $${filters.newPairs.minMarketCapUsd.toLocaleString()}`
+      );
+    }
+    if (newReasons.length === 0) {
+      return {
+        stage: 'NEW',
+        matched: true,
+        summary: `NEW (${token.ageMinutes.toFixed(1)}m <= ${filters.newPairs.maxAgeMinutes}m) · Vol $${(effectiveVolumeUsd / 1000).toFixed(1)}k · MC $${(token.marketCapUsd / 1000).toFixed(1)}k`,
+        reasons: [],
+        effectiveVolumeUsd,
+        effectiveFeesSol,
+      };
+    }
+  }
+
+  if (filters.enabledStages.soon) {
+    const soonReasons: string[] = [];
+    if (token.ageMinutes > filters.soon.maxAgeMinutes) {
+      soonReasons.push(`Âge ${token.ageMinutes.toFixed(1)}m > ${filters.soon.maxAgeMinutes}m max (Soon)`);
+    }
+    if (effectiveVolumeUsd < filters.soon.minVolumeUsd) {
+      soonReasons.push(
+        `Soon Vol $${Math.round(effectiveVolumeUsd).toLocaleString()} < $${filters.soon.minVolumeUsd.toLocaleString()}`
+      );
+    }
+    if (token.marketCapUsd < filters.soon.minMarketCapUsd) {
+      soonReasons.push(
+        `Soon MC $${Math.round(token.marketCapUsd).toLocaleString()} < $${filters.soon.minMarketCapUsd.toLocaleString()}`
+      );
+    }
+    const devPct = token.devHoldingPct ?? 0;
+    const snipersPct = token.snipersHoldingPct ?? 0;
+    const bundlesPct = token.bundlesHoldingPct ?? (token.bundledWallets >= 4 ? 40 : 0);
+
+    if (devPct > filters.soon.maxDevHoldingPct) {
+      soonReasons.push(`Dev ${devPct.toFixed(1)}% > ${filters.soon.maxDevHoldingPct}% max`);
+    }
+    if (snipersPct > filters.soon.maxSnipersHoldingPct) {
+      soonReasons.push(`Snipers ${snipersPct.toFixed(1)}% > ${filters.soon.maxSnipersHoldingPct}% max`);
+    }
+    if (bundlesPct > filters.soon.maxBundlesHoldingPct) {
+      soonReasons.push(`Bundles ${bundlesPct.toFixed(1)}% > ${filters.soon.maxBundlesHoldingPct}% max`);
+    }
+
+    if (soonReasons.length === 0) {
+      return {
+        stage: 'SOON',
+        matched: true,
+        summary: `SOON (${token.ageMinutes.toFixed(1)}m <= ${filters.soon.maxAgeMinutes}m) · Vol $${(effectiveVolumeUsd / 1000).toFixed(1)}k · MC $${(token.marketCapUsd / 1000).toFixed(1)}k`,
+        reasons: [],
+        effectiveVolumeUsd,
+        effectiveFeesSol,
+      };
+    }
+
+    const combinedReasons =
+      token.ageMinutes <= filters.newPairs.maxAgeMinutes && newReasons.length > 0
+        ? newReasons
+        : soonReasons;
+
+    return {
+      stage: 'OUT_OF_SCOPE',
+      matched: false,
+      summary: `Hors filtres Terminal : ${combinedReasons.join(' · ')}`,
+      reasons: combinedReasons,
+      effectiveVolumeUsd,
+      effectiveFeesSol,
+    };
+  }
+
+  const fallbackReasons =
+    newReasons.length > 0
+      ? newReasons
+      : [`Hors fenêtre New (${token.ageMinutes.toFixed(1)}m > ${filters.newPairs.maxAgeMinutes}m)`];
+
+  return {
+    stage: 'OUT_OF_SCOPE',
+    matched: false,
+    summary: `Hors filtres Terminal : ${fallbackReasons.join(' · ')}`,
+    reasons: fallbackReasons,
+    effectiveVolumeUsd,
+    effectiveFeesSol,
+  };
+}
+
 export interface ActivePosition {
   mint: string;
   ticker: string;
   name: string;
+  poolAddress?: string;
   entryPriceUsd: number;
   currentPriceUsd: number;
   entryMcUsd: number;
@@ -112,6 +457,63 @@ export interface ActivePosition {
   kols: string[];
   openedAt: number; // epoch ms
   exitPlan: string;
+}
+
+export interface LivePriceQuote {
+  priceUsd: number;
+  marketCapUsd: number;
+  liquidityUsd: number;
+  pairAddress?: string;
+}
+
+export interface PriceTickValidation {
+  valid: boolean;
+  reason?: string;
+}
+
+/**
+ * Rejects anomalous multi-pair pricing spikes (e.g. SUNSLOTH +30.98x jump on a secondary pool
+ * while Market Cap drops or remains flat).
+ */
+export function validatePositionPriceTick(
+  pos: Pick<ActivePosition, 'entryPriceUsd' | 'entryMcUsd' | 'poolAddress'>,
+  live: LivePriceQuote
+): PriceTickValidation {
+  if (!Number.isFinite(live.priceUsd) || live.priceUsd <= 0) {
+    return { valid: false, reason: 'Invalid zero/non-finite live price' };
+  }
+
+  const priceRatio = pos.entryPriceUsd > 0 ? live.priceUsd / pos.entryPriceUsd : 1;
+
+  if (pos.entryPriceUsd > 0 && pos.entryMcUsd > 0 && live.marketCapUsd > 0) {
+    const mcRatio = live.marketCapUsd / pos.entryMcUsd;
+    if (mcRatio > 0) {
+      const supplyRatio = priceRatio / mcRatio;
+      if (supplyRatio > 2.5 || supplyRatio < 0.4) {
+        return {
+          valid: false,
+          reason: `Price/MC divergence (${priceRatio.toFixed(2)}x price vs ${mcRatio.toFixed(2)}x MC)`,
+        };
+      }
+    }
+  }
+
+  if (pos.poolAddress && live.pairAddress && live.pairAddress !== pos.poolAddress) {
+    if (live.liquidityUsd > 0 && live.liquidityUsd < 1000) {
+      return {
+        valid: false,
+        reason: `Illiquid secondary pool switch (${live.pairAddress} liq $${Math.round(live.liquidityUsd)})`,
+      };
+    }
+    if (priceRatio > 2.5 && (!live.marketCapUsd || live.marketCapUsd <= 0)) {
+      return {
+        valid: false,
+        reason: `Unverified pool switch spike (${priceRatio.toFixed(2)}x without MarketCap anchor)`,
+      };
+    }
+  }
+
+  return { valid: true };
 }
 
 export interface RealisticExecutionCost {
@@ -366,22 +768,36 @@ export function evaluateRiskGuard(
   if ((metrics.activePositionsCount ?? 0) >= maxOpen) {
     reasons.push(`Max open positions reached (${metrics.activePositionsCount}/${maxOpen})`);
   }
-  if (token.launchpad !== 'pump.fun' && token.ageMinutes > config.maxTokenAgeMinutes) {
-    reasons.push(`Not an ultra-early Pump.fun trench (${token.ageMinutes.toFixed(1)}m)`);
-  } else if (token.ageMinutes > config.maxTokenAgeMinutes) {
-    reasons.push(`Token too old (${token.ageMinutes.toFixed(1)}m > ${config.maxTokenAgeMinutes}m max)`);
+  const filters = cloneTerminalFilters(config.terminalFilters);
+  const strictTerminal = filters.strictOnly !== false;
+  const stageCheck = classifyTerminalToken(token, filters);
+
+  if (strictTerminal) {
+    if (!stageCheck.matched) {
+      reasons.push(`Hors filtres Terminal (${stageCheck.reasons.join(' · ')})`);
+    }
+  } else {
+    if (token.launchpad !== 'pump.fun' && token.ageMinutes > config.maxTokenAgeMinutes) {
+      reasons.push(`Not an ultra-early Pump.fun trench (${token.ageMinutes.toFixed(1)}m)`);
+    } else if (token.ageMinutes > config.maxTokenAgeMinutes) {
+      reasons.push(`Token too old (${token.ageMinutes.toFixed(1)}m > ${config.maxTokenAgeMinutes}m max)`);
+    }
   }
+
   if (token.mintAuthorityActive) {
     reasons.push('Mint authority active');
   }
   if (token.freezeAuthorityActive) {
     reasons.push('Freeze authority active');
   }
-  if (token.rugChecked === false) {
-    reasons.push('Contrat non audité (RugCheck en attente — entrée aveugle interdite)');
+  if (token.rugChecked !== true) {
+    reasons.push('Contrat non audité (RugCheck requis — entrée aveugle interdite)');
   }
   const maxTop10 = config.maxTop10Pct ?? 25;
-  const minLiq = config.minLiquidityUsd ?? 4000;
+  const isBondingCurveStage = stageCheck.stage === 'NEW' || stageCheck.stage === 'SOON';
+  const minLiq = strictTerminal && isBondingCurveStage
+    ? Math.min(config.minLiquidityUsd ?? 4000, 1500)
+    : (config.minLiquidityUsd ?? 4000);
   const minBsRatio = config.minBuySellRatio ?? 1.0;
   const minLiqMcRatioPct = config.minLiqMcRatioPct ?? 8;
   const liqMcRatioPct = token.marketCapUsd > 0 ? (token.liquidityUsd / token.marketCapUsd) * 100 : 0;
@@ -396,7 +812,7 @@ export function evaluateRiskGuard(
   if (token.liquidityUsd < minLiq) {
     reasons.push(`Liquidity too thin ($${Math.round(token.liquidityUsd).toLocaleString()} < $${minLiq.toLocaleString()})`);
   }
-  if (token.marketCapUsd < 8000) {
+  if (!strictTerminal && token.marketCapUsd < 8000) {
     reasons.push(`Market cap below floor ($${Math.round(token.marketCapUsd).toLocaleString()} < $8,000)`);
   }
   if (token.marketCapUsd > 0 && liqMcRatioPct < minLiqMcRatioPct) {
@@ -423,11 +839,12 @@ export function evaluateRiskGuard(
     liquidityUsd: token.liquidityUsd,
     side: 'BUY',
   });
+  const maxAllowedDragPct = strictTerminal && isBondingCurveStage ? 22 : 15;
 
   if (targetSol < 0.05) {
     reasons.push(`Ticket trop petit (${targetSol.toFixed(4)} SOL < 0.05 SOL : mangé par les frais Jito)`);
-  } else if (execCost.roundTripDragPct > 15) {
-    reasons.push(`Friction aller-retour excessive (${execCost.roundTripDragPct.toFixed(1)}% > 15%)`);
+  } else if (execCost.roundTripDragPct > maxAllowedDragPct) {
+    reasons.push(`Friction aller-retour excessive (${execCost.roundTripDragPct.toFixed(1)}% > ${maxAllowedDragPct}%)`);
   }
 
   const hierarchy = computeCapitalHierarchy(
@@ -675,8 +1092,9 @@ export function computePortfolioMetrics(
     }
   }
 
+  const netTotalPnlSol = totalPnlSol - totalBuyFeesSol;
   const lockedSol = positions.reduce((sum, p) => sum + (p.remainingSol || 0), 0);
-  const solBalance = Math.max(0, config.initialCapitalSol + totalPnlSol - totalBuyFeesSol);
+  const solBalance = Math.max(0, config.initialCapitalSol + netTotalPnlSol);
   const availableSol = Math.max(0, solBalance - lockedSol);
   const dailyDrawdownPct =
     config.initialCapitalSol > 0 ? Number(((dailyPnlSol / config.initialCapitalSol) * 100).toFixed(2)) : 0;
@@ -685,8 +1103,8 @@ export function computePortfolioMetrics(
     solBalance: Number(solBalance.toFixed(4)),
     availableSol: Number(availableSol.toFixed(4)),
     lockedSol: Number(lockedSol.toFixed(4)),
-    totalPnlSol: Number(totalPnlSol.toFixed(4)),
-    totalPnlPct: Number(((totalPnlSol / config.initialCapitalSol) * 100).toFixed(2)),
+    totalPnlSol: Number(netTotalPnlSol.toFixed(4)),
+    totalPnlPct: Number(((netTotalPnlSol / config.initialCapitalSol) * 100).toFixed(2)),
     dailyPnlSol: Number(dailyPnlSol.toFixed(4)),
     dailyDrawdownPct,
     dailyKillSwitchTriggered: dailyDrawdownPct <= config.dailyKillSwitchPct,
@@ -874,44 +1292,111 @@ export function evaluateFiveAgentSquad(
   const effectiveNarrativeScore = narrativeOverride
     ? narrativeOverride.strength
     : token.narrativeScore;
-  const risk = evaluateRiskGuard(token, config, metrics, alreadyOpen, effectiveNarrativeScore);
-  const isShill = narrativeOverride ? narrativeOverride.shill : effectiveNarrativeScore < 15;
+  const filters = cloneTerminalFilters(config.terminalFilters);
+  const strictTerminal = filters.strictOnly !== false;
+  const stageCheck = classifyTerminalToken(token, filters);
 
-  const scoutPass = token.ageMinutes <= config.maxTokenAgeMinutes && token.marketCapUsd >= 8000;
+  const scoutPass = strictTerminal
+    ? stageCheck.matched
+    : token.ageMinutes <= config.maxTokenAgeMinutes && token.marketCapUsd >= 8000;
   const kolNames = token.kolSignals.map((k) => k.name).slice(0, 3).join(', ') || `${token.buys5m} buys/5m`;
   const j7Count = token.kolSignals.filter((k) => k.fromJ7Tracker).length;
 
+  const isBondingCurveStage = stageCheck.stage === 'NEW' || stageCheck.stage === 'SOON';
+  const minLiq = strictTerminal && isBondingCurveStage
+    ? Math.min(config.minLiquidityUsd ?? 4000, 1500)
+    : (config.minLiquidityUsd ?? 4000);
+  const devOk =
+    stageCheck.stage !== 'SOON' || (token.devHoldingPct ?? 0) <= filters.soon.maxDevHoldingPct;
+  const snipersOk =
+    stageCheck.stage !== 'SOON' || (token.snipersHoldingPct ?? 0) <= filters.soon.maxSnipersHoldingPct;
+  const bundlesPctOk =
+    stageCheck.stage !== 'SOON' ||
+    (token.bundlesHoldingPct ?? (token.bundledWallets >= 4 ? 40 : 0)) <= filters.soon.maxBundlesHoldingPct;
+
   const chainPass =
-    token.rugChecked !== false &&
+    token.rugChecked === true &&
     !token.mintAuthorityActive &&
     !token.freezeAuthorityActive &&
     token.top10HoldersPct <= (config.maxTop10Pct ?? 25) &&
     token.bundledWallets < 4 &&
-    token.liquidityUsd >= (config.minLiquidityUsd ?? 4000);
+    devOk &&
+    snipersOk &&
+    bundlesPctOk &&
+    token.liquidityUsd >= minLiq;
 
   const hasOfficialX = token.twitterPulse?.hasOfficialX ?? (token.twitterPulse?.caPosted ?? effectiveNarrativeScore >= 20);
   const boostsActive = token.twitterPulse?.boostsActive ?? 0;
   const xMentions = token.twitterPulse?.mentions5m ?? (effectiveNarrativeScore >= 25 ? 38 : 9);
+  const isShill = narrativeOverride?.shill ?? false;
   const narrativePass = !isShill && effectiveNarrativeScore >= 18;
 
+  const risk = evaluateRiskGuard(token, config, metrics, alreadyOpen, effectiveNarrativeScore);
   const riskPass = risk.approved;
   const allApproved = scoutPass && chainPass && narrativePass && riskPass;
+
+  const targetMcFloor =
+    stageCheck.stage === 'NEW'
+      ? filters.newPairs.minMarketCapUsd
+      : stageCheck.stage === 'SOON'
+        ? filters.soon.minMarketCapUsd
+        : filters.migrated.minMarketCapUsd;
 
   const steps: AgentStepReport[] = [
     {
       agentId: 'scout',
       agentName: '01. Trench Radar',
-      roleTitle: 'Full New Trench <10m',
+      roleTitle: strictTerminal ? 'New (<1m) · Soon (<45m) · Migrated' : 'Full New Trench <10m',
       verdict: scoutPass ? 'PASS' : 'VETO',
-      metric: `${token.ageMinutes.toFixed(1)}m · $${(token.marketCapUsd / 1000).toFixed(1)}k`,
+      metric: strictTerminal
+        ? `${stageCheck.stage} · ${token.ageMinutes.toFixed(1)}m · $${(token.marketCapUsd / 1000).toFixed(1)}k`
+        : `${token.ageMinutes.toFixed(1)}m · $${(token.marketCapUsd / 1000).toFixed(1)}k`,
       summary: scoutPass
-        ? `Nouveau token ${token.dexId || token.launchpad} (${token.ageMinutes.toFixed(1)}m) · ${kolNames}.`
-        : `Hors fenêtre Full New Trench (${token.ageMinutes.toFixed(1)}m · $${(token.marketCapUsd / 1000).toFixed(1)}k MC).`,
-      checks: [
-        { label: 'Âge Live', actual: `${token.ageMinutes.toFixed(1)}m`, target: `<= ${config.maxTokenAgeMinutes}m`, passed: token.ageMinutes <= config.maxTokenAgeMinutes },
-        { label: 'Market Cap', actual: `$${(token.marketCapUsd / 1000).toFixed(1)}k`, target: '>= $8k', passed: token.marketCapUsd >= 8000 },
-        { label: 'Flux 5m', actual: `${token.buys5m}B / ${token.sells5m}S`, target: '>= 5 buys', passed: token.buys5m >= 5 || token.kolSignals.length >= 1 },
-      ],
+        ? `Filtre Terminal [${stageCheck.stage}] validé : ${token.dexId || token.launchpad} (${token.ageMinutes.toFixed(1)}m) · ${kolNames}.`
+        : strictTerminal
+          ? `${stageCheck.summary}.`
+          : `Hors fenêtre Full New Trench (${token.ageMinutes.toFixed(1)}m · $${(token.marketCapUsd / 1000).toFixed(1)}k MC).`,
+      checks: strictTerminal
+        ? [
+            {
+              label: 'Stage Terminal',
+              actual: stageCheck.stage,
+              target: 'NEW / SOON / MIGRATED',
+              passed: stageCheck.matched,
+            },
+            {
+              label: 'Market Cap',
+              actual: `$${(token.marketCapUsd / 1000).toFixed(1)}k`,
+              target: `>= $${(targetMcFloor / 1000).toFixed(1)}k`,
+              passed: token.marketCapUsd >= targetMcFloor,
+            },
+            stageCheck.stage === 'MIGRATED'
+              ? {
+                  label: 'Total Fees',
+                  actual: `${stageCheck.effectiveFeesSol.toFixed(2)} SOL`,
+                  target: `>= ${filters.migrated.minTotalFeesSol} SOL`,
+                  passed: stageCheck.effectiveFeesSol >= filters.migrated.minTotalFeesSol,
+                }
+              : {
+                  label: 'Volume',
+                  actual: `$${(stageCheck.effectiveVolumeUsd / 1000).toFixed(1)}k`,
+                  target: `>= $${(
+                    (stageCheck.stage === 'NEW'
+                      ? filters.newPairs.minVolumeUsd
+                      : filters.soon.minVolumeUsd) / 1000
+                  ).toFixed(1)}k`,
+                  passed:
+                    stageCheck.effectiveVolumeUsd >=
+                    (stageCheck.stage === 'NEW'
+                      ? filters.newPairs.minVolumeUsd
+                      : filters.soon.minVolumeUsd),
+                },
+          ]
+        : [
+            { label: 'Âge Live', actual: `${token.ageMinutes.toFixed(1)}m`, target: `<= ${config.maxTokenAgeMinutes}m`, passed: token.ageMinutes <= config.maxTokenAgeMinutes },
+            { label: 'Market Cap', actual: `$${(token.marketCapUsd / 1000).toFixed(1)}k`, target: '>= $8k', passed: token.marketCapUsd >= 8000 },
+            { label: 'Flux 5m', actual: `${token.buys5m}B / ${token.sells5m}S`, target: '>= 5 buys', passed: token.buys5m >= 5 || token.kolSignals.length >= 1 },
+          ],
     },
     {
       agentId: 'chain',
@@ -919,18 +1404,18 @@ export function evaluateFiveAgentSquad(
       roleTitle: 'Anti-Bundle & Top10',
       verdict: chainPass ? 'PASS' : 'VETO',
       metric:
-        token.rugChecked === false
-          ? 'RugCheck en attente'
-          : `Top10 ${token.top10HoldersPct}% · ${token.bundledWallets} bundles`,
+        token.rugChecked !== true
+          ? 'RugCheck requis'
+          : `Top10 ${token.top10HoldersPct}% · Dev ${(token.devHoldingPct ?? 0).toFixed(1)}% · Bund ${(token.bundlesHoldingPct ?? 0).toFixed(1)}%`,
       summary: chainPass
-        ? token.rugChecked === false
-          ? `Liquidité $${Math.round(token.liquidityUsd / 1000)}k · rapport RugCheck en attente (taux public).`
-          : `Contrat sain : Mint/Freeze révoqués, Top10 ${token.top10HoldersPct}%, liquidité $${Math.round(token.liquidityUsd / 1000)}k.`
-        : `Risque structurel : ${token.bundledWallets} bundles · Top10 ${token.top10HoldersPct}% · Liq $${Math.round(token.liquidityUsd / 1000)}k.`,
+        ? `Contrat sain : Mint/Freeze révoqués, Top10 ${token.top10HoldersPct}%, Dev ${(token.devHoldingPct ?? 0).toFixed(1)}%, liquidité $${Math.round(token.liquidityUsd / 1000)}k.`
+        : token.rugChecked !== true
+          ? `RugCheck manquant ou incomplet : audit contrat requis avant toute entrée (Liq $${Math.round(token.liquidityUsd / 1000)}k).`
+          : `Risque structurel : ${token.bundledWallets} bundles · Top10 ${token.top10HoldersPct}% · Dev ${(token.devHoldingPct ?? 0).toFixed(1)}% · Liq $${Math.round(token.liquidityUsd / 1000)}k.`,
       checks: [
         { label: 'Mint / Freeze', actual: !token.mintAuthorityActive && !token.freezeAuthorityActive ? 'Révoqués' : 'Actifs', target: 'Révoqués', passed: !token.mintAuthorityActive && !token.freezeAuthorityActive },
-        { label: 'Top 10', actual: token.rugChecked === false ? 'N/A' : `${token.top10HoldersPct.toFixed(1)}%`, target: '<= 25%', passed: token.top10HoldersPct <= 25 },
-        { label: 'Bundles', actual: token.rugChecked === false ? 'N/A' : `${token.bundledWallets}`, target: '< 4 wallets', passed: token.bundledWallets < 4 },
+        { label: 'Top 10', actual: token.rugChecked !== true ? 'N/A' : `${token.top10HoldersPct.toFixed(1)}%`, target: `<= ${config.maxTop10Pct ?? 25}%`, passed: token.rugChecked === true && token.top10HoldersPct <= (config.maxTop10Pct ?? 25) },
+        { label: 'Dev / Bund', actual: token.rugChecked !== true ? 'N/A' : `${(token.devHoldingPct ?? 0).toFixed(0)}% / ${(token.bundlesHoldingPct ?? 0).toFixed(0)}%`, target: `<= ${filters.soon.maxDevHoldingPct}% / ${filters.soon.maxBundlesHoldingPct}%`, passed: token.rugChecked === true && token.bundledWallets < 4 && devOk && bundlesPctOk },
       ],
     },
     {

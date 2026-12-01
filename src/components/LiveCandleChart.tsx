@@ -310,7 +310,7 @@ export const LiveCandleChart: React.FC<LiveCandleChartProps> = ({
                     fill={color}
                     opacity={0.28}
                   />
-                  {/* Real Paper BUY triangle marker */}
+                  {/* Simulated Paper BUY triangle marker */}
                   {hasBuyMarker && (
                     <g>
                       <polygon

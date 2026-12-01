@@ -81,8 +81,8 @@ interface OrbitNodeSpec {
 const ORBIT_NODES: OrbitNodeSpec[] = [
   {
     id: 'new_pairs',
-    title: 'NEW PAIRS',
-    subtitle: 'DEX launches < 10m',
+    title: 'NEW / SOON / MIG',
+    subtitle: 'New <1m · Soon <45m · Mig',
     stepId: 'scout',
     icon: Radar,
     accentBg: 'bg-orange-500',
@@ -138,7 +138,7 @@ const ORBIT_NODES: OrbitNodeSpec[] = [
   {
     id: 'bot_filter',
     title: 'BOT FILTER',
-    subtitle: 'Snipers & bundles out',
+    subtitle: 'Dev/Snip/Bund · Anti-Rug',
     stepId: 'chain',
     icon: Bot,
     accentBg: 'bg-red-500',
@@ -458,7 +458,7 @@ export const AgentSquadView: React.FC<AgentSquadViewProps> = ({
               {config.botPaused
                 ? 'Kill Switch actif : aucune nouvelle entrée autorisée.'
                 : squadAutopilot
-                  ? `Auto-Pilot Live (cycle 24s serveur) · ${liveStatus.realTokensCount} tokens réels · TP1 ${config.tp1Multiple}x (${config.tp1SellPct}%) vers $${Math.round(config.tp2TargetMcUsd / 1000)}k+ MC`
+                  ? `Auto-Pilot Live (cycle 24s · filtres New/Soon/Migrated) · ${liveStatus.realTokensCount} tokens observés (données de marché réelles, exécution simulée) · TP1 ${config.tp1Multiple}x (${config.tp1SellPct}%) vers $${Math.round(config.tp2TargetMcUsd / 1000)}k+ MC`
                   : 'Auto-Pilot en pause : lancez un cycle manuel ou activez le mode autonome.'}
             </p>
           </div>
@@ -1198,7 +1198,7 @@ export const AgentSquadView: React.FC<AgentSquadViewProps> = ({
             <div className="flex items-center gap-2">
               <Database className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
               <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                Audit Réel GitHub (Padre + BullX)
+                Audit Données Historiques GitHub (Padre + BullX)
               </h3>
             </div>
             <button
@@ -1247,11 +1247,10 @@ export const AgentSquadView: React.FC<AgentSquadViewProps> = ({
 
           {showAuditDetails && (
             <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed pt-1 border-t border-slate-100 dark:border-slate-800">
-              Vos fichiers <span className="font-mono text-slate-800 dark:text-slate-200">xsMeB953.txt</span> (1 282 Padre) et{' '}
-              <span className="font-mono text-slate-800 dark:text-slate-200">7fjizCQm.txt</span> (775 BullX) totalisent{' '}
+              Les jeux d&apos;audit initiaux importés dans <span className="font-mono text-slate-800 dark:text-slate-200">data/smart_wallets.json</span> (1 282 Padre + 775 BullX) totalisent{' '}
               <strong className="text-slate-900 dark:text-white">{githubAudit.solanaWalletsTotal} wallets Solana</strong>{' '}
               ({githubAudit.topClusters.map((c) => `${c.name} (${c.walletCount})`).join(', ')}) et{' '}
-              <strong className="text-slate-900 dark:text-white">0 adresse EVM 0x</strong>. Les vrais KOLs suivis incluent Cented, Cupsey, alxcooks et Keanu.
+              <strong className="text-slate-900 dark:text-white">0 adresse EVM 0x</strong>. Les KOLs suivis incluent Cented, Cupsey, alxcooks et Keanu.
             </p>
           )}
         </section>

@@ -25,7 +25,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
       <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 shadow-xs">
         <div>
           <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-            Tiered Exit Engine · Prix Réels DexScreener (Sans Trailing Stop)
+            Tiered Exit Engine · Données de Marché Réelles, Exécution Simulée (Sans Trailing Stop)
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             TP1 à {config.tp1Multiple}x (vente {config.tp1SellPct}%) &middot; TP2 à $

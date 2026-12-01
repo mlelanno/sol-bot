@@ -8,6 +8,8 @@ import { GoogleGenAI, Type } from '@google/genai';
 import {
   DEFAULT_TRADER_CONFIG,
   analyzeCopytradeWallet,
+  classifyTerminalToken,
+  cloneTerminalFilters,
   computeCapitalHierarchy,
   computePortfolioMetrics,
   computeRealisticExecutionCost,
@@ -16,9 +18,11 @@ import {
   evaluatePositionExits,
   evaluateRiskGuard,
   parseTrackedWalletsImport,
+  validatePositionPriceTick,
   type ActivePosition,
   type KolSignal,
   type SquadCycleReport,
+  type TerminalFiltersConfig,
   type TradeRecord,
   type TraderConfig,
   type TrenchToken,
@@ -36,9 +40,11 @@ import {
   type LiveSourceStatus,
 } from './src/lib/liveSolanaFeed';
 import {
+  FreeLlmBackoffTracker,
   normalizeOpenAiBaseUrl,
   pingFreeLlmApi,
   queryFreeLlmNarrativeJudge,
+  requestFreeLlmChat,
 } from './src/lib/llmJudge';
 import {
   loadPaperLedgerFromDisk,
@@ -249,7 +255,26 @@ const rejectedTokens: Array<{
 const narrativeAudits: NarrativeAuditEntry[] = [];
 let squadAutopilot = true;
 const squadCycles: SquadCycleReport[] = [];
-const evaluatedLiveMints = new Set<string>();
+const EVALUATED_MINT_TTL_MS = 3_600_000;
+const evaluatedLiveMints = new Map<string, number>();
+
+function pruneEvaluatedMints(nowMs = Date.now()): void {
+  for (const [mint, at] of evaluatedLiveMints.entries()) {
+    if (nowMs - at >= EVALUATED_MINT_TTL_MS) {
+      evaluatedLiveMints.delete(mint);
+    }
+  }
+}
+
+function hasRecentlyEvaluatedMint(mint: string, nowMs = Date.now()): boolean {
+  const at = evaluatedLiveMints.get(mint);
+  if (at === undefined) return false;
+  if (nowMs - at >= EVALUATED_MINT_TTL_MS) {
+    evaluatedLiveMints.delete(mint);
+    return false;
+  }
+  return true;
+}
 
 const serverStartedAt = Date.now();
 const equityHistory: Array<{ time: string; balanceSol: number; pnlPct: number }> = [
@@ -273,6 +298,7 @@ let learningState: LearningState = runSelfLearningCycle({
 });
 
 function persistPaperLedger(): void {
+  pruneEvaluatedMints();
   const savedAt = new Date().toISOString();
   const ok = savePaperLedgerToDisk(PAPER_LEDGER_PATH, {
     version: 1,
@@ -289,6 +315,7 @@ function persistPaperLedger(): void {
     replaySamples: replaySamples.slice(0, 160),
     autoEvolveEnabled,
     evolutionLog: evolutionLog.slice(0, 30),
+    evaluatedMints: Array.from(evaluatedLiveMints.entries()).map(([mint, at]) => ({ mint, at })),
     learningState,
   });
   if (ok) {
@@ -316,22 +343,30 @@ if (hydratedLedger) {
     j7Watchlist.length = 0;
     j7Watchlist.push(...hydratedLedger.j7Watchlist);
   }
+  for (const entry of hydratedLedger.evaluatedMints || []) {
+    evaluatedLiveMints.set(entry.mint, entry.at);
+  }
+  pruneEvaluatedMints();
   replaySamples = hydratedLedger.replaySamples || [];
   autoEvolveEnabled = hydratedLedger.autoEvolveEnabled ?? true;
   evolutionLog = hydratedLedger.evolutionLog || [];
-  learningState =
-    hydratedLedger.learningState && hydratedLedger.learningState.dailyReport
-      ? hydratedLedger.learningState
-      : runSelfLearningCycle({
-          activeConfig: traderConfig,
-          trades: tradeHistory,
-          replaySamples,
-          trainingCyclesPrev: hydratedLedger.learningState?.trainingCycles ?? 0,
-          autoEvolveEnabled,
-          evolutionLog,
-          rejected: rejectedTokens,
-          serverStartedAt,
-        });
+  const hasOosFields =
+    hydratedLedger.learningState &&
+    hydratedLedger.learningState.dailyReport &&
+    (hydratedLedger.learningState.validationMode === 'OOS_SPLIT' ||
+      hydratedLedger.learningState.validationMode === 'INSUFFICIENT_FOR_OOS');
+  learningState = hasOosFields
+    ? hydratedLedger.learningState!
+    : runSelfLearningCycle({
+        activeConfig: traderConfig,
+        trades: tradeHistory,
+        replaySamples,
+        trainingCyclesPrev: hydratedLedger.learningState?.trainingCycles ?? 0,
+        autoEvolveEnabled,
+        evolutionLog,
+        rejected: rejectedTokens,
+        serverStartedAt,
+      });
   lastLedgerSavedAt = hydratedLedger.savedAt;
 }
 
@@ -395,7 +430,12 @@ async function syncLivePositionPrices(): Promise<string[]> {
   const mints = Array.from(activePositions.keys());
   if (mints.length === 0) return [];
 
-  const livePrices = await fetchLiveTokenPrices(mints);
+  const preferredPools = new Map<string, string>();
+  for (const [mint, pos] of activePositions.entries()) {
+    if (pos.poolAddress) preferredPools.set(mint, pos.poolAddress);
+  }
+
+  const livePrices = await fetchLiveTokenPrices(mints, preferredPools);
   const nowMs = Date.now();
   const solPriceUsd = Number(process.env.SOL_PRICE_USD || 185);
   const events: string[] = [];
@@ -405,6 +445,11 @@ async function syncLivePositionPrices(): Promise<string[]> {
     if (!live || live.priceUsd <= 0) {
       pos.stalePriceMisses = (pos.stalePriceMisses ?? 0) + 1;
     } else {
+      const tickCheck = validatePositionPriceTick(pos, live);
+      if (!tickCheck.valid) {
+        // Ignore anomalous multi-pair spike instead of letting a secondary pool fabricate PnL
+        continue;
+      }
       pos.stalePriceMisses = 0;
       if (live.liquidityUsd > 0) {
         pos.liquidityUsd = live.liquidityUsd;
@@ -548,11 +593,15 @@ async function syncLiveMarketData(force = false): Promise<void> {
         walletDirectory,
         tier1Addresses: tier1Set,
         existingSignalsByMint: webhookSignalsByMint,
+        terminalFilters: traderConfig.terminalFilters,
       });
 
       if (snapshot.tokens.length > 0) {
-        trenchFeed = snapshot.tokens;
-        replaySamples = updateReplaySamples(replaySamples, snapshot.tokens, Date.now());
+        trenchFeed = snapshot.tokens.map((t) => ({
+          ...t,
+          terminalStage: classifyTerminalToken(t, traderConfig.terminalFilters).stage,
+        }));
+        replaySamples = updateReplaySamples(replaySamples, trenchFeed, Date.now());
       }
 
       // Merge live pool swaps + Helius/PumpPortal webhook events + existing recent tape (never wipe on transient 429)
@@ -582,6 +631,9 @@ async function syncLiveMarketData(force = false): Promise<void> {
         totalReplayTokens: replaySamples.length,
         totalPricePoints: replaySamples.reduce((s, r) => s + r.priceSamples.length, 0),
       };
+      if (snapshot.tokens.length > 0) {
+        persistPaperLedger();
+      }
     } finally {
       inFlightMarketSync = null;
     }
@@ -591,7 +643,8 @@ async function syncLiveMarketData(force = false): Promise<void> {
 }
 
 async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<SquadCycleReport> {
-  evaluatedLiveMints.add(candidate.mint);
+  evaluatedLiveMints.set(candidate.mint, Date.now());
+  pruneEvaluatedMints();
 
   let narrativeOverride:
     | { provider: string; strength: number; shill: boolean; summary: string }
@@ -604,7 +657,8 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
       freeLlmCfg,
       'You are a Solana ultra-early (<10m) memecoin quantitative Judge. Return strict JSON {"externalCatalyst":boolean,"shillPatternDetected":boolean,"narrativeStrength":0-45,"keywords":["..."],"summary":"1 short French sentence"}.',
       `Live Solana token ${candidate.ticker} (age ${candidate.ageMinutes}m, MC $${candidate.marketCapUsd}, liq $${candidate.liquidityUsd}, buys/sells 5m ${candidate.buys5m}/${candidate.sells5m}, X link ${candidate.twitterPulse?.xUrl || 'none'}).`,
-      candidate.ticker
+      candidate.ticker,
+      freeLlmTracker
     );
     if (freeResult) {
       narrativeOverride = {
@@ -613,6 +667,8 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
         shill: freeResult.verdict.shillPatternDetected,
         summary: freeResult.verdict.summary,
       };
+    } else {
+      cachedFreeLlmStatus = { ok: false, checkedAt: Date.now() };
     }
   }
 
@@ -708,6 +764,7 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
       mint: candidate.mint,
       ticker: candidate.ticker,
       name: candidate.name,
+      poolAddress: candidate.poolAddress,
       entryPriceUsd: execPrice,
       currentPriceUsd: execPrice,
       entryMcUsd: candidate.marketCapUsd,
@@ -781,6 +838,7 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
 
 let cachedOllamaStatus = { ok: false, checkedAt: 0 };
 let cachedFreeLlmStatus = { ok: false, checkedAt: 0 };
+const freeLlmTracker = new FreeLlmBackoffTracker();
 
 async function pingLocalOllama(): Promise<boolean> {
   const baseUrl = traderConfig.ollamaUrl.replace(/\/api\/generate$/, '');
@@ -808,10 +866,20 @@ async function checkOllamaCached(force = false): Promise<boolean> {
 
 async function checkFreeLlmCached(force = false): Promise<boolean> {
   const now = Date.now();
+  if (!force && !freeLlmTracker.canAttempt(now)) {
+    cachedFreeLlmStatus = { ok: false, checkedAt: now };
+    return false;
+  }
   if (!force && now - cachedFreeLlmStatus.checkedAt < 20_000) {
     return cachedFreeLlmStatus.ok;
   }
-  const res = await pingFreeLlmApi(getFreeLlmConfig());
+  const cfg = getFreeLlmConfig();
+  const res = await pingFreeLlmApi(cfg);
+  if (res.reachable) {
+    freeLlmTracker.recordSuccess(now);
+  } else {
+    freeLlmTracker.recordFailure(res.error || 'FreeLLMAPI injoignable', res.statusCode ?? null, now);
+  }
   cachedFreeLlmStatus = { ok: res.reachable, checkedAt: now };
   return res.reachable;
 }
@@ -881,75 +949,57 @@ async function executeSelfLearningTraining(useAi = true): Promise<{
     const freeLlmCfg = getFreeLlmConfig();
     const freeLlmOnline = useAi ? await checkFreeLlmCached() : false;
 
-    if (useAi && freeLlmOnline) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 9500);
-      try {
-        const recentLosses = closedSells
-          .filter((t) => t.pnlSol <= 0)
-          .slice(-5)
-          .map((t) => `${t.ticker} ($${Math.round(t.mcUsd)} MC, ${t.pnlSol.toFixed(4)} SOL, ${t.reason})`)
-          .join('; ');
-        const recentWins = closedSells
-          .filter((t) => t.pnlSol > 0)
-          .slice(-5)
-          .map((t) => `${t.ticker} ($${Math.round(t.mcUsd)} MC, +${t.pnlSol.toFixed(4)} SOL, ${t.reason})`)
-          .join('; ');
-        const sampleSummary = replaySamples
-          .slice(0, 12)
-          .map((s) => `${s.ticker}(liq $${Math.round(s.liquidityUsd)}, age ${s.ageMinutesAtDiscovery.toFixed(1)}m, peak $${Math.round(s.peakMcUsd)}, end $${Math.round(s.finalMcUsd)})`)
-          .join(', ');
+    if (useAi && freeLlmOnline && freeLlmTracker.canAttempt()) {
+      const recentLosses = closedSells
+        .filter((t) => t.pnlSol <= 0)
+        .slice(-5)
+        .map((t) => `${t.ticker} ($${Math.round(t.mcUsd)} MC, ${t.pnlSol.toFixed(4)} SOL, ${t.reason})`)
+        .join('; ');
+      const recentWins = closedSells
+        .filter((t) => t.pnlSol > 0)
+        .slice(-5)
+        .map((t) => `${t.ticker} ($${Math.round(t.mcUsd)} MC, +${t.pnlSol.toFixed(4)} SOL, ${t.reason})`)
+        .join('; ');
+      const sampleSummary = replaySamples
+        .slice(0, 12)
+        .map((s) => `${s.ticker}(liq $${Math.round(s.liquidityUsd)}, age ${s.ageMinutesAtDiscovery.toFixed(1)}m, peak $${Math.round(s.peakMcUsd)}, end $${Math.round(s.finalMcUsd)})`)
+        .join(', ');
 
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (freeLlmCfg.apiKey) headers.Authorization = `Bearer ${freeLlmCfg.apiKey}`;
+      const chatRes = await requestFreeLlmChat(
+        freeLlmCfg,
+        [
+          {
+            role: 'system',
+            content:
+              'Tu es un chercheur quantitatif Solana. Propose UNE amélioration de stratégie bornée en JSON strict : ' +
+              '{"strategyName":"nom court","hypothesis":"1-2 phrases en français expliquant le défaut identifié et le réglage proposé",' +
+              '"maxTokenAgeMinutes":3-10,"minScore":60-85,"minLiquidityUsd":5000-25000,"minBuySellRatio":1.1-2.5,' +
+              '"maxTop10Pct":14-24,"minLiqMcRatioPct":10-24,"tp1Multiple":1.6-2.5,"tp1SellPct":45-75,"tp2TargetMcUsd":40000-120000,' +
+              '"botSlMinPct":-25 à -14,"botSlMaxPct":-42 à -26,"timeStopMinutes":4-12}.',
+          },
+          {
+            role: 'user',
+            content:
+              `Config actuelle: ageMax=${traderConfig.maxTokenAgeMinutes}m, minScore=${traderConfig.minScore}, ` +
+              `minLiq=$${traderConfig.minLiquidityUsd ?? 4000}, minBS=${traderConfig.minBuySellRatio ?? 1.0}, ` +
+              `TP1=${traderConfig.tp1Multiple}x (${traderConfig.tp1SellPct}%), TP2=$${traderConfig.tp2TargetMcUsd}, ` +
+              `SL=${traderConfig.botSlMinPct}%..${traderConfig.botSlMaxPct}%, TimeStop=${traderConfig.timeStopMinutes}m.\n` +
+              `Pertes récentes: ${recentLosses || 'aucune pour le moment'}.\n` +
+              `Gains récents: ${recentWins || 'aucun pour le moment'}.\n` +
+              `Tokens observés (${replaySamples.length}): ${sampleSummary || 'collecte initiale'}.`,
+          },
+        ],
+        { temperature: 0.25, timeoutMs: 9500, tracker: freeLlmTracker }
+      );
 
-        const r = await fetch(`${freeLlmCfg.baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers,
-          signal: controller.signal,
-          body: JSON.stringify({
-            model: freeLlmCfg.model || 'auto',
-            temperature: 0.25,
-            messages: [
-              {
-                role: 'system',
-                content:
-                  'Tu es un chercheur quantitatif Solana. Propose UNE amélioration de stratégie bornée en JSON strict : ' +
-                  '{"strategyName":"nom court","hypothesis":"1-2 phrases en français expliquant le défaut identifié et le réglage proposé",' +
-                  '"maxTokenAgeMinutes":3-10,"minScore":60-85,"minLiquidityUsd":5000-25000,"minBuySellRatio":1.1-2.5,' +
-                  '"maxTop10Pct":14-24,"minLiqMcRatioPct":10-24,"tp1Multiple":1.6-2.5,"tp1SellPct":45-75,"tp2TargetMcUsd":40000-120000,' +
-                  '"botSlMinPct":-25 à -14,"botSlMaxPct":-42 à -26,"timeStopMinutes":4-12}.',
-              },
-              {
-                role: 'user',
-                content:
-                  `Config actuelle: ageMax=${traderConfig.maxTokenAgeMinutes}m, minScore=${traderConfig.minScore}, ` +
-                  `minLiq=$${traderConfig.minLiquidityUsd ?? 4000}, minBS=${traderConfig.minBuySellRatio ?? 1.0}, ` +
-                  `TP1=${traderConfig.tp1Multiple}x (${traderConfig.tp1SellPct}%), TP2=$${traderConfig.tp2TargetMcUsd}, ` +
-                  `SL=${traderConfig.botSlMinPct}%..${traderConfig.botSlMaxPct}%, TimeStop=${traderConfig.timeStopMinutes}m.\n` +
-                  `Pertes récentes: ${recentLosses || 'aucune pour le moment'}.\n` +
-                  `Gains récents: ${recentWins || 'aucun pour le moment'}.\n` +
-                  `Tokens observés (${replaySamples.length}): ${sampleSummary || 'collecte initiale'}.`,
-              },
-            ],
-          }),
-        });
-        if (r.ok) {
-          const d = (await r.json()) as {
-            model?: string;
-            choices?: Array<{ message?: { content?: string } }>;
-          };
-          const content = d.choices?.[0]?.message?.content || '';
-          const parsed = parseAiProposedStrategy(content, traderConfig);
-          if (parsed) {
-            aiCandidate = parsed;
-            aiProviderUsed = `FreeLLMAPI (${d.model || freeLlmCfg.model || 'auto'})`;
-          }
+      if (chatRes.ok) {
+        const parsed = parseAiProposedStrategy(chatRes.content, traderConfig);
+        if (parsed) {
+          aiCandidate = parsed;
+          aiProviderUsed = `FreeLLMAPI (${chatRes.modelUsed})`;
         }
-      } catch {
-        // Fallback safely to pure quant evolution
-      } finally {
-        clearTimeout(timer);
+      } else {
+        cachedFreeLlmStatus = { ok: false, checkedAt: Date.now() };
       }
     }
 
@@ -970,15 +1020,17 @@ async function executeSelfLearningTraining(useAi = true): Promise<{
     const baseline = learningState.candidates.find((c) => c.strategyId === 'baseline');
     const best = learningState.bestStrategy;
 
-    // Continuous Bounded Auto-Evolution: promote challenger only when beating baseline on >= 6 replayed trades
+    // Continuous Bounded Auto-Evolution: select on Train, promote ONLY when proven Out-of-Sample (>= 30 OOS trades, +0.02 SOL, PF >= 1.2)
     if (
       autoEvolveEnabled &&
       best &&
       baseline &&
+      best.validationMode === 'OOS_SPLIT' &&
       best.strategyId !== 'baseline' &&
-      best.tradesCount >= 6 &&
-      best.vsBaselineDeltaSol >= 0.015 &&
-      best.maxDrawdownPct <= baseline.maxDrawdownPct + 3
+      best.oosTradesCount >= 30 &&
+      best.oosVsBaselineDeltaSol >= 0.02 &&
+      best.oosProfitFactor >= 1.2 &&
+      best.oosMaxDrawdownPct <= baseline.oosMaxDrawdownPct + 3
     ) {
       applyBoundedStrategyParams(best.params);
       appliedStrategyName = best.name;
@@ -986,8 +1038,8 @@ async function executeSelfLearningTraining(useAi = true): Promise<{
         timestamp: new Date().toISOString(),
         fromStrategy: baseline.name,
         toStrategy: best.name,
-        deltaSol: best.vsBaselineDeltaSol,
-        tradesCount: best.tradesCount,
+        deltaSol: best.oosVsBaselineDeltaSol,
+        tradesCount: best.oosTradesCount,
       });
       if (evolutionLog.length > 30) evolutionLog.pop();
 
@@ -1017,11 +1069,19 @@ async function executeSelfLearningTraining(useAi = true): Promise<{
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 
+function isCandidateAllowedByTerminal(token: TrenchToken): boolean {
+  const filters = cloneTerminalFilters(traderConfig.terminalFilters);
+  if (filters.strictOnly === false) {
+    return token.ageMinutes <= traderConfig.maxTokenAgeMinutes;
+  }
+  return classifyTerminalToken(token, filters).matched;
+}
+
 app.get('/api/state', async (_req: Request, res: Response) => {
   if (trenchFeed.length === 0) {
     await syncLiveMarketData(true);
     if (squadCycles.length === 0 && trenchFeed.length > 0) {
-      const firstCandidate = trenchFeed.find((t) => t.ageMinutes <= traderConfig.maxTokenAgeMinutes) || trenchFeed[0];
+      const firstCandidate = trenchFeed.find((t) => isCandidateAllowedByTerminal(t));
       if (firstCandidate) {
         await evaluateAndRecordSquadCycle(firstCandidate);
       }
@@ -1063,19 +1123,26 @@ app.get('/api/state', async (_req: Request, res: Response) => {
     perfBaseline,
     narrativeAudits: narrativeAudits.slice(0, 20),
     learningState,
-    hardwareStatus: {
-      orchestrator: 'Ubuntu Server 192.168.1.42 (24/7)',
-      freeLlmReachable: freeLlmOnline,
-      freeLlmConfigured: Boolean(freeLlmCfg.apiKey),
-      freeLlmModel: freeLlmCfg.model,
-      freeLlmUrl: freeLlmCfg.baseUrl,
-      ollamaReachable: ollamaOnline,
-      ollamaModel: traderConfig.ollamaModel,
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-      grokConfigured: Boolean(process.env.XAI_API_KEY),
-      ledgerPersisted: Boolean(lastLedgerSavedAt),
-      ledgerSavedAt: lastLedgerSavedAt,
-    },
+    hardwareStatus: (() => {
+      const llmStatus = freeLlmTracker.getStatus(Boolean(freeLlmCfg.apiKey));
+      return {
+        orchestrator: 'Ubuntu Server 192.168.1.42 (24/7)',
+        freeLlmReachable: freeLlmOnline,
+        freeLlmConfigured: Boolean(freeLlmCfg.apiKey),
+        freeLlmModel: freeLlmCfg.model,
+        freeLlmUrl: freeLlmCfg.baseUrl,
+        freeLlmState: llmStatus.state,
+        freeLlmConsecutiveFailures: llmStatus.consecutiveFailures,
+        freeLlmBackoffUntil: llmStatus.backoffUntil,
+        freeLlmLastError: llmStatus.lastError,
+        ollamaReachable: ollamaOnline,
+        ollamaModel: traderConfig.ollamaModel,
+        geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+        grokConfigured: Boolean(process.env.XAI_API_KEY),
+        ledgerPersisted: Boolean(lastLedgerSavedAt),
+        ledgerSavedAt: lastLedgerSavedAt,
+      };
+    })(),
   });
 });
 
@@ -1117,6 +1184,22 @@ app.post('/api/config', (req: Request, res: Response) => {
   }
   if (typeof body.ollamaModel === 'string' && body.ollamaModel.trim()) {
     traderConfig.ollamaModel = body.ollamaModel.trim();
+  }
+  if (body.terminalFilters && typeof body.terminalFilters === 'object') {
+    const prevTf = cloneTerminalFilters(traderConfig.terminalFilters);
+    const inc = body.terminalFilters as Partial<TerminalFiltersConfig>;
+    traderConfig.terminalFilters = cloneTerminalFilters({
+      ...prevTf,
+      ...inc,
+      enabledStages: { ...prevTf.enabledStages, ...(inc.enabledStages || {}) },
+      newPairs: { ...prevTf.newPairs, ...(inc.newPairs || {}) },
+      soon: { ...prevTf.soon, ...(inc.soon || {}) },
+      migrated: { ...prevTf.migrated, ...(inc.migrated || {}) },
+    });
+    trenchFeed = trenchFeed.map((t) => ({
+      ...t,
+      terminalStage: classifyTerminalToken(t, traderConfig.terminalFilters).stage,
+    }));
   }
 
   persistPaperLedger();
@@ -1197,6 +1280,8 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
       mcUsd: token.marketCapUsd,
       reason: decision.reasons.join(' · '),
     });
+    if (rejectedTokens.length > 40) rejectedTokens.pop();
+    persistPaperLedger();
     res.status(400).json({ approved: false, reasons: decision.reasons });
     return;
   }
@@ -1215,6 +1300,7 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
     mint: token.mint,
     ticker: token.ticker,
     name: token.name,
+    poolAddress: token.poolAddress,
     entryPriceUsd: execPrice,
     currentPriceUsd: execPrice,
     entryMcUsd: token.marketCapUsd,
@@ -1268,10 +1354,11 @@ app.post('/api/positions/:mint/sell', async (req: Request, res: Response) => {
     return;
   }
 
-  // Refresh real live price right before manual paper cash-out
-  const livePrices = await fetchLiveTokenPrices([mint]);
+  // Refresh real live price right before manual paper cash-out (locked to entry pool + price/MC validation)
+  const preferredPools = pos.poolAddress ? new Map([[mint, pos.poolAddress]]) : undefined;
+  const livePrices = await fetchLiveTokenPrices([mint], preferredPools);
   const live = livePrices.get(mint);
-  if (live && live.priceUsd > 0) {
+  if (live && live.priceUsd > 0 && validatePositionPriceTick(pos, live).valid) {
     pos.currentPriceUsd = live.priceUsd;
     if (live.marketCapUsd > 0) pos.currentMcUsd = live.marketCapUsd;
     pos.pnlPct = Number((((live.priceUsd - pos.entryPriceUsd) / pos.entryPriceUsd) * 100).toFixed(2));
@@ -1506,12 +1593,19 @@ app.post('/api/ollama/test', async (req: Request, res: Response) => {
 app.post('/api/freellm/test', async (_req: Request, res: Response) => {
   const cfg = getFreeLlmConfig();
   const result = await pingFreeLlmApi(cfg);
-  cachedFreeLlmStatus = { ok: result.reachable, checkedAt: Date.now() };
+  const now = Date.now();
+  if (result.reachable) {
+    freeLlmTracker.recordSuccess(now);
+  } else {
+    freeLlmTracker.recordFailure(result.error || 'FreeLLMAPI injoignable', result.statusCode ?? null, now);
+  }
+  cachedFreeLlmStatus = { ok: result.reachable, checkedAt: now };
   res.json({
     ...result,
     configured: Boolean(cfg.apiKey),
     baseUrl: cfg.baseUrl,
     model: cfg.model,
+    backoffStatus: freeLlmTracker.getStatus(Boolean(cfg.apiKey), now),
   });
 });
 
@@ -1679,17 +1773,18 @@ app.post('/api/squad/run-cycle', async (req: Request, res: Response) => {
     : trenchFeed.find(
         (t) =>
           !activePositions.has(t.mint) &&
-          !evaluatedLiveMints.has(t.mint) &&
-          t.ageMinutes <= traderConfig.maxTokenAgeMinutes
+          !hasRecentlyEvaluatedMint(t.mint) &&
+          isCandidateAllowedByTerminal(t)
       ) ||
       trenchFeed.find(
-        (t) => !activePositions.has(t.mint) && t.ageMinutes <= traderConfig.maxTokenAgeMinutes
-      ) ||
-      trenchFeed.find((t) => !activePositions.has(t.mint)) ||
-      trenchFeed[0];
+        (t) => !activePositions.has(t.mint) && isCandidateAllowedByTerminal(t)
+      );
 
   if (!candidate) {
-    res.status(503).json({ error: 'Aucun token live disponible sur GeckoTerminal/DexScreener pour le moment.' });
+    res.status(409).json({
+      error:
+        'Aucun token live ne respecte vos filtres Terminal (New <=1m, Soon <=45m, Migrated) pour le moment.',
+    });
     return;
   }
 
@@ -1727,7 +1822,8 @@ app.post('/api/judge/evaluate', async (req: Request, res: Response) => {
       freeLlmCfg,
       systemPrompt,
       `Evaluate this live Solana <10m trench signal and summarize risk/catalyst concisely in French:\n\n${contextText}`,
-      ticker
+      ticker,
+      freeLlmTracker
     );
     if (freeResult) {
       const strength = freeResult.verdict.narrativeStrength;
@@ -1991,6 +2087,11 @@ async function startServer() {
           void syncLiveMarketData(true);
         }
       },
+      onMigrationToken: () => {
+        if (Date.now() - lastMarketSyncMs > 15_000) {
+          void syncLiveMarketData(true);
+        }
+      },
       onAccountTrade: (ev) => {
         const known = walletDirectory.get(ev.wallet);
         if (!known) return;
@@ -2016,7 +2117,7 @@ async function startServer() {
     // 2. Immediately fetch live Solana launches & on-chain pool trades on boot
     void syncLiveMarketData(true).then(async () => {
       if (squadCycles.length === 0 && trenchFeed.length > 0) {
-        const first = trenchFeed.find((t) => t.ageMinutes <= traderConfig.maxTokenAgeMinutes) || trenchFeed[0];
+        const first = trenchFeed.find((t) => isCandidateAllowedByTerminal(t));
         if (first) await evaluateAndRecordSquadCycle(first);
       }
       if (replaySamples.length >= 2) {
@@ -2039,8 +2140,8 @@ async function startServer() {
           const fresh = trenchFeed.find(
             (t) =>
               !activePositions.has(t.mint) &&
-              !evaluatedLiveMints.has(t.mint) &&
-              t.ageMinutes <= traderConfig.maxTokenAgeMinutes
+              !hasRecentlyEvaluatedMint(t.mint) &&
+              isCandidateAllowedByTerminal(t)
           );
           if (fresh) {
             await evaluateAndRecordSquadCycle(fresh);

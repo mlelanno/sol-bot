@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  ActivePosition,
-  SquadCycleReport,
-  TradeRecord,
-  TraderConfig,
+import {
+  cloneTerminalFilters,
+  type ActivePosition,
+  type SquadCycleReport,
+  type TradeRecord,
+  type TraderConfig,
 } from './tradingEngine';
 import type { EvolutionEvent, LearningState, TokenReplaySample } from './selfLearningEngine';
 
@@ -59,6 +60,7 @@ export interface PaperLedgerSnapshot {
   replaySamples?: TokenReplaySample[];
   autoEvolveEnabled?: boolean;
   evolutionLog?: EvolutionEvent[];
+  evaluatedMints?: Array<{ mint: string; at: number }>;
   learningState?: LearningState | null;
 }
 
@@ -77,6 +79,9 @@ export function sanitizeLoadedLedger(
   const config: TraderConfig = {
     ...defaultConfig,
     ...rawCfg,
+    terminalFilters: cloneTerminalFilters(
+      rawCfg.terminalFilters ?? defaultConfig.terminalFilters
+    ),
   };
 
   const activePositions = Array.isArray(obj.activePositions)
@@ -127,6 +132,21 @@ export function sanitizeLoadedLedger(
     ? (obj.evolutionLog as EvolutionEvent[]).slice(0, 30)
     : [];
 
+  const nowMs = Date.now();
+  const evaluatedMints = Array.isArray(obj.evaluatedMints)
+    ? (obj.evaluatedMints as Array<{ mint?: unknown; at?: unknown }>)
+        .filter(
+          (e) =>
+            e &&
+            typeof e.mint === 'string' &&
+            e.mint.length > 0 &&
+            Number.isFinite(Number(e.at)) &&
+            nowMs - Number(e.at) < 3_600_000
+        )
+        .map((e) => ({ mint: String(e.mint), at: Number(e.at) }))
+        .slice(0, 500)
+    : [];
+
   const learningState =
     obj.learningState && typeof obj.learningState === 'object'
       ? (obj.learningState as LearningState)
@@ -147,6 +167,7 @@ export function sanitizeLoadedLedger(
     replaySamples,
     autoEvolveEnabled,
     evolutionLog,
+    evaluatedMints,
     learningState,
   };
 }

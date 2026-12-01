@@ -12,5 +12,15 @@ logs/
 data/active_positions.json
 data/paper_ledger.json
 data/paper_ledger.json.tmp
+data/*.tmp
+*.tmp
+
+# Sessions Telegram & secrets exportés
+data/telethon_session.session
+*.session
+
+# Builds & artefacts temporaires
+dist/
+public/assets/aistudio/
 # Décommente la ligne ci-dessous si tu veux garder ta liste de 1898 wallets privée :
 # data/smart_wallets.json

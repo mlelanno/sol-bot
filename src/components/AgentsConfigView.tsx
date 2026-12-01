@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Database, RotateCcw, Save } from 'lucide-react';
-import type { DashboardState, TraderConfig } from '../types';
+import { DEFAULT_TERMINAL_FILTERS, cloneTerminalFilters } from '../lib/tradingEngine';
+import type { DashboardState, TerminalFiltersConfig, TraderConfig } from '../types';
 
 interface AgentsConfigViewProps {
   config: TraderConfig;
@@ -19,7 +20,10 @@ export const AgentsConfigView: React.FC<AgentsConfigViewProps> = ({
   onResetLedger,
   busyAction,
 }) => {
-  const [form, setForm] = useState<TraderConfig>({ ...config });
+  const [form, setForm] = useState<TraderConfig>({
+    ...config,
+    terminalFilters: cloneTerminalFilters(config.terminalFilters),
+  });
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [lanResult, setLanResult] = useState<string | null>(null);
@@ -29,8 +33,20 @@ export const AgentsConfigView: React.FC<AgentsConfigViewProps> = ({
   const [confirmReset, setConfirmReset] = useState(false);
 
   useEffect(() => {
-    setForm({ ...config });
+    setForm({
+      ...config,
+      terminalFilters: cloneTerminalFilters(config.terminalFilters),
+    });
   }, [config]);
+
+  const tf: TerminalFiltersConfig = cloneTerminalFilters(form.terminalFilters);
+
+  function updateTerminalFilters(updater: (prev: TerminalFiltersConfig) => TerminalFiltersConfig) {
+    setForm((prev) => ({
+      ...prev,
+      terminalFilters: updater(cloneTerminalFilters(prev.terminalFilters)),
+    }));
+  }
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
@@ -54,14 +70,23 @@ export const AgentsConfigView: React.FC<AgentsConfigViewProps> = ({
         models?: string[];
         baseUrl?: string;
         error?: string;
+        backoffStatus?: {
+          state?: string;
+          consecutiveFailures?: number;
+          backoffUntil?: number | null;
+          lastError?: string | null;
+        };
       };
       if (data.reachable) {
         setFreeLlmResult(
           `FreeLLMAPI Online (${data.latencyMs}ms) · ${data.configured ? 'Clé prête' : 'Sans clé .env'} · ${(data.models || []).length} modèles`
         );
       } else {
+        const retryNote = data.backoffStatus?.backoffUntil
+          ? ` · Backoff actif (${data.backoffStatus.consecutiveFailures ?? 1} échecs) jusqu'à ${new Date(data.backoffStatus.backoffUntil).toLocaleTimeString('fr-FR')}`
+          : '';
         setFreeLlmResult(
-          `Hors-ligne sur ${data.baseUrl || ':3001/v1'} (${data.error || 'injoignable'})`
+          `Hors-ligne sur ${data.baseUrl || ':3001/v1'} (${data.error || 'injoignable'})${retryNote}`
         );
       }
     } catch {
@@ -112,11 +137,304 @@ export const AgentsConfigView: React.FC<AgentsConfigViewProps> = ({
       >
         <div className="border-b border-slate-100 dark:border-slate-800 pb-3">
           <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-            Trader Mandate &amp; Hard Risk Guard
+            Filtres Terminal (New · Soon · Migrated) &amp; Risk Guard
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Ultra-early Pump.fun &lt;10m ruleset with hard 10% position cap and -30% daily kill switch.
+            Le bot analyse et trade uniquement les paires New (&le;1m), Soon (&le;45m) et Migrated validées par ces filtres.
           </p>
+        </div>
+
+        {/* Terminal 3-Stage Filters */}
+        <div className="p-3.5 rounded-xl bg-slate-50/80 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-slate-900 dark:text-white">
+              Filtres Terminal Actifs
+            </span>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={tf.strictOnly}
+                  onChange={(e) =>
+                    updateTerminalFilters((prev) => ({ ...prev, strictOnly: e.target.checked }))
+                  }
+                  className="rounded border-slate-300 dark:border-slate-600"
+                />
+                Strict Terminal Only
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={tf.hideMayhemMode}
+                  onChange={(e) =>
+                    updateTerminalFilters((prev) => ({ ...prev, hideMayhemMode: e.target.checked }))
+                  }
+                  className="rounded border-slate-300 dark:border-slate-600"
+                />
+                Mayhem mode : Hide
+              </label>
+              <button
+                type="button"
+                onClick={() =>
+                  updateTerminalFilters(() => cloneTerminalFilters(DEFAULT_TERMINAL_FILTERS))
+                }
+                className="text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline"
+              >
+                Défauts Terminal
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {/* NEW PAIRS */}
+            <div className="p-3 rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-2">
+              <label className="flex items-center justify-between font-semibold text-emerald-700 dark:text-emerald-400 cursor-pointer">
+                <span>New Pairs</span>
+                <input
+                  type="checkbox"
+                  checked={tf.enabledStages.newPairs}
+                  onChange={(e) =>
+                    updateTerminalFilters((prev) => ({
+                      ...prev,
+                      enabledStages: { ...prev.enabledStages, newPairs: e.target.checked },
+                    }))
+                  }
+                />
+              </label>
+              <div>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                  Age Max (mins)
+                </span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0.5}
+                  max={30}
+                  value={tf.newPairs.maxAgeMinutes}
+                  onChange={(e) =>
+                    updateTerminalFilters((prev) => ({
+                      ...prev,
+                      newPairs: { ...prev.newPairs, maxAgeMinutes: Number(e.target.value) },
+                    }))
+                  }
+                  className={inputClass}
+                />
+              </div>
+              <div>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                  Volume Min ($)
+                </span>
+                <input
+                  type="number"
+                  step="100"
+                  min={0}
+                  value={tf.newPairs.minVolumeUsd}
+                  onChange={(e) =>
+                    updateTerminalFilters((prev) => ({
+                      ...prev,
+                      newPairs: { ...prev.newPairs, minVolumeUsd: Number(e.target.value) },
+                    }))
+                  }
+                  className={inputClass}
+                />
+              </div>
+              <div>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                  Market Cap Min ($)
+                </span>
+                <input
+                  type="number"
+                  step="100"
+                  min={0}
+                  value={tf.newPairs.minMarketCapUsd}
+                  onChange={(e) =>
+                    updateTerminalFilters((prev) => ({
+                      ...prev,
+                      newPairs: { ...prev.newPairs, minMarketCapUsd: Number(e.target.value) },
+                    }))
+                  }
+                  className={inputClass}
+                />
+              </div>
+            </div>
+
+            {/* SOON */}
+            <div className="p-3 rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-2">
+              <label className="flex items-center justify-between font-semibold text-sky-700 dark:text-sky-400 cursor-pointer">
+                <span>Soon (Courbe)</span>
+                <input
+                  type="checkbox"
+                  checked={tf.enabledStages.soon}
+                  onChange={(e) =>
+                    updateTerminalFilters((prev) => ({
+                      ...prev,
+                      enabledStages: { ...prev.enabledStages, soon: e.target.checked },
+                    }))
+                  }
+                />
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                    Age Max (m)
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={240}
+                    value={tf.soon.maxAgeMinutes}
+                    onChange={(e) =>
+                      updateTerminalFilters((prev) => ({
+                        ...prev,
+                        soon: { ...prev.soon, maxAgeMinutes: Number(e.target.value) },
+                      }))
+                    }
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                    Dev Max (%)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={tf.soon.maxDevHoldingPct}
+                    onChange={(e) =>
+                      updateTerminalFilters((prev) => ({
+                        ...prev,
+                        soon: { ...prev.soon, maxDevHoldingPct: Number(e.target.value) },
+                      }))
+                    }
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                    Snipers (%)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={tf.soon.maxSnipersHoldingPct}
+                    onChange={(e) =>
+                      updateTerminalFilters((prev) => ({
+                        ...prev,
+                        soon: { ...prev.soon, maxSnipersHoldingPct: Number(e.target.value) },
+                      }))
+                    }
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                    Bundles (%)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={tf.soon.maxBundlesHoldingPct}
+                    onChange={(e) =>
+                      updateTerminalFilters((prev) => ({
+                        ...prev,
+                        soon: { ...prev.soon, maxBundlesHoldingPct: Number(e.target.value) },
+                      }))
+                    }
+                    className={inputClass}
+                  />
+                </div>
+              </div>
+              <div>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                  Vol Min ($) / MCap Min ($)
+                </span>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    step="100"
+                    min={0}
+                    value={tf.soon.minVolumeUsd}
+                    onChange={(e) =>
+                      updateTerminalFilters((prev) => ({
+                        ...prev,
+                        soon: { ...prev.soon, minVolumeUsd: Number(e.target.value) },
+                      }))
+                    }
+                    className={inputClass}
+                  />
+                  <input
+                    type="number"
+                    step="100"
+                    min={0}
+                    value={tf.soon.minMarketCapUsd}
+                    onChange={(e) =>
+                      updateTerminalFilters((prev) => ({
+                        ...prev,
+                        soon: { ...prev.soon, minMarketCapUsd: Number(e.target.value) },
+                      }))
+                    }
+                    className={inputClass}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* MIGRATED */}
+            <div className="p-3 rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-2">
+              <label className="flex items-center justify-between font-semibold text-violet-700 dark:text-violet-400 cursor-pointer">
+                <span>Migrated (DEX)</span>
+                <input
+                  type="checkbox"
+                  checked={tf.enabledStages.migrated}
+                  onChange={(e) =>
+                    updateTerminalFilters((prev) => ({
+                      ...prev,
+                      enabledStages: { ...prev.enabledStages, migrated: e.target.checked },
+                    }))
+                  }
+                />
+              </label>
+              <div>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                  Market Cap Min ($)
+                </span>
+                <input
+                  type="number"
+                  step="500"
+                  min={0}
+                  value={tf.migrated.minMarketCapUsd}
+                  onChange={(e) =>
+                    updateTerminalFilters((prev) => ({
+                      ...prev,
+                      migrated: { ...prev.migrated, minMarketCapUsd: Number(e.target.value) },
+                    }))
+                  }
+                  className={inputClass}
+                />
+              </div>
+              <div>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                  Total Fees Min (SOL)
+                </span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0}
+                  value={tf.migrated.minTotalFeesSol}
+                  onChange={(e) =>
+                    updateTerminalFilters((prev) => ({
+                      ...prev,
+                      migrated: { ...prev.migrated, minTotalFeesSol: Number(e.target.value) },
+                    }))
+                  }
+                  className={inputClass}
+                />
+              </div>
+            </div>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
@@ -354,21 +672,38 @@ export const AgentsConfigView: React.FC<AgentsConfigViewProps> = ({
             <span className="text-slate-500 dark:text-slate-400">24/7 Orchestrator</span>
             <span className="font-mono text-slate-900 dark:text-slate-200">{hardwareStatus.orchestrator}</span>
           </div>
-          <div className="flex items-center justify-between py-2 border-b border-slate-100 dark:border-slate-800/70">
-            <span className="text-slate-500 dark:text-slate-400">
-              FreeLLMAPI ({hardwareStatus.freeLlmModel})
-            </span>
-            <span
-              className={`font-mono ${
-                hardwareStatus.freeLlmReachable
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : 'text-amber-600 dark:text-amber-400'
-              }`}
-            >
-              {hardwareStatus.freeLlmReachable
-                ? `Online (${hardwareStatus.freeLlmConfigured ? 'Clé .env OK' : 'Sans clé'})`
-                : 'Offline (:3001/v1)'}
-            </span>
+          <div className="py-2 border-b border-slate-100 dark:border-slate-800/70 space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-500 dark:text-slate-400">
+                FreeLLMAPI ({hardwareStatus.freeLlmModel})
+              </span>
+              <span
+                className={`font-mono text-right ${
+                  hardwareStatus.freeLlmState === 'online'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : hardwareStatus.freeLlmState === 'backoff'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-red-600 dark:text-red-400'
+                }`}
+              >
+                {hardwareStatus.freeLlmState === 'online'
+                  ? `Online (${hardwareStatus.freeLlmConfigured ? 'Clé .env OK' : 'Sans clé'})`
+                  : hardwareStatus.freeLlmState === 'backoff'
+                    ? `En backoff (${hardwareStatus.freeLlmConsecutiveFailures} échecs · retry ${
+                        hardwareStatus.freeLlmBackoffUntil
+                          ? new Date(hardwareStatus.freeLlmBackoffUntil).toLocaleTimeString('fr-FR')
+                          : 'auto'
+                      })`
+                    : hardwareStatus.freeLlmState === 'unconfigured'
+                      ? 'Non configuré'
+                      : 'Offline (:3001/v1)'}
+              </span>
+            </div>
+            {hardwareStatus.freeLlmLastError && (
+              <p className="text-[11px] font-mono text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 rounded px-2 py-1">
+                Dernière erreur : {hardwareStatus.freeLlmLastError}
+              </p>
+            )}
           </div>
           <div className="flex items-center justify-between py-2 border-b border-slate-100 dark:border-slate-800/70">
             <span className="text-slate-500 dark:text-slate-400">Ollama Secours ({hardwareStatus.ollamaModel})</span>

@@ -116,3 +116,23 @@ test('loadPaperLedgerFromDisk returns null on missing or corrupt file', () => {
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('sanitizeLoadedLedger preserves fresh evaluatedMints and expires entries older than 1h', () => {
+  const now = Date.now();
+  const res = sanitizeLoadedLedger(
+    {
+      evaluatedMints: [
+        { mint: 'FreshMint111', at: now - 5 * 60_000 },
+        { mint: 'ExpiredMint222', at: now - 3_700_000 },
+        { mint: '', at: now },
+      ],
+    },
+    DEFAULT_TRADER_CONFIG,
+    DEFAULT_J7
+  );
+
+  assert.ok(res);
+  assert.equal(res.evaluatedMints?.length, 1);
+  assert.equal(res.evaluatedMints?.[0]?.mint, 'FreshMint111');
+});
+

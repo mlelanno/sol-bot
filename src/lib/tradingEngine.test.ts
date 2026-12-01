@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_TERMINAL_FILTERS,
   DEFAULT_TRADER_CONFIG,
   analyzeCopytradeWallet,
+  classifyTerminalToken,
   computeBotDynamicStopLoss,
   computeCapitalHierarchy,
   computePortfolioMetrics,
@@ -10,6 +12,7 @@ import {
   evaluateRiskGuard,
   evaluateFiveAgentSquad,
   parseTrackedWalletsImport,
+  validatePositionPriceTick,
   type ActivePosition,
   type TradeRecord,
   type TrenchToken,
@@ -44,6 +47,7 @@ const sampleToken: TrenchToken = {
   ],
   agentScore: 84,
   discoveredAt: Date.now() - 210_000,
+  rugChecked: true,
 };
 
 test('RiskGuard approves valid <10m Pump.fun trench and caps position at 10%', () => {
@@ -58,7 +62,7 @@ test('RiskGuard approves valid <10m Pump.fun trench and caps position at 10%', (
   assert.ok(decision.botStopLossPct <= -15 && decision.botStopLossPct >= -40);
 });
 
-test('RiskGuard enforces -30% daily kill switch and >10m age cutoff', () => {
+test('RiskGuard enforces -30% daily kill switch and >45m Soon age cutoff', () => {
   const killed = evaluateRiskGuard(
     sampleToken,
     DEFAULT_TRADER_CONFIG,
@@ -68,7 +72,7 @@ test('RiskGuard enforces -30% daily kill switch and >10m age cutoff', () => {
   assert.equal(killed.approved, false);
   assert.ok(killed.reasons.some((r) => r.includes('Daily Kill Switch')));
 
-  const staleToken: TrenchToken = { ...sampleToken, ageMinutes: 14.2 };
+  const staleToken: TrenchToken = { ...sampleToken, ageMinutes: 46.5 };
   const staleDecision = evaluateRiskGuard(
     staleToken,
     DEFAULT_TRADER_CONFIG,
@@ -76,7 +80,19 @@ test('RiskGuard enforces -30% daily kill switch and >10m age cutoff', () => {
     false
   );
   assert.equal(staleDecision.approved, false);
-  assert.ok(staleDecision.reasons.some((r) => r.includes('too old')));
+  assert.ok(staleDecision.reasons.some((r) => r.includes('Hors filtres Terminal') || r.includes('45m max')));
+
+  const legacyDecision = evaluateRiskGuard(
+    staleToken,
+    {
+      ...DEFAULT_TRADER_CONFIG,
+      terminalFilters: { ...DEFAULT_TERMINAL_FILTERS, strictOnly: false },
+    },
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(legacyDecision.approved, false);
+  assert.ok(legacyDecision.reasons.some((r) => r.includes('too old')));
 });
 
 test('Tiered exit logic hits TP1 at 2x without trailing stop and TP2 at 60k+ MC', () => {
@@ -231,6 +247,7 @@ test('Portfolio metrics do not double-subtract exit jitoTip fees on round-trip B
   // Expected: 2.0000 + 0.0985 + 0.1975 - 0.0015 (BUY fee only) = 2.2945
   assert.equal(m.solBalance, 2.2945);
   assert.equal(m.availableSol, 2.2945);
+  assert.equal(m.totalPnlSol, 0.2945);
 });
 
 test('parseTrackedWalletsImport parses JSON exports and CSV/TXT wallet lists', () => {
@@ -456,5 +473,161 @@ test('mapDexAndGeckoToTrenchToken maps live DexScreener + RugCheck metadata accu
   assert.ok(tok.agentScore >= 60);
 });
 
+test('evaluateRiskGuard and evaluateFiveAgentSquad strictly require rugChecked === true', () => {
+  const unverifiedUndefined: TrenchToken = { ...sampleToken, rugChecked: undefined };
+  const unverifiedFalse: TrenchToken = { ...sampleToken, rugChecked: false };
 
+  const rgUndef = evaluateRiskGuard(
+    unverifiedUndefined,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(rgUndef.approved, false);
+  assert.ok(rgUndef.reasons.some((r) => r.includes('RugCheck')));
+
+  const squadFalse = evaluateFiveAgentSquad(
+    unverifiedFalse,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(squadFalse.approved, false);
+  assert.equal(squadFalse.steps.find((s) => s.agentId === 'chain')?.verdict, 'VETO');
+});
+
+test('validatePositionPriceTick rejects SUNSLOTH-style multi-pair price spikes and accepts proportional ticks', () => {
+  const pos = {
+    entryPriceUsd: 0.00002,
+    entryMcUsd: 20_000,
+    poolAddress: 'PrimaryPool111',
+  };
+
+  // Simulated +30.98x secondary pool distortion while MarketCap stays flat/slightly down
+  const badSpike = validatePositionPriceTick(pos, {
+    priceUsd: 0.00062,
+    marketCapUsd: 18_500,
+    liquidityUsd: 14_000,
+    pairAddress: 'SecondaryPool999',
+  });
+  assert.equal(badSpike.valid, false);
+  assert.ok(badSpike.reason?.includes('divergence'));
+
+  // Illiquid pool switch without matching liquidity
+  const illiquidSwitch = validatePositionPriceTick(pos, {
+    priceUsd: 0.000022,
+    marketCapUsd: 22_000,
+    liquidityUsd: 450,
+    pairAddress: 'SecondaryPool999',
+  });
+  assert.equal(illiquidSwitch.valid, false);
+  assert.ok(illiquidSwitch.reason?.includes('Illiquid'));
+
+  // Proportional real graduation move (3.1x price and 3.1x MarketCap)
+  const validMove = validatePositionPriceTick(pos, {
+    priceUsd: 0.000062,
+    marketCapUsd: 62_000,
+    liquidityUsd: 28_000,
+    pairAddress: 'PrimaryPool111',
+  });
+  assert.equal(validMove.valid, true);
+});
+
+test('Terminal filters strictly classify and enforce New Pairs, Soon, Migrated, and Mayhem Hide', () => {
+  // 1. NEW (<=1m, Vol >= $2,500, MC >= $4,000, pre-migration)
+  const newPairToken: TrenchToken = {
+    ...sampleToken,
+    mint: 'NewPairMint111111111111111111111111111pump',
+    ageMinutes: 0.6,
+    volume5mUsd: 2600,
+    marketCapUsd: 4200,
+    liquidityUsd: 1900,
+    buys5m: 20,
+    sells5m: 8,
+    agentScore: 64,
+    narrativeScore: 20,
+    top10HoldersPct: 19,
+    kolSignals: [],
+    isMigrated: false,
+  };
+  assert.equal(classifyTerminalToken(newPairToken, DEFAULT_TERMINAL_FILTERS).stage, 'NEW');
+
+  const newSquad = evaluateFiveAgentSquad(
+    newPairToken,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(newSquad.approved, true);
+
+  // Fails NEW age (>1m) AND fails SOON volume (<$4,000)
+  const missedNewToken: TrenchToken = { ...newPairToken, ageMinutes: 1.2 };
+  assert.equal(classifyTerminalToken(missedNewToken, DEFAULT_TERMINAL_FILTERS).stage, 'OUT_OF_SCOPE');
+  assert.equal(
+    evaluateRiskGuard(missedNewToken, DEFAULT_TRADER_CONFIG, { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 }, false).approved,
+    false
+  );
+
+  // Fails NEW Market Cap (<$4,000)
+  const lowMcNewToken: TrenchToken = { ...newPairToken, marketCapUsd: 3800 };
+  assert.equal(classifyTerminalToken(lowMcNewToken, DEFAULT_TERMINAL_FILTERS).stage, 'OUT_OF_SCOPE');
+
+  // 2. SOON (<=45m, Vol >= $4,000, MC >= $4,700, Dev <= 15%, Snipers <= 35%, Bundles <= 35%)
+  const soonToken: TrenchToken = {
+    ...sampleToken,
+    mint: 'SoonMint111111111111111111111111111111pump',
+    ageMinutes: 28,
+    volume5mUsd: 4200,
+    marketCapUsd: 5000,
+    liquidityUsd: 2200,
+    devHoldingPct: 12,
+    snipersHoldingPct: 28,
+    bundlesHoldingPct: 24,
+    isMigrated: false,
+  };
+  assert.equal(classifyTerminalToken(soonToken, DEFAULT_TERMINAL_FILTERS).stage, 'SOON');
+  assert.equal(
+    evaluateRiskGuard(soonToken, DEFAULT_TRADER_CONFIG, { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 }, false).approved,
+    true
+  );
+
+  // SOON rejections: Dev > 15%, Snipers > 35%, Bundles > 35%, MC < $4,700, Age > 45m
+  assert.equal(classifyTerminalToken({ ...soonToken, devHoldingPct: 18 }, DEFAULT_TERMINAL_FILTERS).stage, 'OUT_OF_SCOPE');
+  assert.equal(classifyTerminalToken({ ...soonToken, snipersHoldingPct: 38 }, DEFAULT_TERMINAL_FILTERS).stage, 'OUT_OF_SCOPE');
+  assert.equal(classifyTerminalToken({ ...soonToken, bundlesHoldingPct: 39 }, DEFAULT_TERMINAL_FILTERS).stage, 'OUT_OF_SCOPE');
+  assert.equal(classifyTerminalToken({ ...soonToken, marketCapUsd: 4500 }, DEFAULT_TERMINAL_FILTERS).stage, 'OUT_OF_SCOPE');
+  assert.equal(classifyTerminalToken({ ...soonToken, ageMinutes: 46.5 }, DEFAULT_TERMINAL_FILTERS).stage, 'OUT_OF_SCOPE');
+
+  // 3. MIGRATED (no max age limit, MC >= $8,000, Total fees >= 2 SOL)
+  const migratedToken: TrenchToken = {
+    ...sampleToken,
+    mint: 'MigratedMint111111111111111111111111111pump',
+    dexId: 'pumpswap',
+    isMigrated: true,
+    ageMinutes: 180,
+    marketCapUsd: 9500,
+    liquidityUsd: 4500,
+    totalFeesSol: 2.4,
+  };
+  assert.equal(classifyTerminalToken(migratedToken, DEFAULT_TERMINAL_FILTERS).stage, 'MIGRATED');
+  assert.equal(
+    evaluateFiveAgentSquad(
+      migratedToken,
+      DEFAULT_TRADER_CONFIG,
+      { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+      false
+    ).approved,
+    true
+  );
+
+  // MIGRATED rejections: MC < $8,000 or Total fees < 2 SOL
+  assert.equal(classifyTerminalToken({ ...migratedToken, marketCapUsd: 7500 }, DEFAULT_TERMINAL_FILTERS).stage, 'OUT_OF_SCOPE');
+  assert.equal(classifyTerminalToken({ ...migratedToken, totalFeesSol: 1.5 }, DEFAULT_TERMINAL_FILTERS).stage, 'OUT_OF_SCOPE');
+
+  // 4. Mayhem mode: Hide
+  const mayhemToken: TrenchToken = { ...newPairToken, mayhemMode: true };
+  const mayhemRes = classifyTerminalToken(mayhemToken, DEFAULT_TERMINAL_FILTERS);
+  assert.equal(mayhemRes.stage, 'OUT_OF_SCOPE');
+  assert.equal(mayhemRes.matched, false);
+});
 

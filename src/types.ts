@@ -6,6 +6,8 @@ import type {
   ConvictionTier,
   PortfolioMetrics,
   SquadCycleReport,
+  TerminalFiltersConfig,
+  TerminalStage,
   TradeRecord,
   TraderConfig,
   TrenchToken,
@@ -33,6 +35,8 @@ export type {
   ConvictionTier,
   PortfolioMetrics,
   SquadCycleReport,
+  TerminalFiltersConfig,
+  TerminalStage,
   TradeRecord,
   TraderConfig,
   TrenchToken,
@@ -135,6 +139,10 @@ export interface DashboardState {
     freeLlmConfigured: boolean;
     freeLlmModel: string;
     freeLlmUrl: string;
+    freeLlmState: 'unconfigured' | 'online' | 'backoff' | 'offline';
+    freeLlmConsecutiveFailures: number;
+    freeLlmBackoffUntil: number | null;
+    freeLlmLastError: string | null;
     ollamaReachable: boolean;
     ollamaModel: string;
     geminiConfigured: boolean;

@@ -177,7 +177,7 @@ export default function App() {
       setNotice({
         kind: 'ok',
         text: !state.squadAutopilot
-          ? 'Auto-Pilot activé sur le serveur (cycle 24s) : analyse et paper trading en continu.'
+          ? 'Auto-Pilot activé sur le serveur (cycle 24s) : données de marché réelles, exécution simulée en continu.'
           : 'Auto-Pilot mis en pause.',
       });
     } catch {
@@ -337,7 +337,7 @@ export default function App() {
         text:
           data.events && data.events.length > 0
             ? data.events.join(' | ')
-            : 'Prix réels DexScreener synchronisés sur toutes les positions ouvertes.',
+            : 'Données de marché réelles (DexScreener) synchronisées sur les positions simulées.',
       });
     } catch {
       setNotice({ kind: 'err', text: 'Échec de synchronisation des prix DexScreener.' });
@@ -535,7 +535,7 @@ export default function App() {
         setNotice({
           kind: 'ok',
           text: nextEnabled
-            ? 'Auto-Evolve activé : promotion automatique uniquement si un challenger surclasse la baseline sur >= 8 trades rejoués.'
+            ? 'Auto-Evolve activé : promotion automatique uniquement si un challenger surclasse la baseline hors-échantillon (OOS >= 30 trades, PF >= 1.2, delta >= +0.02 SOL).'
             : 'Auto-Evolve désactivé (validation manuelle requise).',
         });
       }

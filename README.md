@@ -1,237 +1,113 @@
-# Solana Autonomous Quant Fund
+# TrenchDesk — Solana Autonomous Quant Fund (Paper Desk)
 
-[![Python 3.12+](https://img.shields.io/badge/Python-3.12+-blue.svg)](https://www.python.org/)
-[![Solana Mainnet](https://img.shields.io/badge/Solana-Mainnet-green.svg)](https://solana.com/)
-[![Machine Learning](https://img.shields.io/badge/ML-Predictive-orange.svg)](https://scikit-learn.org/)
-[![aiohttp](https://img.shields.io/badge/API-aiohttp-purple.svg)](https://docs.aiohttp.org/)
-[![Vue.js 3](https://img.shields.io/badge/Frontend-Vue.js%203-brightgreen.svg)](https://vuejs.org/)
-[![Tailwind CSS](https://img.shields.io/badge/Styling-Tailwind%20CSS-cyan.svg)](https://tailwindcss.com/)
+> **Avertissement exécution :** **données de marché réelles, exécution simulée**. Ce terminal consomme des flux Solana temps réel (GeckoTerminal, DexScreener, RugCheck, PumpPortal, RPC Helius) et simule la prise de position, le slippage AMM, les frais DEX 1 % et les tips Jito en **paper trading** uniquement. Aucune clé privée de wallet et aucune transaction on-chain signée ne sont exécutées.
 
 ---
 
-## Executive Summary
+## Architecture Réelle (TypeScript / Express / React)
 
-Solana Autonomous Quant Fund is a fully autonomous paper-trading system built on the Solana blockchain. The platform captures real-time on-chain movements from Key Opinion Leaders (KOLs) via the Helius webhook infrastructure, applies a multi-layered on-chain risk filter to exclude honeypots and rug-pulls, executes simulated trades with millisecond precision against a strict 2.0 SOL capital mandate, and continuously refines its investment criteria through a nocturnal Machine Learning feedback loop.
+Le projet repose sur un monorepo Node.js + TypeScript exécuté sur le port **`3000`** :
 
-The system is designed for quantitative research and strategy validation in a risk-free paper-trading environment before any live capital deployment.
+- **`server.ts`** : serveur Express HTTP + middleware Vite (dev) / static `dist/` (prod), WebSocket PumpPortal, boucle de scan live 24s, surveillance rapide des positions ouvertes 10s, boucle Lab Auto-IA toutes les 3 minutes + post-trade, et persistance atomique sur `data/paper_ledger.json`.
+- **`src/lib/tradingEngine.ts`** : Risk Guard, hiérarchie du capital (Tier S / A / B + réserve verrouillée 50 %), Stop-Loss dynamique, paliers de sortie (TP1/TP2/Time-Stop, sans trailing stop), coût d'exécution AMM + Jito, validation de cohérence prix/MC multi-paires (`validatePositionPriceTick`), et calcul de métriques portefeuille.
+- **`src/lib/liveSolanaFeed.ts`** : agrégation GeckoTerminal (`new_pools`, `trending_pools`, `ohlcv/minute`, `trades`), DexScreener (`tokens/v1/solana`), RugCheck (`>= 5` détenteurs valides requis), PumpPortal WebSocket (avec backoff exponentiel), et lecture RPC Solana (`getSignaturesForAddress` + `getTransaction`).
+- **`src/lib/selfLearningEngine.ts`** : capture des trajectoires **sans lookahead** (caractéristiques figées à `t=0`), découpage chronologique **60 % Train / 40 % Out-of-Sample (OOS)**, simulation réaliste de stratégies challengers, diagnostic par tranche de Market Cap, et rapport quotidien Markdown.
+- **`src/lib/llmJudge.ts`** : client OpenAI-compatible pour FreeLLMAPI (`http://127.0.0.1:3001/v1`), normalisation JSON stricte et tracker de **backoff progressif (`6m -> 12m -> 24m -> 60m`)** en cas de HTTP 429 ou d'indisponibilité, sans jamais bloquer le moteur quantitatif local.
+- **`src/lib/ledgerPersistence.ts`** : chargement/sauvegarde atomique de `data/paper_ledger.json`, incluant la persistance des mints évalués (TTL 1h).
+- **`src/App.tsx` & `src/components/*`** : interface React 19 + Tailwind CSS v4 (Orbit 5-Agents, Trenches `<10m`, Positions & Paliers, Copytrade & Solscan, J7Tracker & AI, Lab Auto-IA Train/OOS, Config & Backoff FreeLLMAPI).
 
-## Architecture
+---
 
-```mermaid
-flowchart TD
-    A[Helius Webhook] -->|Raw Solana Events| B[helius_listener.py]
-    B -->|KOL Consensus >= 2| C[RiskScanner]
-    C -->|Mint & Freeze Authority Check| D[check_authorities]
-    C -->|Holder Distribution Check| E[check_holder_distribution]
-    C -->|ML Bracket Validation| F[check_ml_weights]
-    C -->|is_safe Decision| G[PaperTradingEngine]
-    G -->|execute_buy| H[active_positions.json]
-    G -->|execute_sell| I[paper_trades.json]
-    F -->|ml_weights.json| J[ml_optimizer.py]
-    J -->|Nocturnal Analysis| F
-    G -->|State| K[web_dashboard.py]
-    K -->|API /api/stats| L[Control Panel SPA]
-    K -->|API /api/positions| L
-    K -->|POST /api/action/force_sell| G
-    K -->|POST /api/action/toggle_bot| B
+## Installation & Démarrage
 
-    subgraph Core Engine
-    C
-    G
-    end
+### Prérequis
 
-    subgraph Data Layer
-    H
-    I
-    J
-    end
+- **Node.js 22+** et **npm**
 
-    subgraph Control Plane
-    K
-    L
-    end
-```
-
-## Features
-
-### 1. Cerveau Analytique — On-Chain Risk Filter
-
-The `RiskScanner` module implements a three-gate on-chain analysis pipeline:
-
-- **Authority Revocation Check**: Verifies that both Mint Authority and Freeze Authority are set to `None` (revoked) on the token's mint account, eliminating the risk of the issuer freezing or minting additional supply post-deployment.
-- **Holder Distribution Analysis**: Retrieves the top token holders via Solana RPC and excludes known Raydium and Pump.fun program addresses. Rejects tokens where the top 10 non-program holders control more than 25% of the total supply, mitigating concentration risk.
-- **Machine Learning Weight Validation**: Reads `data/ml_weights.json` produced by the nocturnal optimizer. Determines the Market Cap bracket (Micro < $15k, Low $15k–$50k, Mid > $50k) and rejects the token if the bracket's historical winrate is strictly below 40% or its average PnL is negative, provided at least 5 trades have been analyzed.
-
-### 2. Moteur d'Exécution Réaliste — Paper Trading Engine
-
-The `PaperTradingEngine` enforces strict financial constraints to simulate real-world trading conditions:
-
-- **Fixed Capital Mandate**: Initial balance locked at exactly 2.0 SOL.
-- **Fixed Position Size**: Each trade consumes exactly 0.05 SOL.
-- **Transaction Fees**: A flat 0.002 SOL fee (simulating Jito priority tip and base Solana network fees) is deducted on every buy and sell execution.
-- **Dynamic Slippage**: A default 2.5% slippage is applied to the entry price (buying at a premium) and to the exit price (selling at a discount), reflecting realistic market impact.
-- **Balance Guardrail**: The `execute_buy` method refuses any trade when `sol_balance < (0.05 + 0.002)`, preventing overdraft.
-- **Persistent State**: All active positions are stored in `data/active_positions.json`; every executed trade is appended to `logs/paper_trades.json`.
-
-### 3. Auto-apprentissage — ML Feedback Loop
-
-The `MLOptimizer` (`tools/ml_optimizer.py`) performs nocturnal analysis of simulated trades to refine future investment decisions:
-
-- **Session Reconstruction**: Pairs every BUY order with its corresponding SELL order(s) using the token mint address as the correlation key.
-- **Performance Metrics**: Computes final PnL in SOL, win/loss status, and entry Market Cap for each completed trade session.
-- **Market Cap Bracketing**: Segregates trades into three brackets:
-  - **Micro**: Market Cap < $15,000
-  - **Low**: Market Cap $15,000 – $50,000
-  - **Mid**: Market Cap > $50,000
-- **Weight Generation**: Calculates winrate and average PnL per bracket, identifies the most profitable bracket (highest winrate × average PnL), and exports `data/ml_weights.json` for consumption by the `RiskScanner`.
-
-### 4. Terminal de Contrôle — Institutional Control Panel
-
-The `web_dashboard.py` backend serves a single-page application (SPA) built with Vue.js 3 and Tailwind CSS, providing real-time visibility and manual override capabilities:
-
-- **Live Telemetry**: Displays current SOL balance, total PnL, winrate percentage, completed trade count, and bot operational status.
-- **ML Intelligence Panel**: Shows ML-driven statistics, the recommended Market Cap bracket, and an optional ML filter override toggle.
-- **Active Positions Table**: Lists all open positions with entry price, token quantity, SOL invested, and per-position action buttons for partial (50%) or full (100%) forced sells.
-- **Trade History**: Scrollable feed of the last 20 executed trades with action type, ticker, SOL amount, and timestamp.
-- **Emergency Stop**: A prominent kill-switch button that pauses the Helius listener immediately, halting all new trade discovery and execution.
-
-
-## Project Structure
-
-```
-/home/kilpi/trading_bot/
-├── main.py                          # Pipeline entry point (6-agent sequential chain)
-├── config.py                        # Environment variable loader
-├── setup_helius_webhook.py          # Helius webhook registration utility
-│
-├── core/
-│   ├── __init__.py
-│   ├── paper_engine.py              # PaperTradingEngine: balance, slippage, fees, position persistence
-│   ├── risk_scanner.py              # RiskScanner: anti-rug filter + ML bracket validation
-│   ├── state.py                     # TokenState dataclass for the pipeline
-│   ├── llm.py                       # LLM integration utilities
-│   └── power.py                     # Power management utilities
-│
-├── agents/
-│   ├── bot1_scout.py                # Token discovery agent
-│   ├── bot2_news.py                 # News sentiment agent
-│   ├── bot3_sentiment.py            # Social sentiment agent
-│   ├── bot4_charts.py               # Technical chart analysis agent
-│   ├── bot5_risk.py                 # Risk assessment agent
-│   ├── bot6_decision.py             # Trade decision agent
-│   ├── helius_listener.py           # Helius webhook listener (port 5000)
-│   ├── position_manager.py          # Position lifecycle manager
-│   ├── telegram_listener.py         # Telegram command listener
-│   ├── kol_tracker.py               # KOL wallet tracker
-│   └── Helius.py                    # Helius API client
-│
-├── tools/
-│   ├── ml_optimizer.py              # Nocturnal ML feedback loop optimizer
-│   ├── web_dashboard.py             # Control Panel API (port 8080)
-│   └── static/
-│       └── index.html               # Vue.js 3 SPA frontend
-│
-├── data/
-│   ├── active_positions.json        # Live position state
-│   ├── ml_weights.json              # ML bracket weights (optimizer output)
-│   ├── smart_wallets.json           # Tracked KOL wallet addresses
-│   └── audit_narratives.json        # Trade discovery audit log
-│
-└── logs/
-    ├── paper_trades.json            # Complete trade execution history
-    ├── helius_listener.log          # Listener runtime logs
-    └── web_dashboard.log            # Dashboard runtime logs
-```
-
-## Installation
-
-### Prerequisites
-
-- Python 3.12 or higher
-- `pip` package manager
-- A Solana RPC endpoint (Helius, QuickNode, or public mainnet-beta)
-- A Helius webhook URL for real-time transaction streaming
-
-### Step 1 — Clone the Repository
+### 1. Installer les dépendances
 
 ```bash
-git clone https://github.com/mlelanno/sol-bot.git
-cd sol-bot
+npm install
 ```
 
-### Step 2 — Create a Virtual Environment
+### 2. Configurer les variables d'environnement
 
-```bash
-python3 -m venv venv
-source venv/bin/activate
-```
-
-### Step 3 — Install Dependencies
-
-```bash
-pip install aiohttp requests
-```
-
-### Step 4 — Configure Environment Variables
-
-Create a `.env` file in the project root:
+Copier `.env.example` vers `.env` et renseigner uniquement les services souhaités (ne jamais commiter `.env`) :
 
 ```ini
-TELEGRAM_BOT_TOKEN=your_telegram_bot_token
-TELEGRAM_CHANNEL_ID=your_telegram_channel_id
+HELIUS_API_KEY=
+HELIUS_RPC_URL=
+PUMPPORTAL_API_KEY=
+SOL_PRICE_USD=185
+FREELLMAPI_URL=http://127.0.0.1:3001/v1
+FREELLMAPI_API_KEY=
+FREELLMAPI_MODEL=auto
+OLLAMA_URL=http://localhost:11434/api/generate
+OLLAMA_MODEL=qwen3.5:9b
+GEMINI_API_KEY=
+XAI_API_KEY=
 ```
 
-### Step 5 — Register the Helius Webhook
+### 3. Lancer en développement
 
 ```bash
-python3 setup_helius_webhook.py
+npm run dev
 ```
 
-Ensure the webhook points to `https://<your-host>:5000/webhook`.
+Le terminal est accessible sur `http://localhost:3000`.
 
-## Launch Instructions
-
-### Option A — Manual Launch
-
-Start the Helius listener (event ingestion, port 5000):
+### 4. Compiler & lancer en production (ex: Ubuntu + PM2)
 
 ```bash
-cd /home/kilpi/trading_bot
-PYTHONPATH=/home/kilpi/trading_bot nohup python3 -u agents/helius_listener.py > logs/helius_listener.log 2>&1 &
+npm run build
+NODE_ENV=production ./node_modules/.bin/tsx server.ts
 ```
 
-Start the Control Panel API (frontend, port 8080):
+> **Note runtime :** `server.ts` utilise des imports TypeScript ESM sans extension ; exécutez-le via `tsx` (`npm run dev` ou `./node_modules/.bin/tsx server.ts`).
+
+---
+
+## Endpoints API (`server.ts`)
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| `GET` | `/health` | Statut serveur, positions, PumpPortal, FreeLLMAPI, Ollama et persistance disque |
+| `GET` | `/api/state` | État complet du dashboard, métriques, positions, trades, tokens live et état FreeLLMAPI/Lab |
+| `POST` | `/api/config` | Mise à jour des règles de risque et du Kill Switch (`botPaused`) |
+| `POST` | `/api/trenches/scan` | Rafraîchissement forcé du flux GeckoTerminal + DexScreener + RugCheck |
+| `POST` | `/api/trenches/:mint/buy` | Ouverture d'un paper trade filtré par `evaluateRiskGuard` |
+| `GET` | `/api/candles/:mint` | Bougies 1m GeckoTerminal + marqueurs d'exécution paper |
+| `POST` | `/api/positions/sync-prices` | Synchronisation des prix DexScreener sur la pool d'entrée et évaluation des sorties |
+| `POST` | `/api/positions/:mint/sell` | Vente manuelle partielle ou totale (données de marché réelles, exécution simulée) |
+| `GET` | `/api/wallet/:address` | Analyse copytrade on-chain RPC + index local (`TIER_1_COPIABLE` / `WATCHLIST` / `FARMER`) |
+| `POST` | `/api/wallets/import` | Import JSON/CSV/TXT de wallets Solana (filtrage EVM `0x...`) |
+| `POST` | `/api/wallets/tier1` | Ajout / retrait de wallets Tier 1 |
+| `POST` | `/api/j7tracker` | Gestion de la watchlist X ↔ Solana |
+| `POST` | `/api/squad/autopilot` | Activation / pause de la boucle autonome 24s |
+| `POST` | `/api/squad/run-cycle` | Exécution d'un cycle d'évaluation 5 agents sur un token live |
+| `POST` | `/api/judge/evaluate` | Évaluation narrative IA (FreeLLMAPI → Ollama → Gemini) |
+| `POST` | `/api/learning/train` | Cycle manuel/auto du Lab Auto-IA (Split 60 % Train / 40 % OOS + backoff FreeLLMAPI) |
+| `POST` | `/api/learning/apply` | Application manuelle d'une stratégie challengée |
+| `POST` | `/api/learning/auto-evolve` | Activation / pause de la promotion automatique OOS (`>= 30` trades OOS requis) |
+| `GET` | `/api/learning/report` | Génération du rapport Markdown de session |
+| `POST` | `/api/freellm/test` | Probe directe `/v1/models` et mise à jour du statut backoff |
+| `POST` | `/api/ollama/test` | Test de connectivité Ollama LAN |
+| `POST` | `/api/ledger/reset` | Réinitialisation de la session paper sur disque |
+| `POST` | `/webhook` | Réception des webhooks Helius |
+
+---
+
+## Tests & Vérifications
 
 ```bash
-cd /home/kilpi/trading_bot
-PYTHONPATH=/home/kilpi/trading_bot nohup python3 -u tools/web_dashboard.py > logs/web_dashboard.log 2>&1 &
+npm run lint
+npm run build
+npx tsx --test src/lib/*.test.ts
 ```
 
-Access the Control Panel at `http://<your-host>:8080`.
+---
 
-### Option B — Cronjob Automation
+## Sécurité & Clause de Simulation
 
-To ensure the listener restarts automatically after system reboots or crashes, add the following to the system crontab (`sudo crontab -e`):
-
-```cron
-@reboot cd /home/kilpi/trading_bot && PYTHONPATH=/home/kilpi/trading_bot nohup python3 -u agents/helius_listener.py >> logs/helius_listener.log 2>&1 &
-@reboot cd /home/kilpi/trading_bot && PYTHONPATH=/home/kilpi/trading_bot nohup python3 -u tools/web_dashboard.py >> logs/web_dashboard.log 2>&1 &
-```
-
-Optionally, schedule the ML optimizer to run nightly (e.g., 03:00 UTC):
-
-```cron
-0 3 * * * cd /home/kilpi/trading_bot && PYTHONPATH=/home/kilpi/trading_bot python3 -u tools/ml_optimizer.py >> logs/ml_optimizer.log 2>&1
-```
-
-### Ports Summary
-
-| Service | Port | Endpoint |
-|---------|------|----------|
-| Helius Listener | 5000 | `POST /webhook` |
-| Control Panel API | 8080 | `GET /`, `GET /api/stats`, `GET /api/positions`, `POST /api/action/force_sell`, `POST /api/action/toggle_bot` |
-
-## Risk Disclaimer
-
-This system operates exclusively in a **paper-trading (simulated)** environment. No real funds are at risk. All prices, balances, and PnL figures are simulated and do not reflect actual market execution. The ML feedback loop is trained exclusively on historical simulated trade data and does not guarantee future performance. This software is intended for quantitative research and strategy development purposes only.
-
+- **données de marché réelles, exécution simulée** : toutes les décisions, tailles, frais, sorties TP/SL et courbes d'équité concernent exclusivement le portefeuille simulé (`data/paper_ledger.json`).
+- Aucun secret ou fichier de session (`.env`, `*.session`) ne doit être présent dans le dépôt ou servi dans `public/` / `dist/`.

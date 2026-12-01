@@ -77,9 +77,113 @@ export interface FreeLlmConfig {
   model: string;
 }
 
+export type FreeLlmAvailabilityState = 'unconfigured' | 'online' | 'backoff' | 'offline';
+
+export interface FreeLlmBackoffStatus {
+  state: FreeLlmAvailabilityState;
+  configured: boolean;
+  reachable: boolean;
+  consecutiveFailures: number;
+  backoffUntil: number | null;
+  nextRetryInSeconds: number;
+  lastError: string | null;
+  lastStatusCode: number | null;
+  lastAttemptAt: string | null;
+  lastSuccessAt: string | null;
+}
+
+export const FREE_LLM_BACKOFF_SCHEDULE_MS = [
+  6 * 60_000,
+  12 * 60_000,
+  24 * 60_000,
+  60 * 60_000,
+];
+
+/**
+ * Tracks FreeLLMAPI failures (HTTP 429, 5xx, timeouts, network errors) and enforces
+ * progressive backoff (6m -> 12m -> 24m -> 60m) while resetting immediately on success.
+ */
+export class FreeLlmBackoffTracker {
+  private consecutiveFailures = 0;
+  private backoffUntil: number | null = null;
+  private reachable = false;
+  private lastError: string | null = null;
+  private lastStatusCode: number | null = null;
+  private lastAttemptAt: string | null = null;
+  private lastSuccessAt: string | null = null;
+
+  canAttempt(nowMs = Date.now()): boolean {
+    if (this.backoffUntil !== null && nowMs < this.backoffUntil) {
+      return false;
+    }
+    return true;
+  }
+
+  recordSuccess(nowMs = Date.now()): void {
+    this.consecutiveFailures = 0;
+    this.backoffUntil = null;
+    this.reachable = true;
+    this.lastError = null;
+    this.lastStatusCode = 200;
+    const iso = new Date(nowMs).toISOString();
+    this.lastAttemptAt = iso;
+    this.lastSuccessAt = iso;
+  }
+
+  recordFailure(error: string, statusCode: number | null = null, nowMs = Date.now()): number {
+    this.consecutiveFailures += 1;
+    const idx = Math.min(this.consecutiveFailures - 1, FREE_LLM_BACKOFF_SCHEDULE_MS.length - 1);
+    const delayMs = FREE_LLM_BACKOFF_SCHEDULE_MS[idx];
+    this.backoffUntil = nowMs + delayMs;
+    this.reachable = false;
+    this.lastError = error || 'FreeLLMAPI error';
+    this.lastStatusCode = statusCode;
+    this.lastAttemptAt = new Date(nowMs).toISOString();
+    return delayMs;
+  }
+
+  reset(): void {
+    this.consecutiveFailures = 0;
+    this.backoffUntil = null;
+    this.reachable = false;
+    this.lastError = null;
+    this.lastStatusCode = null;
+    this.lastAttemptAt = null;
+    this.lastSuccessAt = null;
+  }
+
+  getStatus(configured: boolean, nowMs = Date.now()): FreeLlmBackoffStatus {
+    const inBackoff = this.backoffUntil !== null && nowMs < this.backoffUntil;
+    const state: FreeLlmAvailabilityState = inBackoff
+      ? 'backoff'
+      : this.reachable
+        ? 'online'
+        : !configured && this.consecutiveFailures === 0
+          ? 'unconfigured'
+          : 'offline';
+
+    const nextRetryInSeconds = inBackoff && this.backoffUntil
+      ? Math.max(1, Math.ceil((this.backoffUntil - nowMs) / 1000))
+      : 0;
+
+    return {
+      state,
+      configured,
+      reachable: this.reachable,
+      consecutiveFailures: this.consecutiveFailures,
+      backoffUntil: inBackoff ? this.backoffUntil : null,
+      nextRetryInSeconds,
+      lastError: this.lastError,
+      lastStatusCode: this.lastStatusCode,
+      lastAttemptAt: this.lastAttemptAt,
+      lastSuccessAt: this.lastSuccessAt,
+    };
+  }
+}
+
 export async function pingFreeLlmApi(
   cfg: FreeLlmConfig
-): Promise<{ reachable: boolean; latencyMs: number; models: string[]; error?: string }> {
+): Promise<{ reachable: boolean; latencyMs: number; models: string[]; statusCode?: number; error?: string }> {
   const baseUrl = normalizeOpenAiBaseUrl(cfg.baseUrl);
   const started = Date.now();
   const controller = new AbortController();
@@ -99,6 +203,7 @@ export async function pingFreeLlmApi(
         reachable: false,
         latencyMs,
         models: [],
+        statusCode: r.status,
         error: `HTTP ${r.status} sur ${baseUrl}/models`,
       };
     }
@@ -110,6 +215,7 @@ export async function pingFreeLlmApi(
       reachable: true,
       latencyMs,
       models,
+      statusCode: r.status,
     };
   } catch (err) {
     return {
@@ -123,15 +229,27 @@ export async function pingFreeLlmApi(
   }
 }
 
-export async function queryFreeLlmNarrativeJudge(
+export async function requestFreeLlmChat(
   cfg: FreeLlmConfig,
-  systemPrompt: string,
-  userPrompt: string,
-  fallbackTicker: string
-): Promise<{ verdict: ParsedNarrativeVerdict; modelUsed: string } | null> {
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+  options: { temperature?: number; timeoutMs?: number; tracker?: FreeLlmBackoffTracker } = {}
+): Promise<
+  | { ok: true; content: string; modelUsed: string }
+  | { ok: false; statusCode: number | null; error: string }
+> {
+  const tracker = options.tracker;
+  if (tracker && !tracker.canAttempt()) {
+    const st = tracker.getStatus(Boolean(cfg.apiKey));
+    return {
+      ok: false,
+      statusCode: st.lastStatusCode,
+      error: st.lastError || `Backoff actif (${st.nextRetryInSeconds}s restants)`,
+    };
+  }
+
   const baseUrl = normalizeOpenAiBaseUrl(cfg.baseUrl);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 9000);
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 9000);
 
   try {
     const headers: Record<string, string> = {
@@ -147,30 +265,62 @@ export async function queryFreeLlmNarrativeJudge(
       signal: controller.signal,
       body: JSON.stringify({
         model: cfg.model || 'auto',
-        temperature: 0.2,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
+        temperature: options.temperature ?? 0.2,
+        messages,
       }),
     });
 
-    if (!r.ok) return null;
+    if (!r.ok) {
+      const errMsg = r.status === 429 ? 'Rate limit HTTP 429 (FreeLLMAPI)' : `HTTP ${r.status} sur /chat/completions`;
+      tracker?.recordFailure(errMsg, r.status);
+      return { ok: false, statusCode: r.status, error: errMsg };
+    }
 
     const data = (await r.json()) as {
       model?: string;
       choices?: Array<{ message?: { content?: string } }>;
     };
     const content = data.choices?.[0]?.message?.content || '';
-    if (!content.trim()) return null;
+    if (!content.trim()) {
+      const errMsg = 'Réponse FreeLLMAPI vide';
+      tracker?.recordFailure(errMsg, 200);
+      return { ok: false, statusCode: 200, error: errMsg };
+    }
 
+    tracker?.recordSuccess();
     return {
-      verdict: parseNarrativeJsonContent(content, fallbackTicker),
+      ok: true,
+      content,
       modelUsed: data.model || cfg.model || 'auto',
     };
-  } catch {
-    return null;
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Erreur réseau FreeLLMAPI';
+    tracker?.recordFailure(errMsg, null);
+    return { ok: false, statusCode: null, error: errMsg };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function queryFreeLlmNarrativeJudge(
+  cfg: FreeLlmConfig,
+  systemPrompt: string,
+  userPrompt: string,
+  fallbackTicker: string,
+  tracker?: FreeLlmBackoffTracker
+): Promise<{ verdict: ParsedNarrativeVerdict; modelUsed: string } | null> {
+  const res = await requestFreeLlmChat(
+    cfg,
+    [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+    { temperature: 0.2, timeoutMs: 9000, tracker }
+  );
+
+  if (!res.ok) return null;
+  return {
+    verdict: parseNarrativeJsonContent(res.content, fallbackTicker),
+    modelUsed: res.modelUsed,
+  };
 }
