@@ -1,0 +1,458 @@
+Windows PowerShell 5.1
+Copyright (C) Microsoft Corporation. All rights reserved.
+
+PS C:\WINDOWS\system32> ssh kilpi@192.168.1.42
+Welcome to Ubuntu 24.04.4 LTS (GNU/Linux 6.8.0-149-generic x86_64)
+
+ * Documentation:  https://help.ubuntu.com
+ * Management:     https://landscape.canonical.com
+ * Support:        https://ubuntu.com/pro
+
+ System information as of Tue Dec  1 08:20:32 AM UTC 2026
+
+  System load:                0.0
+  Usage of /:                 5.8% of 231.17GB
+  Memory usage:               5%
+  Swap usage:                 0%
+  Temperature:                28.0 C
+  Processes:                  161
+  Users logged in:            0
+  IPv4 address for wlp0s20f3: 192.168.1.42
+  IPv6 address for wlp0s20f3: 2a02:842b:6702:fb01:ed77:b9cf:7cd6:78fe
+  IPv6 address for wlp0s20f3: 2a02:842b:6702:fb01:4f0e:8e21:ff64:c183
+  IPv6 address for wlp0s20f3: 2a02:842b:6702:fb01:67f1:a9f5:836e:78c6
+  IPv6 address for wlp0s20f3: 2a02:842b:6702:fb01:2524:d9da:fef3:2c98
+  IPv6 address for wlp0s20f3: 2a02:842b:6702:fb01:8ffe:eb4a:cecb:7cf3
+  IPv6 address for wlp0s20f3: 2a02:842b:6702:fb01:3cbf:325:736e:264f
+
+ * Canonical Workshop gives developers fast, composable, reproducible, and
+   secure developer environments that are perfect for agentic workflows.
+
+   https://ubuntu.com/workshop
+
+1 device has a firmware upgrade available.
+Run `fwupdmgr get-upgrades` for more information.
+
+
+Expanded Security Maintenance for Applications is not enabled.
+
+78 updates can be applied immediately.
+1 of these updates is a standard security update.
+To see these additional updates run: apt list --upgradable
+
+3 additional security updates can be applied with ESM Apps.
+Learn more about enabling ESM Apps service at https://ubuntu.com/esm
+
+
+*** System restart required ***
+
+1 device has a firmware upgrade available.
+Run `fwupdmgr get-upgrades` for more information.
+
+Last login: Mon Nov  9 17:41:37 2026 from 192.168.1.40
+kilpi@server:~$ git --version && docker --version && docker compose version
+git version 2.43.0
+Docker version 29.9.3, build 5457199
+Docker Compose version v5.7.0
+kilpi@server:~$ sudo apt update && sudo apt install -y git curl openssl
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker $USER
+newgrp docker
+[sudo] password for kilpi:
+Hit:1 http://fr.archive.ubuntu.com/ubuntu noble InRelease
+Get:2 http://security.ubuntu.com/ubuntu noble-security InRelease [126 kB]
+Get:3 http://fr.archive.ubuntu.com/ubuntu noble-updates InRelease [126 kB]
+Get:4 https://download.docker.com/linux/ubuntu noble InRelease [48.5 kB]
+Get:5 http://fr.archive.ubuntu.com/ubuntu noble-backports InRelease [126 kB]
+Get:6 http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages [1,248 kB]
+Get:7 http://fr.archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages [1,507 kB]
+Get:8 https://download.docker.com/linux/ubuntu noble/stable amd64 Packages [76.1 kB]
+Get:9 http://security.ubuntu.com/ubuntu noble-security/main Translation-en [245 kB]
+Get:10 http://security.ubuntu.com/ubuntu noble-security/main amd64 Components [46.3 kB]
+Get:11 http://security.ubuntu.com/ubuntu noble-security/universe amd64 Packages [1,243 kB]
+Get:12 http://security.ubuntu.com/ubuntu noble-security/universe Translation-en [250 kB]
+Get:13 http://security.ubuntu.com/ubuntu noble-security/universe amd64 Components [76.3 kB]
+Get:14 http://fr.archive.ubuntu.com/ubuntu noble-updates/main Translation-en [322 kB]
+Get:15 http://fr.archive.ubuntu.com/ubuntu noble-updates/main amd64 Components [181 kB]
+Get:16 http://fr.archive.ubuntu.com/ubuntu noble-updates/restricted amd64 Packages [1,978 kB]
+Get:17 http://fr.archive.ubuntu.com/ubuntu noble-updates/universe amd64 Packages [1,726 kB]
+Get:18 http://fr.archive.ubuntu.com/ubuntu noble-updates/universe Translation-en [347 kB]
+Get:19 http://fr.archive.ubuntu.com/ubuntu noble-updates/universe amd64 Components [388 kB]
+Get:20 http://fr.archive.ubuntu.com/ubuntu noble-updates/multiverse amd64 Components [940 B]
+Get:21 http://fr.archive.ubuntu.com/ubuntu noble-backports/main amd64 Components [5,760 B]
+Get:22 http://fr.archive.ubuntu.com/ubuntu noble-backports/universe amd64 Packages [31.2 kB]
+Get:23 http://fr.archive.ubuntu.com/ubuntu noble-backports/universe amd64 Components [12.6 kB]
+Fetched 10.1 MB in 1s (6,932 kB/s)
+Reading package lists... Done
+Building dependency tree... Done
+Reading state information... Done
+86 packages can be upgraded. Run 'apt list --upgradable' to see them.
+Reading package lists... Done
+Building dependency tree... Done
+Reading state information... Done
+git is already the newest version (1:2.43.0-1ubuntu7.4).
+git set to manually installed.
+curl is already the newest version (8.5.0-2ubuntu10.16).
+openssl is already the newest version (3.0.13-0ubuntu3.16).
+openssl set to manually installed.
+0 upgraded, 0 newly installed, 0 to remove and 86 not upgraded.
+# Executing docker install script, commit: 8ad27bd3ac871feabe62f1d926c4067800c1732f
+Warning: the "docker" command appears to already exist on this system.
+
+If you already have Docker installed, this script can cause trouble, which is
+why we're displaying this warning and provide the opportunity to cancel the
+installation.
+
+If you installed the current Docker package using this script and are using it
+again to update Docker, you can ignore this message, but be aware that the
+script resets any custom changes in the deb and rpm repo configuration
+files to match the parameters passed to the script.
+
+You may press Ctrl+C now to abort this script.
++ sleep 20
+^C
+kilpi@server:~$ cd ~
+git clone https://github.com/tashfeenahmed/freellmapi.git
+cd freellmapi
+ENCRYPTION_KEY="$(openssl rand -hex 32)"
+printf "ENCRYPTION_KEY=%s\nPORT=3001\n" "$ENCRYPTION_KEY" > .env
+docker compose up -d
+Cloning into 'freellmapi'...
+remote: Enumerating objects: 24041, done.
+remote: Counting objects: 100% (1224/1224), done.
+remote: Compressing objects: 100% (668/668), done.
+remote: Total 24041 (delta 1008), reused 556 (delta 556), pack-reused 22817 (from 3)
+Receiving objects: 100% (24041/24041), 36.69 MiB | 7.52 MiB/s, done.
+Resolving deltas: 100% (18411/18411), done.
+[+] up 22/22
+ ✔ Image ghcr.io/tashfeenahmed/freellmapi:latest Pulled                                                            23.1s
+ ✔ Volume freellmapi_freellmapi-data             Created                                                            0.0s
+ ✔ Network freellmapi_default                    Created                                                            0.0s
+ ✔ Container freellmapi-freellmapi-1             Started                                                            1.2s
+kilpi@server:~/freellmapi$ docker compose ps
+NAME                      IMAGE                                     COMMAND                  SERVICE      CREATED          STATUS                    PORTS
+freellmapi-freellmapi-1   ghcr.io/tashfeenahmed/freellmapi:latest   "/usr/local/bin/dock…"   freellmapi   12 seconds ago   Up 10 seconds (healthy)   127.0.0.1:3001->3001/tcp
+kilpi@server:~/freellmapi$ sudo ufw allow from 192.168.1.0/24 to any port 3000
+sudo ufw allow from 192.168.1.0/24 to any port 3001
+Rule added
+Rule added
+kilpi@server:~/freellmapi$ cd ~/freellmapi
+docker compose ps -a
+docker compose logs --tail=50
+NAME                      IMAGE                                     COMMAND                  SERVICE      CREATED          STATUS                    PORTS
+freellmapi-freellmapi-1   ghcr.io/tashfeenahmed/freellmapi:latest   "/usr/local/bin/dock…"   freellmapi   11 minutes ago   Up 11 minutes (healthy)   127.0.0.1:3001->3001/tcp
+freellmapi-1  | ◇ injected env (0) from .env // tip: ⌘ custom filepath { path: '/custom/path/.env' }
+freellmapi-1  | Database initialized at /app/server/data/freeapi.db
+freellmapi-1  | Seeded 25 models and fallback config
+freellmapi-1  |
+freellmapi-1  |   A unified API key was generated. Open the dashboard and retrieve it from the Keys page.
+freellmapi-1  |   The key is intentionally not printed to logs.
+freellmapi-1  |
+freellmapi-1  | Created Default profile
+freellmapi-1  |
+freellmapi-1  |   First-run setup code: 2EME4JCNZ4
+freellmapi-1  |   A browser on this machine can finish setup without it. From any
+freellmapi-1  |   other device, enter this code to create the first account.
+freellmapi-1  |
+freellmapi-1  | [proxy] Not configured — outbound requests go direct.
+freellmapi-1  | Server running on http://[::]:3001
+freellmapi-1  | Proxy endpoint: http://[::]:3001/v1/chat/completions
+freellmapi-1  | [Health] Starting health checker (every ~300s ±20%)
+freellmapi-1  | [catalog-sync] polling https://api.freellmapi.co every 12h
+freellmapi-1  | [CooldownProbe] starting cooldown-probe recovery (scan every 60s)
+freellmapi-1  | [keyless] new install: enabled 7 no-key provider(s): aihorde, aisense, halx, keenable, kilo, ovh, parallel
+freellmapi-1  | [catalog-sync] applied monthly v2026.11.30: 35 updated, 510 new, 83 removed, 226 quirks, 9 skipped (unknown platform)
+freellmapi-1  | [Health] Checking 7 keys...
+freellmapi-1  | [Health] Check complete.
+kilpi@server:~/freellmapi$ ss -tulpn | grep 300
+tcp   LISTEN 0      4096       127.0.0.1:3001       0.0.0.0:*
+kilpi@server:~/freellmapi$ ports:
+  - "0.0.0.0:3001:3001"
+ports:: command not found
+-: command not found
+kilpi@server:~/freellmapi$ sed -i 's/127\.0\.0\.1:/0.0.0.0:/g' docker-compose.yml
+docker compose up -d
+[+] up 1/1
+ ✔ Container freellmapi-freellmapi-1 Started                                                                        0.4s
+kilpi@server:~/freellmapi$ ss -tulpn | grep 300
+tcp   LISTEN 0      4096       127.0.0.1:3001       0.0.0.0:*
+kilpi@server:~/freellmapi$ cat docker-compose.yml 2>/dev/null || cat compose.yaml
+grep -v "ENCRYPTION_KEY" .env
+services:
+  freellmapi:
+    image: ghcr.io/tashfeenahmed/freellmapi:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      # Settings → Check for updates → "Update now". Only active when the
+      # `autoupdate` profile below runs and WATCHTOWER_TOKEN is set in .env.
+      FREELLMAPI_SELF_UPDATE_URL: http://watchtower:8080
+      FREELLMAPI_SELF_UPDATE_TOKEN: ${WATCHTOWER_TOKEN:-}
+    labels:
+      # The updater below only ever touches containers carrying BOTH labels.
+      # The scope keeps it off containers other stacks have opted into their
+      # own Watchtower, and keeps theirs off this one.
+      com.centurylinklabs.watchtower.enable: "true"
+      com.centurylinklabs.watchtower.scope: freellmapi
+    # Bound to localhost by default — FreeLLMAPI is single-user and must not be
+    # exposed to the internet. Set HOST_BIND=0.0.0.0 to reach it from your LAN.
+    ports:
+      - "${HOST_BIND:-127.0.0.1}:${PORT:-3001}:3001"
+    volumes:
+      - freellmapi-data:/app/server/data
+    # Makes `host.docker.internal` resolve to the host from inside the
+    # container. Docker Desktop provides it already; plain Docker on Linux does
+    # not, and without it the documented way to reach a proxy running on the
+    # host (PROXY_URL=http://host.docker.internal:7890) fails to resolve.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://0.0.0.0:3001/api/ping').then((res) => { if (!res.ok) process.exit(1); }).catch(() => process.exit(1));"
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+  # Opt-in self-update: `docker compose --profile autoupdate up -d` with
+  # WATCHTOWER_TOKEN set in .env. Watchtower (the maintained nicholas-fedor
+  # fork) runs with only its token-protected update endpoint, which the
+  # dashboard calls when you click "Update now"; it pulls the newer image and
+  # recreates the freellmapi container with the same volume and settings.
+  # Nothing happens on a schedule, no port is published, and no other
+  # container is touched. It needs the Docker socket, which is root-equivalent
+  # on the host — leave the profile off if that is not acceptable.
+  watchtower:
+    image: nickfedor/watchtower:1.22.3
+    profiles: ["autoupdate"]
+    environment:
+      WATCHTOWER_HTTP_API_ENDPOINTS: update
+      WATCHTOWER_HTTP_API_TOKEN: ${WATCHTOWER_TOKEN:-}
+      WATCHTOWER_LABEL_ENABLE: "true"
+      WATCHTOWER_SCOPE: freellmapi
+      WATCHTOWER_CLEANUP: "true"
+    labels:
+      com.centurylinklabs.watchtower.scope: freellmapi
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+
+volumes:
+  freellmapi-data:
+PORT=3001
+kilpi@server:~/freellmapi$ echo "HOST_BIND=0.0.0.0" >> .env
+docker compose up -d
+[+] up 1/1
+ ✔ Container freellmapi-freellmapi-1 Started                                                                        0.4s
+kilpi@server:~/freellmapi$ ss -tulpn | grep 300
+tcp   LISTEN 0      4096         0.0.0.0:3001       0.0.0.0:*
+kilpi@server:~/freellmapi$ cd ~/freellmapi && docker compose logs | grep "setup code"
+freellmapi-1  |   First-run setup code: TCLN4KHLJY
+kilpi@server:~/freellmapi$ cp .env.example .env
+nano .env
+kilpi@server:~/freellmapi$ cat << 'EOF' > .env
+HELIUS_API_KEY=215e57d3-9abd-45eb-a8b4-91a00a6e57a3
+HELIUS_RPC_URL=https://mainnet.helius-rpc.com/?api-key=215e57d3-9abd-45eb-a8b4-91a00a6e57a3
+FREELLMAPI_URL=http://127.0.0.1:3001/v1
+FREELLMAPI_API_KEY=freellmapi-96ff3c0ec72bab925f41386aeda4c43e9b220bd31c82e2d9
+FREELLMAPI_MODEL=auto
+SOL_PRICE_USD=185.0
+EOF
+pm2 restart trenchdesk --update-env
+Command 'pm2' not found, did you mean:
+  command 'pmc' from deb linuxptp (4.0-1ubuntu1.1)
+  command 'pmg' from deb python3-pymatgen (2023.06.23+dfsg1-2build1)
+  command 'pom2' from deb libpod-pom-perl (2.01-4)
+  command 'gm2' from deb gm2 (4:13.2.0-2ubuntu1)
+  command 'pmw' from deb pmw (1:5.22-1)
+  command 'pm' from deb powerman (2.3.27-4)
+  command 'pms' from deb pms (0.42-1.1)
+  command 'wm2' from deb wm2 (4+svn20090216-4build1)
+  command 'tpm2' from deb tpm2-tools (5.4-1)
+Try: sudo apt install <deb name>
+kilpi@server:~/freellmapi$ cd ~/freellmapi
+docker inspect --format='{{range .Config.Env}}{{println .}}{{end}}' $(docker compose ps -q) | grep ENCRYPTION_KEY
+ENCRYPTION_KEY=4ad36993ce4d55165aa625fa0495d653b252ef93c737fdc0d6ab732c62adbf65
+kilpi@server:~/freellmapi$ rm -f ~/freellmapi/.envcd
+cat << 'EOF' > ~/freellmapi/.env
+ENCRYPTION_KEY=4ad36993ce4d55165aa625fa0495d653b252ef93c737fdc0d6ab732c62adbf65
+PORT=3001
+HOST_BIND=0.0.0.0
+EOF
+cd ~/freellmapi && docker compose up -d
+[+] up 1/1
+ ✔ Container freellmapi-freellmapi-1 Running                                                                        0.0s
+kilpi@server:~/freellmapi$ curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs unzip
+sudo npm install -g pm2
+[sudo] password for kilpi:
+2026-12-01 09:15:22 - Installing pre-requisites
+Hit:1 http://fr.archive.ubuntu.com/ubuntu noble InRelease
+Hit:2 http://fr.archive.ubuntu.com/ubuntu noble-updates InRelease
+Hit:3 http://fr.archive.ubuntu.com/ubuntu noble-backports InRelease
+Get:4 https://download.docker.com/linux/ubuntu noble InRelease [48.5 kB]
+Hit:5 http://security.ubuntu.com/ubuntu noble-security InRelease
+Fetched 48.5 kB in 0s (159 kB/s)
+Reading package lists... Done
+Building dependency tree... Done
+Reading state information... Done
+86 packages can be upgraded. Run 'apt list --upgradable' to see them.
+Reading package lists... Done
+Building dependency tree... Done
+Reading state information... Done
+curl is already the newest version (8.5.0-2ubuntu10.16).
+gnupg is already the newest version (2.4.4-2ubuntu17.6).
+gnupg set to manually installed.
+The following NEW packages will be installed:
+  apt-transport-https
+The following packages will be upgraded:
+  ca-certificates
+1 upgraded, 1 newly installed, 0 to remove and 85 not upgraded.
+Need to get 158 kB of archives.
+After this operation, 20.5 kB of additional disk space will be used.
+Get:1 http://fr.archive.ubuntu.com/ubuntu noble-updates/main amd64 ca-certificates all 20261130ubuntu0.24.04.1 [131 kB]
+Get:2 http://fr.archive.ubuntu.com/ubuntu noble-updates/universe amd64 apt-transport-https all 2.8.4ubuntu0.1 [26.2 kB]
+Fetched 158 kB in 0s (1,274 kB/s)
+Preconfiguring packages ...
+(Reading database ... 138203 files and directories currently installed.)
+Preparing to unpack .../ca-certificates_20261130ubuntu0.24.04.1_all.deb ...
+Unpacking ca-certificates (20261130ubuntu0.24.04.1) over (20260816ubuntu0.24.04.2) ...
+Selecting previously unselected package apt-transport-https.
+Preparing to unpack .../apt-transport-https_2.8.4ubuntu0.1_all.deb ...
+Unpacking apt-transport-https (2.8.4ubuntu0.1) ...
+Setting up apt-transport-https (2.8.4ubuntu0.1) ...
+Setting up ca-certificates (20261130ubuntu0.24.04.1) ...
+Updating certificates in /etc/ssl/certs...
+rehash: warning: skipping ca-certificates.crt,it does not contain exactly one certificate or CRL
+0 added, 8 removed; done.
+Running hooks in /etc/ca-certificates/update.d...
+done.
+Processing triggers for man-db (2.12.0-4build2) ...
+Scanning processes...
+Scanning candidates...
+Scanning processor microcode...
+Scanning linux images...
+
+Pending kernel upgrade!
+Running kernel version:
+  6.8.0-149-generic
+Diagnostics:
+  The currently running kernel version is not the expected kernel version 6.8.0-151-generic.
+
+Restarting the system to load the new kernel will not be handled automatically, so you should consider rebooting.
+
+The processor microcode seems to be up-to-date.
+
+Restarting services...
+
+Service restarts being deferred:
+ /etc/needrestart/restart.d/dbus.service
+ systemctl restart docker.service
+ systemctl restart getty@tty1.service
+ systemctl restart systemd-logind.service
+ systemctl restart unattended-upgrades.service
+ systemctl restart wpa_supplicant.service
+
+No containers need to be restarted.
+
+User sessions running outdated binaries:
+ kilpi @ session #1009: python3[306659,308891,309345]
+ kilpi @ session #865: python3[284096]
+ kilpi @ user manager service: systemd[47183]
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+Hit:1 http://fr.archive.ubuntu.com/ubuntu noble InRelease
+Hit:2 http://fr.archive.ubuntu.com/ubuntu noble-updates InRelease
+Hit:3 http://fr.archive.ubuntu.com/ubuntu noble-backports InRelease
+Hit:4 http://security.ubuntu.com/ubuntu noble-security InRelease
+Hit:5 https://download.docker.com/linux/ubuntu noble InRelease
+Get:6 https://deb.nodesource.com/node_22.x nodistro InRelease [12.1 kB]
+Get:7 https://deb.nodesource.com/node_22.x nodistro/main amd64 Packages [13.1 kB]
+Fetched 25.3 kB in 0s (66.6 kB/s)
+Reading package lists... Done
+Building dependency tree... Done
+Reading state information... Done
+85 packages can be upgraded. Run 'apt list --upgradable' to see them.
+2026-12-01 09:15:30 - Repository configured successfully.
+2026-12-01 09:15:30 - To install Node.js, run: apt install nodejs -y
+2026-12-01 09:15:30 - You can use N|solid Runtime as a node.js alternative
+2026-12-01 09:15:30 - To install N|solid Runtime, run: apt install nsolid -y
+
+Reading package lists... Done
+Building dependency tree... Done
+Reading state information... Done
+Suggested packages:
+  zip
+The following NEW packages will be installed:
+  nodejs unzip
+0 upgraded, 2 newly installed, 0 to remove and 85 not upgraded.
+Need to get 38.0 MB of archives.
+After this operation, 236 MB of additional disk space will be used.
+Get:1 http://fr.archive.ubuntu.com/ubuntu noble-updates/main amd64 unzip amd64 6.0-28ubuntu4.1 [174 kB]
+Get:2 https://deb.nodesource.com/node_22.x nodistro/main amd64 nodejs amd64 22.23.5-1nodesource1 [37.8 MB]
+Fetched 38.0 MB in 4s (10.0 MB/s)
+Selecting previously unselected package nodejs.
+(Reading database ... 138199 files and directories currently installed.)
+Preparing to unpack .../nodejs_22.23.5-1nodesource1_amd64.deb ...
+Unpacking nodejs (22.23.5-1nodesource1) ...
+Selecting previously unselected package unzip.
+Preparing to unpack .../unzip_6.0-28ubuntu4.1_amd64.deb ...
+Unpacking unzip (6.0-28ubuntu4.1) ...
+Setting up unzip (6.0-28ubuntu4.1) ...
+Setting up nodejs (22.23.5-1nodesource1) ...
+Processing triggers for man-db (2.12.0-4build2) ...
+Scanning processes...
+Scanning candidates...
+Scanning processor microcode...
+Scanning linux images...
+
+Pending kernel upgrade!
+Running kernel version:
+  6.8.0-149-generic
+Diagnostics:
+  The currently running kernel version is not the expected kernel version 6.8.0-151-generic.
+
+Restarting the system to load the new kernel will not be handled automatically, so you should consider rebooting.
+
+The processor microcode seems to be up-to-date.
+
+Restarting services...
+
+Service restarts being deferred:
+ /etc/needrestart/restart.d/dbus.service
+ systemctl restart docker.service
+ systemctl restart getty@tty1.service
+ systemctl restart systemd-logind.service
+ systemctl restart unattended-upgrades.service
+ systemctl restart wpa_supplicant.service
+
+No containers need to be restarted.
+
+User sessions running outdated binaries:
+ kilpi @ session #1009: python3[306659,308891,309345]
+ kilpi @ session #865: python3[284096]
+ kilpi @ user manager service: systemd[47183]
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+
+added 45 packages in 2s
+
+6 packages are looking for funding
+  run `npm fund` for details
+npm notice
+npm notice New major version of npm available! 10.9.9 -> 12.2.3
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.3
+npm notice To update run: npm install -g npm@12.2.3
+npm notice
+kilpi@server:~/freellmapi$

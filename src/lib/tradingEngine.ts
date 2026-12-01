@@ -13,6 +13,10 @@ export interface TraderConfig {
   botSlMinPct: number; // Default -15%
   botSlMaxPct: number; // Default -40%
   timeStopMinutes: number; // Default 8 min
+  minLiquidityUsd?: number; // Learned min pool liquidity (default $4,000)
+  minBuySellRatio?: number; // Learned min buys/sells ratio (default 1.0)
+  maxTop10Pct?: number; // Learned max Top10 concentration (default 25%)
+  minLiqMcRatioPct?: number; // Learned min Liquidity/MarketCap % (default 8%)
   useTrailingStop: false; // Explicitly disabled per trader profile
   ollamaUrl: string;
   ollamaModel: string;
@@ -33,6 +37,10 @@ export const DEFAULT_TRADER_CONFIG: TraderConfig = {
   botSlMinPct: -15,
   botSlMaxPct: -40,
   timeStopMinutes: 8,
+  minLiquidityUsd: 4000,
+  minBuySellRatio: 1.0,
+  maxTop10Pct: 25,
+  minLiqMcRatioPct: 8,
   useTrailingStop: false,
   ollamaUrl: 'http://localhost:11434/api/generate',
   ollamaModel: 'qwen3.5:9b',
@@ -94,6 +102,9 @@ export interface ActivePosition {
   currentMcUsd: number;
   investedSol: number;
   remainingSol: number;
+  liquidityUsd?: number;
+  stalePriceMisses?: number;
+  peakPnlPct?: number;
   pnlPct: number;
   tp1Hit: boolean;
   botStopLossPct: number;
@@ -101,6 +112,65 @@ export interface ActivePosition {
   kols: string[];
   openedAt: number; // epoch ms
   exitPlan: string;
+}
+
+export interface RealisticExecutionCost {
+  slippagePct: number;
+  dexFeePct: number;
+  jitoTipSol: number;
+  networkFeeSol: number;
+  effectivePriceMult: number;
+  totalFeeSol: number;
+  roundTripDragPct: number;
+}
+
+/**
+ * Models real Solana AMM execution friction:
+ * - Constant-product pool impact scaled by tradeSizeUsd / liquidityUsd
+ * - 1.0% DEX/Pump.fun swap fee on BOTH entry and exit
+ * - Jito priority tip (0.0015 SOL normal, 0.0025 SOL panic SL) + Solana base tx/ATA fee
+ */
+export function computeRealisticExecutionCost(params: {
+  solAmount: number;
+  liquidityUsd: number;
+  side: 'BUY' | 'SELL';
+  isStopLossExit?: boolean;
+  solPriceUsd?: number;
+}): RealisticExecutionCost {
+  const solAmount = Math.max(0.001, params.solAmount);
+  const solPriceUsd = params.solPriceUsd && params.solPriceUsd > 0 ? params.solPriceUsd : 185;
+  const tradeUsd = solAmount * solPriceUsd;
+  const safeLiqUsd = Math.max(1500, params.liquidityUsd || 4000);
+
+  // AMM price impact + meme volatility spread (extra 3.5% on dump SL exits)
+  const impact = (tradeUsd / safeLiqUsd) * 0.75;
+  const baseSpread = params.side === 'BUY' ? 0.018 : params.isStopLossExit ? 0.045 : 0.022;
+  const slippagePct = Number(Math.min(0.35, baseSpread + impact).toFixed(4));
+  const dexFeePct = 0.01; // 1.0% swap fee
+  const jitoTipSol = params.isStopLossExit ? 0.0025 : 0.0015;
+  const networkFeeSol = params.side === 'BUY' ? 0.0005 : 0.0002;
+  const swapFeeSol = solAmount * dexFeePct;
+  const totalFeeSol = Number((swapFeeSol + jitoTipSol + networkFeeSol).toFixed(5));
+
+  const effectivePriceMult =
+    params.side === 'BUY'
+      ? Number((1 + slippagePct).toFixed(5))
+      : Number(Math.max(0.5, 1 - slippagePct).toFixed(5));
+
+  const roundTripFixedSol = 0.0015 + 0.0015 + 0.0007;
+  const roundTripDragPct = Number(
+    ((((slippagePct * 2) + (dexFeePct * 2)) * 100) + (roundTripFixedSol / solAmount) * 100).toFixed(2)
+  );
+
+  return {
+    slippagePct,
+    dexFeePct,
+    jitoTipSol,
+    networkFeeSol,
+    effectivePriceMult,
+    totalFeeSol,
+    roundTripDragPct,
+  };
 }
 
 export interface TradeRecord {
@@ -307,17 +377,35 @@ export function evaluateRiskGuard(
   if (token.freezeAuthorityActive) {
     reasons.push('Freeze authority active');
   }
-  if (token.top10HoldersPct > 25) {
-    reasons.push(`Top 10 concentration too high (${token.top10HoldersPct.toFixed(1)}% > 25%)`);
+  if (token.rugChecked === false) {
+    reasons.push('Contrat non audité (RugCheck en attente — entrée aveugle interdite)');
+  }
+  const maxTop10 = config.maxTop10Pct ?? 25;
+  const minLiq = config.minLiquidityUsd ?? 4000;
+  const minBsRatio = config.minBuySellRatio ?? 1.0;
+  const minLiqMcRatioPct = config.minLiqMcRatioPct ?? 8;
+  const liqMcRatioPct = token.marketCapUsd > 0 ? (token.liquidityUsd / token.marketCapUsd) * 100 : 0;
+  const bsRatio = token.sells5m > 0 ? token.buys5m / token.sells5m : token.buys5m;
+
+  if (token.top10HoldersPct > maxTop10) {
+    reasons.push(`Top 10 concentration too high (${token.top10HoldersPct.toFixed(1)}% > ${maxTop10}%)`);
   }
   if (token.bundledWallets >= 4) {
     reasons.push(`Bundling detected (${token.bundledWallets} split wallets)`);
   }
-  if (token.liquidityUsd < 4000) {
-    reasons.push(`Liquidity too thin ($${Math.round(token.liquidityUsd).toLocaleString()} < $4,000)`);
+  if (token.liquidityUsd < minLiq) {
+    reasons.push(`Liquidity too thin ($${Math.round(token.liquidityUsd).toLocaleString()} < $${minLiq.toLocaleString()})`);
   }
   if (token.marketCapUsd < 8000) {
     reasons.push(`Market cap below floor ($${Math.round(token.marketCapUsd).toLocaleString()} < $8,000)`);
+  }
+  if (token.marketCapUsd > 0 && liqMcRatioPct < minLiqMcRatioPct) {
+    reasons.push(`Ratio Liq/MC trop faible (${liqMcRatioPct.toFixed(1)}% < ${minLiqMcRatioPct}% : risque slippage/wash)`);
+  }
+  if (token.buys5m < 4 && token.kolSignals.length === 0) {
+    reasons.push(`Activité acheteuse insuffisante (${token.buys5m} buys/5m)`);
+  } else if (token.sells5m >= 5 && bsRatio < minBsRatio) {
+    reasons.push(`Pression acheteuse insuffisante (B/S ${bsRatio.toFixed(2)}x < ${minBsRatio.toFixed(2)}x)`);
   }
   if (token.agentScore < config.minScore) {
     reasons.push(`Agent score ${token.agentScore.toFixed(0)} < ${config.minScore} threshold`);
@@ -330,7 +418,17 @@ export function evaluateRiskGuard(
   );
   const capPct = conviction.allocationPct > 0 ? conviction.allocationPct : Math.min(10, Math.max(1, config.maxPositionPct));
   const targetSol = Number((metrics.solBalance * (capPct / 100)).toFixed(4));
-  const jitoTipSol = 0.0015;
+  const execCost = computeRealisticExecutionCost({
+    solAmount: targetSol,
+    liquidityUsd: token.liquidityUsd,
+    side: 'BUY',
+  });
+
+  if (targetSol < 0.05) {
+    reasons.push(`Ticket trop petit (${targetSol.toFixed(4)} SOL < 0.05 SOL : mangé par les frais Jito)`);
+  } else if (execCost.roundTripDragPct > 15) {
+    reasons.push(`Friction aller-retour excessive (${execCost.roundTripDragPct.toFixed(1)}% > 15%)`);
+  }
 
   const hierarchy = computeCapitalHierarchy(
     {
@@ -341,7 +439,7 @@ export function evaluateRiskGuard(
     config
   );
 
-  if (hierarchy.deployableSol < targetSol || metrics.availableSol < targetSol || targetSol <= jitoTipSol * 2) {
+  if (hierarchy.deployableSol < targetSol || metrics.availableSol < targetSol || targetSol <= execCost.totalFeeSol * 2) {
     reasons.push(
       `Reserve Floor ${hierarchy.reserveFloorPct}% protected (${hierarchy.deployableSol.toFixed(4)} SOL deployable, need ${targetSol.toFixed(4)} SOL)`
     );
@@ -419,6 +517,30 @@ export function evaluatePositionExits(
   }
 
   return { type: 'NONE', sellFraction: 0, reason: '' };
+}
+
+export function evaluateDeadPoolRugExit(
+  pos: ActivePosition,
+  live: { priceUsd: number; liquidityUsd: number } | undefined,
+  nowMs: number
+): { triggered: boolean; forcedPriceUsd: number; reason: string } {
+  const heldMinutes = (nowMs - pos.openedAt) / 60_000;
+  if (live && live.liquidityUsd > 0 && live.liquidityUsd < 400 && heldMinutes >= 2) {
+    const panicPrice = live.priceUsd > 0 ? Math.min(live.priceUsd, pos.entryPriceUsd * 0.12) : pos.entryPriceUsd * 0.08;
+    return {
+      triggered: true,
+      forcedPriceUsd: panicPrice,
+      reason: `RUG_DEAD_POOL (Liquidité tombée à $${Math.round(live.liquidityUsd)})`,
+    };
+  }
+  if ((!live || live.priceUsd <= 0) && (pos.stalePriceMisses ?? 0) >= 4 && heldMinutes >= 4) {
+    return {
+      triggered: true,
+      forcedPriceUsd: pos.entryPriceUsd * 0.08,
+      reason: 'RUG_DEAD_POOL (Pool disparu / sans cotation > 4 cycles)',
+    };
+  }
+  return { triggered: false, forcedPriceUsd: live?.priceUsd ?? pos.currentPriceUsd, reason: '' };
 }
 
 export function analyzeCopytradeWallet(
@@ -760,11 +882,12 @@ export function evaluateFiveAgentSquad(
   const j7Count = token.kolSignals.filter((k) => k.fromJ7Tracker).length;
 
   const chainPass =
+    token.rugChecked !== false &&
     !token.mintAuthorityActive &&
     !token.freezeAuthorityActive &&
-    token.top10HoldersPct <= 25 &&
+    token.top10HoldersPct <= (config.maxTop10Pct ?? 25) &&
     token.bundledWallets < 4 &&
-    token.liquidityUsd >= 4000;
+    token.liquidityUsd >= (config.minLiquidityUsd ?? 4000);
 
   const hasOfficialX = token.twitterPulse?.hasOfficialX ?? (token.twitterPulse?.caPosted ?? effectiveNarrativeScore >= 20);
   const boostsActive = token.twitterPulse?.boostsActive ?? 0;

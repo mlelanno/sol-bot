@@ -1,0 +1,348 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_TRADER_CONFIG,
+  computeRealisticExecutionCost,
+  evaluateDeadPoolRugExit,
+  evaluateRiskGuard,
+  type ActivePosition,
+  type TradeRecord,
+} from './tradingEngine';
+import {
+  buildDailyDebriefReport,
+  computeMainnetReadiness,
+  generateChallengerStrategies,
+  parseAiProposedStrategy,
+  runSelfLearningCycle,
+  simulateStrategyOnReplaySamples,
+  type StrategyCandidate,
+  type TokenReplaySample,
+} from './selfLearningEngine';
+
+function buildReplaySample(overrides: Partial<TokenReplaySample> = {}): TokenReplaySample {
+  const t0 = 1_700_000_000_000;
+  return {
+    mint: 'ReplayMint111111111111111111111111111111pump',
+    ticker: 'WINNER',
+    name: 'Winner Token',
+    launchpad: 'pump.fun',
+    discoveredAt: t0,
+    ageMinutesAtDiscovery: 2.5,
+    initialPriceUsd: 0.00002,
+    initialMcUsd: 20_000,
+    peakMcUsd: 65_000,
+    minMcUsd: 18_000,
+    finalMcUsd: 65_000,
+    liquidityUsd: 18_000,
+    buys5m: 95,
+    sells5m: 30,
+    top10HoldersPct: 14,
+    bundledWallets: 0,
+    mintAuthorityActive: false,
+    freezeAuthorityActive: false,
+    rugChecked: true,
+    narrativeScore: 30,
+    agentScore: 82,
+    hasOfficialX: true,
+    kolCount: 1,
+    priceSamples: [
+      { t: t0, priceUsd: 0.00002, mcUsd: 20_000 },
+      { t: t0 + 60_000, priceUsd: 0.000045, mcUsd: 45_000 }, // triggers TP1 (>2x)
+      { t: t0 + 120_000, priceUsd: 0.000066, mcUsd: 66_000 }, // triggers TP2 ($60k+)
+    ],
+    ...overrides,
+  };
+}
+
+test('computeRealisticExecutionCost models AMM slippage, 1% DEX fee, and Jito tip on BUY and SELL', () => {
+  const buyCost = computeRealisticExecutionCost({
+    solAmount: 0.2,
+    liquidityUsd: 10_000,
+    side: 'BUY',
+  });
+  assert.ok(buyCost.slippagePct > 0.018);
+  assert.ok(buyCost.effectivePriceMult > 1.0);
+  assert.equal(buyCost.dexFeePct, 0.01);
+  assert.ok(buyCost.totalFeeSol > 0.003);
+
+  const slSellCost = computeRealisticExecutionCost({
+    solAmount: 0.2,
+    liquidityUsd: 4_000,
+    side: 'SELL',
+    isStopLossExit: true,
+  });
+  assert.ok(slSellCost.slippagePct > buyCost.slippagePct);
+  assert.ok(slSellCost.effectivePriceMult < 1.0);
+  assert.equal(slSellCost.jitoTipSol, 0.0025);
+});
+
+test('evaluateRiskGuard blocks un-audited rugChecked=false tokens and micro-tickets', () => {
+  const decision = evaluateRiskGuard(
+    {
+      mint: 'BlindMint111111111111111111111111111111pump',
+      ticker: 'BLIND',
+      name: 'Blind Coin',
+      launchpad: 'pump.fun',
+      ageMinutes: 2.0,
+      priceUsd: 0.00002,
+      marketCapUsd: 20_000,
+      liquidityUsd: 14_000,
+      volume5mUsd: 12_000,
+      buys5m: 60,
+      sells5m: 20,
+      top10HoldersPct: 0,
+      bundledWallets: 0,
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      narrativeScore: 28,
+      kolSignals: [],
+      agentScore: 76,
+      discoveredAt: Date.now(),
+      rugChecked: false,
+    },
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(decision.approved, false);
+  assert.ok(decision.reasons.some((r) => r.includes('RugCheck')));
+});
+
+test('simulateStrategyOnReplaySamples distinguishes winning liquidity filters from thin rugs', () => {
+  const t0 = 1_700_000_000_000;
+  const rugThin = buildReplaySample({
+    mint: 'RugThin1111',
+    ticker: 'RUG',
+    liquidityUsd: 5_000,
+    ageMinutesAtDiscovery: 7.5,
+    priceSamples: [
+      { t: t0, priceUsd: 0.00002, mcUsd: 20_000 },
+      { t: t0 + 30_000, priceUsd: 0.00001, mcUsd: 10_000 }, // instant -50% SL
+    ],
+  });
+  const goodFresh = buildReplaySample({
+    mint: 'GoodFresh2222',
+    ticker: 'MOON',
+    liquidityUsd: 16_000,
+    ageMinutesAtDiscovery: 2.0,
+  });
+
+  const baseStrategy: StrategyCandidate = {
+    id: 'base',
+    name: 'Baseline',
+    description: 'Accepts $4k liq and <10m',
+    source: 'baseline',
+    params: {
+      maxTokenAgeMinutes: 10,
+      minScore: 60,
+      minLiquidityUsd: 4000,
+      minBuySellRatio: 1.0,
+      maxTop10Pct: 25,
+      minLiqMcRatioPct: 8,
+      tp1Multiple: 2.0,
+      tp1SellPct: 50,
+      tp2TargetMcUsd: 60000,
+      botSlMinPct: -15,
+      botSlMaxPct: -40,
+      timeStopMinutes: 8,
+    },
+  };
+
+  const strictStrategy: StrategyCandidate = {
+    ...baseStrategy,
+    id: 'strict',
+    name: 'Strict $12k Liq',
+    params: { ...baseStrategy.params, minLiquidityUsd: 12000 },
+  };
+
+  const baseReport = simulateStrategyOnReplaySamples(baseStrategy, [rugThin, goodFresh], 2.0);
+  const strictReport = simulateStrategyOnReplaySamples(strictStrategy, [rugThin, goodFresh], 2.0);
+
+  assert.equal(baseReport.tradesCount, 2);
+  assert.equal(strictReport.tradesCount, 1);
+  assert.ok(strictReport.netPnlSol > baseReport.netPnlSol);
+});
+
+test('parseAiProposedStrategy clamps extreme values safely inside risk guardrails', () => {
+  const raw = JSON.stringify({
+    strategyName: 'WildDegens',
+    hypothesis: 'Test clamping',
+    maxTokenAgeMinutes: 99,
+    minScore: 10,
+    minLiquidityUsd: 100,
+    tp1Multiple: 1.05,
+    botSlMaxPct: -95,
+  });
+  const res = parseAiProposedStrategy(raw, DEFAULT_TRADER_CONFIG);
+  assert.ok(res);
+  assert.equal(res.candidate.params.maxTokenAgeMinutes, 12);
+  assert.equal(res.candidate.params.minScore, 55);
+  assert.equal(res.candidate.params.minLiquidityUsd, 4000);
+  assert.equal(res.candidate.params.tp1Multiple, 1.5);
+  assert.equal(res.candidate.params.botSlMaxPct, -45);
+});
+
+test('computeMainnetReadiness refuses mainnet readiness below 30 realistic trades', () => {
+  const fewTrades: TradeRecord[] = Array.from({ length: 8 }, (_, idx) => ({
+    id: `s-${idx}`,
+    timestamp: '2026-12-01T10:00:00Z',
+    action: 'SELL',
+    mint: `M${idx}`,
+    ticker: `T${idx}`,
+    priceUsd: 0.00004,
+    mcUsd: 40000,
+    amountSol: 0.1,
+    pnlSol: 0.05,
+    pnlPct: 50,
+    feesSol: 0.003,
+    reason: 'TP1_PARTIAL',
+    kols: [],
+  }));
+  const r = computeMainnetReadiness(fewTrades, null);
+  assert.equal(r.isViableForMainnet, false);
+  assert.ok(r.readinessVerdict.includes('NON VIABLE'));
+});
+
+test('runSelfLearningCycle ranks challengers against baseline on identical replay tokens', () => {
+  const samples = [
+    buildReplaySample({ mint: 'M1', ticker: 'ONE', liquidityUsd: 16_000, ageMinutesAtDiscovery: 2.0 }),
+    buildReplaySample({ mint: 'M2', ticker: 'TWO', liquidityUsd: 18_000, ageMinutesAtDiscovery: 3.0 }),
+  ];
+  const state = runSelfLearningCycle({
+    activeConfig: DEFAULT_TRADER_CONFIG,
+    trades: [],
+    replaySamples: samples,
+    trainingCyclesPrev: 0,
+    autoEvolveEnabled: false,
+  });
+  assert.equal(state.trainingCycles, 1);
+  assert.equal(state.totalReplayTokens, 2);
+  assert.ok(state.candidates.length >= 7);
+  assert.equal(state.isViableForMainnet, false);
+  assert.ok(state.dailyReport.markdownReport.includes('Rapport Session TrenchDesk'));
+});
+
+test('evaluateDeadPoolRugExit triggers when liquidity drains below $400 or quotes vanish for 4 cycles', () => {
+  const now = Date.now();
+  const pos: ActivePosition = {
+    mint: 'DeadMint',
+    ticker: 'DEAD',
+    name: 'Dead Pool',
+    entryPriceUsd: 0.0001,
+    currentPriceUsd: 0.0001,
+    entryMcUsd: 25000,
+    currentMcUsd: 25000,
+    investedSol: 0.1,
+    remainingSol: 0.1,
+    pnlPct: 0,
+    tp1Hit: false,
+    botStopLossPct: -25,
+    score: 70,
+    kols: [],
+    openedAt: now - 5 * 60_000,
+    exitPlan: 'TP1',
+    stalePriceMisses: 4,
+  };
+  const rugByLiq = evaluateDeadPoolRugExit(pos, { priceUsd: 0.00005, liquidityUsd: 180 }, now);
+  assert.equal(rugByLiq.triggered, true);
+  assert.ok(rugByLiq.reason.includes('RUG_DEAD_POOL'));
+
+  const rugByMiss = evaluateDeadPoolRugExit(pos, undefined, now);
+  assert.equal(rugByMiss.triggered, true);
+});
+
+test('evaluateRiskGuard blocks wash-painted low Liquidity/MC ratio below 8%', () => {
+  const decision = evaluateRiskGuard(
+    {
+      mint: 'WashMint1111',
+      ticker: 'WASH',
+      name: 'Wash Painted',
+      launchpad: 'pump.fun',
+      ageMinutes: 2.0,
+      priceUsd: 0.0001,
+      marketCapUsd: 120_000,
+      liquidityUsd: 4_500, // 3.75% of MC -> wash trap!
+      volume5mUsd: 10_000,
+      buys5m: 20,
+      sells5m: 10,
+      top10HoldersPct: 14,
+      bundledWallets: 0,
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      narrativeScore: 28,
+      kolSignals: [],
+      agentScore: 76,
+      discoveredAt: Date.now(),
+      rugChecked: true,
+    },
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(decision.approved, false);
+  assert.ok(decision.reasons.some((r) => r.includes('Ratio Liq/MC')));
+});
+
+test('generateChallengerStrategies mutates continuous parameters across training cycles', () => {
+  const gen0 = generateChallengerStrategies(DEFAULT_TRADER_CONFIG, 0).find((c) => c.id === 'mutant_gen');
+  const gen1 = generateChallengerStrategies(DEFAULT_TRADER_CONFIG, 1).find((c) => c.id === 'mutant_gen');
+  assert.ok(gen0 && gen1);
+  assert.notEqual(gen0.name, gen1.name);
+  assert.notEqual(gen0.params.minLiquidityUsd, gen1.params.minLiquidityUsd);
+});
+
+test('buildDailyDebriefReport summarizes wins, losses, vetos, and markdown report', () => {
+  const trades: TradeRecord[] = [
+    {
+      id: 'b1',
+      timestamp: '2026-12-01T10:00:00Z',
+      action: 'BUY',
+      mint: 'M1',
+      ticker: 'WIN1',
+      priceUsd: 0.0001,
+      mcUsd: 20000,
+      amountSol: 0.1,
+      pnlSol: 0,
+      pnlPct: 0,
+      feesSol: 0.003,
+      reason: 'BUY',
+      kols: [],
+    },
+    {
+      id: 's1',
+      timestamp: '2026-12-01T10:05:00Z',
+      action: 'SELL',
+      mint: 'M1',
+      ticker: 'WIN1',
+      priceUsd: 0.0002,
+      mcUsd: 42000,
+      amountSol: 0.1,
+      pnlSol: 0.08,
+      pnlPct: 80,
+      feesSol: 0.003,
+      reason: 'TP1_PARTIAL',
+      kols: [],
+    },
+  ];
+  const report = buildDailyDebriefReport({
+    trades,
+    rejected: [
+      { reason: 'Hors fenêtre Full New Trench (1.8m · $3.1k MC).' },
+      { reason: 'Hors fenêtre Full New Trench (0.9m · $2.4k MC).' },
+      { reason: 'Risque structurel : 0 bundles · Top10 44.9% · Liq $16k.' },
+    ],
+    replaySamplesCount: 18,
+    totalPricePoints: 42,
+    trainingCycles: 6,
+    bracketInsights: [],
+    bestStrategy: null,
+    evolutionLog: [],
+    readinessVerdict: 'NON VIABLE EN RÉEL',
+  });
+  assert.equal(report.closedTradesCount, 1);
+  assert.equal(report.winsCount, 1);
+  assert.equal(report.topVetoReasons[0]?.reason, 'Hors fenêtre Trench (<10m / MC / Flux)');
+  assert.equal(report.topVetoReasons[0]?.count, 2);
+  assert.equal(report.topVetoReasons[1]?.reason, 'Top10 Holders > 25%');
+  assert.ok(report.markdownReport.includes('WIN1'));
+});

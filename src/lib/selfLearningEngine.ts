@@ -1,0 +1,1021 @@
+import {
+  computeBotDynamicStopLoss,
+  computeRealisticExecutionCost,
+  evaluatePositionExits,
+  type ActivePosition,
+  type TradeRecord,
+  type TraderConfig,
+  type TrenchToken,
+} from './tradingEngine';
+
+export interface ReplayPricePoint {
+  t: number; // epoch ms
+  priceUsd: number;
+  mcUsd: number;
+}
+
+export interface TokenReplaySample {
+  mint: string;
+  ticker: string;
+  name: string;
+  launchpad: 'pump.fun' | 'raydium' | 'other';
+  discoveredAt: number;
+  ageMinutesAtDiscovery: number;
+  initialPriceUsd: number;
+  initialMcUsd: number;
+  peakMcUsd: number;
+  minMcUsd: number;
+  finalMcUsd: number;
+  liquidityUsd: number;
+  buys5m: number;
+  sells5m: number;
+  top10HoldersPct: number;
+  bundledWallets: number;
+  mintAuthorityActive: boolean;
+  freezeAuthorityActive: boolean;
+  rugChecked: boolean;
+  narrativeScore: number;
+  agentScore: number;
+  hasOfficialX: boolean;
+  kolCount: number;
+  priceSamples: ReplayPricePoint[];
+}
+
+export interface StrategyParams {
+  maxTokenAgeMinutes: number;
+  minScore: number;
+  minLiquidityUsd: number;
+  minBuySellRatio: number;
+  maxTop10Pct: number;
+  minLiqMcRatioPct: number;
+  tp1Multiple: number;
+  tp1SellPct: number;
+  tp2TargetMcUsd: number;
+  botSlMinPct: number;
+  botSlMaxPct: number;
+  timeStopMinutes: number;
+}
+
+export interface StrategyCandidate {
+  id: string;
+  name: string;
+  description: string;
+  source: 'baseline' | 'quant-evolution' | 'ai-freellm';
+  params: StrategyParams;
+}
+
+export interface BacktestReport {
+  strategyId: string;
+  name: string;
+  description: string;
+  source: 'baseline' | 'quant-evolution' | 'ai-freellm';
+  params: StrategyParams;
+  tradesCount: number;
+  winsCount: number;
+  winratePct: number;
+  netPnlSol: number;
+  expectancySol: number;
+  profitFactor: number;
+  maxDrawdownPct: number;
+  scoreComposite: number;
+  vsBaselineDeltaSol: number;
+  sampleTickers: string[];
+}
+
+export interface ReadinessCriterion {
+  id: string;
+  label: string;
+  actual: string;
+  target: string;
+  progressPct: number;
+  passed: boolean;
+}
+
+export interface BracketInsight {
+  bracket: 'Micro (<$20k)' | 'Low ($20k-$60k)' | 'Mid (>$60k)';
+  tradesCount: number;
+  winratePct: number;
+  netPnlSol: number;
+  verdict: 'PROFITABLE' | 'NEUTRE' | 'TOXIQUE';
+}
+
+export interface EvolutionEvent {
+  timestamp: string;
+  fromStrategy: string;
+  toStrategy: string;
+  deltaSol: number;
+  tradesCount: number;
+}
+
+export interface DailyDebriefReport {
+  generatedAt: string;
+  sessionHours: number;
+  closedTradesCount: number;
+  winsCount: number;
+  lossesCount: number;
+  winratePct: number;
+  netPnlSol: number;
+  profitFactor: number;
+  maxDrawdownPct: number;
+  totalFeesPaidSol: number;
+  topWinners: Array<{ ticker: string; mcUsd: number; pnlSol: number; reason: string }>;
+  topLosers: Array<{ ticker: string; mcUsd: number; pnlSol: number; reason: string }>;
+  topVetoReasons: Array<{ reason: string; count: number }>;
+  recommendedTweaks: string[];
+  markdownReport: string;
+}
+
+export interface LearningState {
+  lastTrainedAt: string | null;
+  trainingCycles: number;
+  totalReplayTokens: number;
+  totalPricePoints: number;
+  activeStrategyId: string;
+  autoEvolveEnabled: boolean;
+  readinessScore: number;
+  isViableForMainnet: boolean;
+  readinessVerdict: string;
+  readinessCriteria: ReadinessCriterion[];
+  candidates: BacktestReport[];
+  bestStrategy: BacktestReport | null;
+  aiHypothesisSummary: string;
+  aiProviderUsed: string;
+  bracketInsights: BracketInsight[];
+  evolutionLog: EvolutionEvent[];
+  dailyReport: DailyDebriefReport;
+}
+
+export function extractStrategyParams(config: TraderConfig): StrategyParams {
+  return {
+    maxTokenAgeMinutes: config.maxTokenAgeMinutes,
+    minScore: config.minScore,
+    minLiquidityUsd: config.minLiquidityUsd ?? 4000,
+    minBuySellRatio: config.minBuySellRatio ?? 1.0,
+    maxTop10Pct: config.maxTop10Pct ?? 25,
+    minLiqMcRatioPct: config.minLiqMcRatioPct ?? 8,
+    tp1Multiple: config.tp1Multiple,
+    tp1SellPct: config.tp1SellPct,
+    tp2TargetMcUsd: config.tp2TargetMcUsd,
+    botSlMinPct: config.botSlMinPct,
+    botSlMaxPct: config.botSlMaxPct,
+    timeStopMinutes: config.timeStopMinutes,
+  };
+}
+
+export function updateReplaySamples(
+  existing: TokenReplaySample[],
+  liveTokens: TrenchToken[],
+  nowMs: number,
+  maxTokens = 160,
+  maxPointsPerToken = 60
+): TokenReplaySample[] {
+  const byMint = new Map<string, TokenReplaySample>();
+  for (const item of existing) {
+    byMint.set(item.mint, {
+      ...item,
+      priceSamples: [...item.priceSamples],
+    });
+  }
+
+  for (const tok of liveTokens) {
+    if (!tok.mint || tok.priceUsd <= 0 || tok.marketCapUsd <= 0) continue;
+    const prev = byMint.get(tok.mint);
+    if (!prev) {
+      byMint.set(tok.mint, {
+        mint: tok.mint,
+        ticker: tok.ticker,
+        name: tok.name,
+        launchpad: tok.launchpad,
+        discoveredAt: tok.discoveredAt || nowMs,
+        ageMinutesAtDiscovery: tok.ageMinutes,
+        initialPriceUsd: tok.priceUsd,
+        initialMcUsd: tok.marketCapUsd,
+        peakMcUsd: tok.marketCapUsd,
+        minMcUsd: tok.marketCapUsd,
+        finalMcUsd: tok.marketCapUsd,
+        liquidityUsd: tok.liquidityUsd,
+        buys5m: tok.buys5m,
+        sells5m: tok.sells5m,
+        top10HoldersPct: tok.top10HoldersPct,
+        bundledWallets: tok.bundledWallets,
+        mintAuthorityActive: tok.mintAuthorityActive,
+        freezeAuthorityActive: tok.freezeAuthorityActive,
+        rugChecked: tok.rugChecked !== false,
+        narrativeScore: tok.narrativeScore,
+        agentScore: tok.agentScore,
+        hasOfficialX: Boolean(tok.twitterPulse?.hasOfficialX),
+        kolCount: tok.kolSignals.length,
+        priceSamples: [{ t: nowMs, priceUsd: tok.priceUsd, mcUsd: tok.marketCapUsd }],
+      });
+    } else {
+      prev.peakMcUsd = Math.max(prev.peakMcUsd, tok.marketCapUsd);
+      prev.minMcUsd = Math.min(prev.minMcUsd, tok.marketCapUsd);
+      prev.finalMcUsd = tok.marketCapUsd;
+      prev.liquidityUsd = Math.max(prev.liquidityUsd, tok.liquidityUsd);
+      if (tok.rugChecked) {
+        prev.rugChecked = true;
+        prev.top10HoldersPct = tok.top10HoldersPct;
+        prev.bundledWallets = tok.bundledWallets;
+        prev.mintAuthorityActive = tok.mintAuthorityActive;
+        prev.freezeAuthorityActive = tok.freezeAuthorityActive;
+      }
+      prev.agentScore = Math.max(prev.agentScore, tok.agentScore);
+      prev.narrativeScore = Math.max(prev.narrativeScore, tok.narrativeScore);
+      prev.kolCount = Math.max(prev.kolCount, tok.kolSignals.length);
+
+      const lastPt = prev.priceSamples[prev.priceSamples.length - 1];
+      if (!lastPt || nowMs - lastPt.t >= 8_000) {
+        prev.priceSamples.push({ t: nowMs, priceUsd: tok.priceUsd, mcUsd: tok.marketCapUsd });
+        if (prev.priceSamples.length > maxPointsPerToken) {
+          prev.priceSamples.shift();
+        }
+      }
+    }
+  }
+
+  return Array.from(byMint.values())
+    .sort((a, b) => b.discoveredAt - a.discoveredAt)
+    .slice(0, maxTokens);
+}
+
+/**
+ * Replays a strategy candidate across recorded real tokens using realistic
+ * AMM price impact, 1% buy+sell DEX fees, Jito tips, and tiered TP/SL/Time-Stop exits.
+ */
+export function simulateStrategyOnReplaySamples(
+  candidate: StrategyCandidate,
+  samples: TokenReplaySample[],
+  initialCapitalSol = 2.0
+): BacktestReport {
+  const p = candidate.params;
+  let equity = initialCapitalSol;
+  let peakEquity = initialCapitalSol;
+  let maxDrawdownPct = 0;
+  let wins = 0;
+  let tradesCount = 0;
+  let grossProfit = 0;
+  let grossLoss = 0;
+  const tickers: string[] = [];
+
+  const simConfig: TraderConfig = {
+    botPaused: false,
+    initialCapitalSol,
+    maxPositionPct: 10,
+    reserveFloorPct: 50,
+    maxOpenPositions: 4,
+    dailyKillSwitchPct: -30,
+    maxTokenAgeMinutes: p.maxTokenAgeMinutes,
+    minScore: p.minScore,
+    tp1Multiple: p.tp1Multiple,
+    tp1SellPct: p.tp1SellPct,
+    tp2TargetMcUsd: p.tp2TargetMcUsd,
+    botSlMinPct: p.botSlMinPct,
+    botSlMaxPct: p.botSlMaxPct,
+    timeStopMinutes: p.timeStopMinutes,
+    minLiquidityUsd: p.minLiquidityUsd,
+    minBuySellRatio: p.minBuySellRatio,
+    maxTop10Pct: p.maxTop10Pct,
+    minLiqMcRatioPct: p.minLiqMcRatioPct,
+    useTrailingStop: false,
+    ollamaUrl: '',
+    ollamaModel: '',
+  };
+
+  const ordered = [...samples].sort((a, b) => a.discoveredAt - b.discoveredAt);
+
+  for (const tok of ordered) {
+    if (tok.priceSamples.length < 2) continue;
+    if (!tok.rugChecked || tok.mintAuthorityActive || tok.freezeAuthorityActive) continue;
+    if (tok.bundledWallets >= 4 || tok.top10HoldersPct > p.maxTop10Pct) continue;
+    if (tok.ageMinutesAtDiscovery > p.maxTokenAgeMinutes) continue;
+    if (tok.liquidityUsd < p.minLiquidityUsd) continue;
+    if (tok.initialMcUsd < 8000 || tok.agentScore < p.minScore) continue;
+
+    const liqMcRatioPct = tok.initialMcUsd > 0 ? (tok.liquidityUsd / tok.initialMcUsd) * 100 : 0;
+    if (liqMcRatioPct < p.minLiqMcRatioPct) continue;
+
+    const buySellRatio = tok.sells5m > 0 ? tok.buys5m / tok.sells5m : tok.buys5m;
+    if (tok.buys5m < 4 && tok.kolCount === 0) continue;
+    if (tok.sells5m >= 5 && buySellRatio < p.minBuySellRatio) continue;
+
+    const allocPct = tok.agentScore >= 80 && tok.kolCount >= 1 ? 0.1 : tok.agentScore >= 68 ? 0.06 : 0.04;
+    const rawAllocSol = Number((equity * allocPct).toFixed(4));
+    if (rawAllocSol < 0.05) continue;
+
+    const buyCost = computeRealisticExecutionCost({
+      solAmount: rawAllocSol,
+      liquidityUsd: tok.liquidityUsd,
+      side: 'BUY',
+    });
+    if (buyCost.roundTripDragPct > 15) continue;
+
+    const entryPrice = tok.initialPriceUsd * buyCost.effectivePriceMult;
+    const netInvestedSol = Math.max(0.01, rawAllocSol - buyCost.totalFeeSol);
+
+    const syntheticToken: TrenchToken = {
+      mint: tok.mint,
+      ticker: tok.ticker,
+      name: tok.name,
+      launchpad: tok.launchpad,
+      ageMinutes: tok.ageMinutesAtDiscovery,
+      priceUsd: tok.initialPriceUsd,
+      marketCapUsd: tok.initialMcUsd,
+      liquidityUsd: tok.liquidityUsd,
+      volume5mUsd: tok.buys5m * 40,
+      buys5m: tok.buys5m,
+      sells5m: tok.sells5m,
+      top10HoldersPct: tok.top10HoldersPct,
+      bundledWallets: tok.bundledWallets,
+      mintAuthorityActive: tok.mintAuthorityActive,
+      freezeAuthorityActive: tok.freezeAuthorityActive,
+      narrativeScore: tok.narrativeScore,
+      kolSignals: [],
+      agentScore: tok.agentScore,
+      discoveredAt: tok.discoveredAt,
+      rugChecked: tok.rugChecked,
+    };
+
+    const pos: ActivePosition = {
+      mint: tok.mint,
+      ticker: tok.ticker,
+      name: tok.name,
+      entryPriceUsd: entryPrice,
+      currentPriceUsd: entryPrice,
+      entryMcUsd: tok.initialMcUsd,
+      currentMcUsd: tok.initialMcUsd,
+      investedSol: netInvestedSol,
+      remainingSol: netInvestedSol,
+      liquidityUsd: tok.liquidityUsd,
+      pnlPct: 0,
+      tp1Hit: false,
+      botStopLossPct: computeBotDynamicStopLoss(syntheticToken, simConfig),
+      score: tok.agentScore,
+      kols: [],
+      openedAt: tok.priceSamples[0].t,
+      exitPlan: 'Replay',
+    };
+
+    let tradePnlSol = -buyCost.totalFeeSol;
+
+    for (let i = 1; i < tok.priceSamples.length; i += 1) {
+      const pt = tok.priceSamples[i];
+      const action = evaluatePositionExits(pos, pt.priceUsd, pt.mcUsd, pt.t, simConfig);
+      if (action.type !== 'NONE') {
+        const soldSol = pos.remainingSol * action.sellFraction;
+        const sellCost = computeRealisticExecutionCost({
+          solAmount: soldSol,
+          liquidityUsd: tok.liquidityUsd,
+          side: 'SELL',
+          isStopLossExit: action.type === 'BOT_STOP_LOSS',
+        });
+        const realizedExitPrice = pt.priceUsd * sellCost.effectivePriceMult;
+        const exitPct = (realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd;
+        const legNetPnl = soldSol * exitPct - sellCost.totalFeeSol;
+        tradePnlSol += legNetPnl;
+
+        if (action.sellFraction >= 0.99) {
+          pos.remainingSol = 0;
+          break;
+        } else {
+          pos.remainingSol = Math.max(0, pos.remainingSol - soldSol);
+          pos.tp1Hit = true;
+        }
+      }
+    }
+
+    if (pos.remainingSol > 0.0005) {
+      const lastPt = tok.priceSamples[tok.priceSamples.length - 1];
+      const closeCost = computeRealisticExecutionCost({
+        solAmount: pos.remainingSol,
+        liquidityUsd: tok.liquidityUsd,
+        side: 'SELL',
+      });
+      const realizedPrice = lastPt.priceUsd * closeCost.effectivePriceMult;
+      const exitPct = (realizedPrice - pos.entryPriceUsd) / pos.entryPriceUsd;
+      tradePnlSol += pos.remainingSol * exitPct - closeCost.totalFeeSol;
+    }
+
+    tradesCount += 1;
+    tickers.push(tok.ticker);
+    equity = Math.max(0.05, equity + tradePnlSol);
+    if (equity > peakEquity) peakEquity = equity;
+    const dd = peakEquity > 0 ? ((peakEquity - equity) / peakEquity) * 100 : 0;
+    if (dd > maxDrawdownPct) maxDrawdownPct = dd;
+
+    if (tradePnlSol > 0) {
+      wins += 1;
+      grossProfit += tradePnlSol;
+    } else {
+      grossLoss += Math.abs(tradePnlSol);
+    }
+  }
+
+  const netPnlSol = Number((equity - initialCapitalSol).toFixed(4));
+  const winratePct = tradesCount > 0 ? Number(((wins / tradesCount) * 100).toFixed(1)) : 0;
+  const expectancySol = tradesCount > 0 ? Number((netPnlSol / tradesCount).toFixed(4)) : 0;
+  const profitFactor =
+    grossLoss > 0 ? Number((grossProfit / grossLoss).toFixed(2)) : grossProfit > 0 ? 99 : 0;
+
+  const sampleWeight = Math.min(1, tradesCount / 8);
+  const scoreComposite = Number(
+    ((expectancySol * 100 + Math.min(3, profitFactor) * 8 - maxDrawdownPct * 0.45) * sampleWeight).toFixed(2)
+  );
+
+  return {
+    strategyId: candidate.id,
+    name: candidate.name,
+    description: candidate.description,
+    source: candidate.source,
+    params: p,
+    tradesCount,
+    winsCount: wins,
+    winratePct,
+    netPnlSol,
+    expectancySol,
+    profitFactor,
+    maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
+    scoreComposite,
+    vsBaselineDeltaSol: 0,
+    sampleTickers: tickers.slice(-8),
+  };
+}
+
+export function generateChallengerStrategies(
+  activeConfig: TraderConfig,
+  trainingCycleSeed = 0
+): StrategyCandidate[] {
+  const base = extractStrategyParams(activeConfig);
+
+  // Continuous bounded evolutionary mutations rotating every cycle
+  const ageStep = (trainingCycleSeed % 3) - 1; // -1, 0, +1
+  const scoreStep = ((trainingCycleSeed % 4) - 1) * 3; // -3, 0, +3, +6
+  const liqStep = (trainingCycleSeed % 4) * 2000; // 0, 2000, 4000, 6000
+  const bsStep = Number((((trainingCycleSeed % 3) * 0.25) + 1.15).toFixed(2));
+  const tp1Step = Number((1.65 + (trainingCycleSeed % 4) * 0.15).toFixed(2));
+
+  return [
+    {
+      id: 'baseline',
+      name: 'Stratégie Active',
+      description: 'Paramètres actuels configurés sur ton moteur.',
+      source: 'baseline',
+      params: base,
+    },
+    {
+      id: 'sniper_fresh',
+      name: 'Sniper Ultra-Frais (<4m)',
+      description: 'N’entre que sous 4 minutes avec pression acheteuse >= 1.8x et Score >= 65.',
+      source: 'quant-evolution',
+      params: {
+        ...base,
+        maxTokenAgeMinutes: 4,
+        minScore: Math.max(65, base.minScore),
+        minBuySellRatio: 1.8,
+        minLiqMcRatioPct: 12,
+        timeStopMinutes: 6,
+      },
+    },
+    {
+      id: 'liq_shield',
+      name: 'Bouclier Liquidité ($12k+ · Liq/MC >= 15%)',
+      description: 'Évite les pools illiquides qui mangent 10%+ en slippage et exige Top10 <= 18%.',
+      source: 'quant-evolution',
+      params: {
+        ...base,
+        minLiquidityUsd: 12000,
+        maxTop10Pct: 18,
+        minLiqMcRatioPct: 15,
+        minBuySellRatio: 1.3,
+        botSlMinPct: -18,
+        botSlMaxPct: -32,
+      },
+    },
+    {
+      id: 'grad_velocity',
+      name: 'Vélocité Organique / Graduation ($15k+)',
+      description: 'Inspiré des bots Raydium/PumpSwap : forte vélocité d’achat (1.5x) et profondeur >= 14% MC.',
+      source: 'quant-evolution',
+      params: {
+        ...base,
+        maxTokenAgeMinutes: 8,
+        minScore: 68,
+        minLiquidityUsd: 15000,
+        minLiqMcRatioPct: 14,
+        minBuySellRatio: 1.5,
+        maxTop10Pct: 20,
+        tp1Multiple: 1.9,
+        tp1SellPct: 55,
+        tp2TargetMcUsd: 80000,
+      },
+    },
+    {
+      id: 'fast_derisk',
+      name: 'Cash-Out Rapide (TP1 1.75x · 65%)',
+      description: 'Sécurise 65% de la mise dès +75% pour encaisser avant les dumps rapides.',
+      source: 'quant-evolution',
+      params: {
+        ...base,
+        tp1Multiple: 1.75,
+        tp1SellPct: 65,
+        tp2TargetMcUsd: 55000,
+        timeStopMinutes: 6,
+      },
+    },
+    {
+      id: 'runner_breath',
+      name: 'Respiration Anti-Wick (SL -38%)',
+      description: 'Filtre strict Score >= 70 + SL élargi contre les mèches d’ouverture, TP2 $75k MC.',
+      source: 'quant-evolution',
+      params: {
+        ...base,
+        minScore: 70,
+        minLiquidityUsd: 8000,
+        minLiqMcRatioPct: 12,
+        botSlMinPct: -22,
+        botSlMaxPct: -38,
+        tp2TargetMcUsd: 75000,
+        timeStopMinutes: 10,
+      },
+    },
+    {
+      id: 'mutant_gen',
+      name: `Mutant Continu #${trainingCycleSeed + 1}`,
+      description: 'Exploration continue autour des seuils d’âge, liquidité et TP1 sur les mêmes coins.',
+      source: 'quant-evolution',
+      params: {
+        ...base,
+        maxTokenAgeMinutes: Math.min(12, Math.max(3, base.maxTokenAgeMinutes + ageStep)),
+        minScore: Math.min(82, Math.max(58, base.minScore + scoreStep)),
+        minLiquidityUsd: Math.min(20000, Math.max(5000, 6000 + liqStep)),
+        minBuySellRatio: bsStep,
+        minLiqMcRatioPct: 12,
+        tp1Multiple: tp1Step,
+        timeStopMinutes: Math.min(12, Math.max(5, 6 + (trainingCycleSeed % 4))),
+      },
+    },
+  ];
+}
+
+export function parseAiProposedStrategy(
+  rawText: string,
+  activeConfig: TraderConfig
+): { candidate: StrategyCandidate; summary: string } | null {
+  try {
+    let cleaned = rawText.trim();
+    const fence = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fence?.[1]) cleaned = fence[1].trim();
+    else {
+      const a = cleaned.indexOf('{');
+      const b = cleaned.lastIndexOf('}');
+      if (a !== -1 && b > a) cleaned = cleaned.slice(a, b + 1);
+    }
+
+    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    const base = extractStrategyParams(activeConfig);
+    const clamp = (val: unknown, min: number, max: number, fallback: number) => {
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+    };
+
+    const params: StrategyParams = {
+      maxTokenAgeMinutes: Math.round(clamp(parsed.maxTokenAgeMinutes, 2, 12, base.maxTokenAgeMinutes)),
+      minScore: Math.round(clamp(parsed.minScore, 55, 88, base.minScore)),
+      minLiquidityUsd: Math.round(clamp(parsed.minLiquidityUsd, 4000, 35000, 8000)),
+      minBuySellRatio: Number(clamp(parsed.minBuySellRatio, 1.0, 3.0, 1.3).toFixed(2)),
+      maxTop10Pct: Math.round(clamp(parsed.maxTop10Pct, 12, 25, 20)),
+      minLiqMcRatioPct: Math.round(clamp(parsed.minLiqMcRatioPct, 8, 30, 12)),
+      tp1Multiple: Number(clamp(parsed.tp1Multiple, 1.5, 3.0, base.tp1Multiple).toFixed(2)),
+      tp1SellPct: Math.round(clamp(parsed.tp1SellPct, 40, 80, base.tp1SellPct)),
+      tp2TargetMcUsd: Math.round(clamp(parsed.tp2TargetMcUsd, 35000, 150000, base.tp2TargetMcUsd)),
+      botSlMinPct: Math.round(clamp(parsed.botSlMinPct, -28, -12, base.botSlMinPct)),
+      botSlMaxPct: Math.round(clamp(parsed.botSlMaxPct, -45, -25, base.botSlMaxPct)),
+      timeStopMinutes: Math.round(clamp(parsed.timeStopMinutes, 4, 15, base.timeStopMinutes)),
+    };
+
+    const name =
+      typeof parsed.strategyName === 'string' && parsed.strategyName.trim()
+        ? `IA · ${parsed.strategyName.trim().slice(0, 34)}`
+        : 'IA · FreeLLMAPI Challenger';
+    const summary =
+      typeof parsed.hypothesis === 'string' && parsed.hypothesis.trim()
+        ? parsed.hypothesis.trim()
+        : 'Stratégie générée par FreeLLMAPI après analyse des pertes récentes.';
+
+    return {
+      candidate: {
+        id: 'ai_freellm',
+        name,
+        description: summary,
+        source: 'ai-freellm',
+        params,
+      },
+      summary,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function computeBracketInsights(closedSells: TradeRecord[]): BracketInsight[] {
+  const buckets: Record<BracketInsight['bracket'], { count: number; wins: number; pnl: number }> = {
+    'Micro (<$20k)': { count: 0, wins: 0, pnl: 0 },
+    'Low ($20k-$60k)': { count: 0, wins: 0, pnl: 0 },
+    'Mid (>$60k)': { count: 0, wins: 0, pnl: 0 },
+  };
+
+  for (const tr of closedSells) {
+    if (tr.action !== 'SELL') continue;
+    const key: BracketInsight['bracket'] =
+      tr.mcUsd < 20_000 ? 'Micro (<$20k)' : tr.mcUsd <= 60_000 ? 'Low ($20k-$60k)' : 'Mid (>$60k)';
+    buckets[key].count += 1;
+    if (tr.pnlSol > 0) buckets[key].wins += 1;
+    buckets[key].pnl += tr.pnlSol;
+  }
+
+  return (Object.keys(buckets) as Array<BracketInsight['bracket']>).map((bracket) => {
+    const b = buckets[bracket];
+    const winratePct = b.count > 0 ? Number(((b.wins / b.count) * 100).toFixed(1)) : 0;
+    const netPnlSol = Number(b.pnl.toFixed(4));
+    const verdict: BracketInsight['verdict'] =
+      b.count < 3 ? 'NEUTRE' : netPnlSol > 0 ? 'PROFITABLE' : 'TOXIQUE';
+    return {
+      bracket,
+      tradesCount: b.count,
+      winratePct,
+      netPnlSol,
+      verdict,
+    };
+  });
+}
+
+export function computeMainnetReadiness(
+  closedSells: TradeRecord[],
+  baselineReport: BacktestReport | null
+): {
+  readinessScore: number;
+  isViableForMainnet: boolean;
+  readinessVerdict: string;
+  readinessCriteria: ReadinessCriterion[];
+} {
+  const closedCount = closedSells.length;
+  let wins = 0;
+  let grossProfit = 0;
+  let grossLoss = 0;
+  let netPnl = 0;
+  let equity = 2.0;
+  let peak = 2.0;
+  let maxDd = 0;
+
+  for (const t of closedSells) {
+    netPnl += t.pnlSol;
+    equity += t.pnlSol;
+    if (equity > peak) peak = equity;
+    const dd = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
+    if (dd > maxDd) maxDd = dd;
+    if (t.pnlSol > 0) {
+      wins += 1;
+      grossProfit += t.pnlSol;
+    } else if (t.pnlSol < 0) {
+      grossLoss += Math.abs(t.pnlSol);
+    }
+  }
+
+  const livePf = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 3.0 : 0;
+  const liveWinrate = closedCount > 0 ? (wins / closedCount) * 100 : 0;
+  const liveExpectancy = closedCount > 0 ? netPnl / closedCount : 0;
+
+  const pf = closedCount >= 5 ? livePf : baselineReport?.profitFactor ?? 0;
+  const wr = closedCount >= 5 ? liveWinrate : baselineReport?.winratePct ?? 0;
+  const exp = closedCount >= 5 ? liveExpectancy : baselineReport?.expectancySol ?? 0;
+  const dd = closedCount >= 5 ? maxDd : baselineReport?.maxDrawdownPct ?? 0;
+
+  const criteria: ReadinessCriterion[] = [
+    {
+      id: 'sample_size',
+      label: 'Échantillon Paper Réaliste',
+      actual: `${closedCount} / 30 trades`,
+      target: '>= 30 fermés',
+      progressPct: Math.min(100, Math.round((closedCount / 30) * 100)),
+      passed: closedCount >= 30,
+    },
+    {
+      id: 'profit_factor',
+      label: 'Profit Factor Net',
+      actual: pf.toFixed(2),
+      target: '>= 1.35',
+      progressPct: Math.min(100, Math.round((pf / 1.35) * 100)),
+      passed: closedCount >= 10 && pf >= 1.35,
+    },
+    {
+      id: 'expectancy',
+      label: 'Espérance Nette / Trade (après 1% DEX + slippage)',
+      actual: `${exp >= 0 ? '+' : ''}${exp.toFixed(4)} SOL`,
+      target: '> +0.0020 SOL',
+      progressPct: exp > 0 ? Math.min(100, Math.round((exp / 0.004) * 100)) : 0,
+      passed: closedCount >= 10 && exp > 0.002,
+    },
+    {
+      id: 'drawdown',
+      label: 'Drawdown Maximum',
+      actual: `-${dd.toFixed(1)}%`,
+      target: '<= -25.0%',
+      progressPct: closedCount >= 5 ? (dd <= 25 ? 100 : Math.max(0, Math.round((25 / dd) * 100))) : 0,
+      passed: closedCount >= 10 && dd <= 25,
+    },
+    {
+      id: 'winrate',
+      label: 'Taux de Réussite TP1/TP2',
+      actual: `${wr.toFixed(1)}%`,
+      target: '>= 38%',
+      progressPct: Math.min(100, Math.round((wr / 38) * 100)),
+      passed: closedCount >= 10 && wr >= 38,
+    },
+  ];
+
+  const passedCount = criteria.filter((c) => c.passed).length;
+  const readinessScore = Math.round(
+    criteria.reduce((sum, c) => sum + c.progressPct, 0) / criteria.length
+  );
+  const isViableForMainnet = passedCount === criteria.length;
+
+  const readinessVerdict = isViableForMainnet
+    ? 'PRÊT POUR MICRO-TEST MAINNET (0.05 SOL max)'
+    : closedCount < 30
+      ? `NON VIABLE EN RÉEL (${closedCount}/30 trades paper) — Entraînement requis`
+      : 'NON VIABLE EN RÉEL — Espérance ou Drawdown insuffisant';
+
+  return {
+    readinessScore,
+    isViableForMainnet,
+    readinessVerdict,
+    readinessCriteria: criteria,
+  };
+}
+
+export function normalizeVetoLabel(raw: string): string {
+  const txt = (raw || 'Veto').trim();
+  if (txt.startsWith('Hors fenêtre Full New Trench')) {
+    return 'Hors fenêtre Trench (<10m / MC / Flux)';
+  }
+  if (txt.startsWith('Risque structurel')) {
+    const top10Match = txt.match(/Top10\s+(\d+(?:\.\d+)?)%/i);
+    if (top10Match && Number(top10Match[1]) > 25) {
+      return 'Top10 Holders > 25%';
+    }
+    const bundleMatch = txt.match(/(\d+)\s+bundles/i);
+    if (bundleMatch && Number(bundleMatch[1]) >= 4) {
+      return 'Bundles >= 4 wallets';
+    }
+    return 'Risque structurel / Contrat';
+  }
+  if (txt.startsWith('Veto Risk Guard :')) {
+    return txt
+      .replace(/^Veto Risk Guard\s*:\s*/i, '')
+      .split('·')[0]
+      .trim()
+      .replace(/\.$/, '')
+      .slice(0, 44);
+  }
+  if (txt.startsWith('Signal narratif/social insuffisant')) {
+    return 'Signal social / narratif insuffisant';
+  }
+  if (txt.includes('Pas de lien X')) {
+    return 'Sans lien X officiel';
+  }
+  if (txt.includes('RugCheck en attente')) {
+    return 'RugCheck en attente';
+  }
+  return txt.split('·')[0].replace(/\([^)]*$/, '').trim().replace(/\.$/, '').slice(0, 44);
+}
+
+export function buildDailyDebriefReport(params: {
+  trades: TradeRecord[];
+  rejected?: Array<{ reason: string }>;
+  replaySamplesCount: number;
+  totalPricePoints: number;
+  trainingCycles: number;
+  serverStartedAt?: number;
+  bracketInsights: BracketInsight[];
+  bestStrategy: BacktestReport | null;
+  evolutionLog: EvolutionEvent[];
+  readinessVerdict: string;
+}): DailyDebriefReport {
+  const closedSells = params.trades.filter((t) => t.action === 'SELL');
+  const wins = closedSells.filter((t) => t.pnlSol > 0);
+  const losses = closedSells.filter((t) => t.pnlSol <= 0);
+  const grossProfit = wins.reduce((s, t) => s + t.pnlSol, 0);
+  const grossLoss = losses.reduce((s, t) => s + Math.abs(t.pnlSol), 0);
+  const totalBuyFees = params.trades
+    .filter((t) => t.action === 'BUY')
+    .reduce((s, t) => s + (t.feesSol || 0), 0);
+  const totalSellFees = closedSells.reduce((s, t) => s + (t.feesSol || 0), 0);
+  const netPnlSol = Number((closedSells.reduce((s, t) => s + t.pnlSol, 0) - totalBuyFees).toFixed(4));
+  const totalFeesPaidSol = Number((totalBuyFees + totalSellFees).toFixed(4));
+  const winratePct = closedSells.length > 0 ? Number(((wins.length / closedSells.length) * 100).toFixed(1)) : 0;
+  const profitFactor =
+    grossLoss > 0 ? Number((grossProfit / grossLoss).toFixed(2)) : grossProfit > 0 ? 99 : 0;
+
+  let equity = 2.0;
+  let peak = 2.0;
+  let maxDd = 0;
+  for (const t of closedSells) {
+    equity += t.pnlSol;
+    if (equity > peak) peak = equity;
+    const dd = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
+    if (dd > maxDd) maxDd = dd;
+  }
+
+  const topWinners = [...closedSells]
+    .filter((t) => t.pnlSol > 0)
+    .sort((a, b) => b.pnlSol - a.pnlSol)
+    .slice(0, 3)
+    .map((t) => ({ ticker: t.ticker, mcUsd: t.mcUsd, pnlSol: t.pnlSol, reason: t.reason }));
+
+  const topLosers = [...closedSells]
+    .filter((t) => t.pnlSol <= 0)
+    .sort((a, b) => a.pnlSol - b.pnlSol)
+    .slice(0, 3)
+    .map((t) => ({ ticker: t.ticker, mcUsd: t.mcUsd, pnlSol: t.pnlSol, reason: t.reason }));
+
+  const vetoCounts = new Map<string, number>();
+  for (const r of params.rejected || []) {
+    const label = normalizeVetoLabel(r.reason || 'Veto');
+    vetoCounts.set(label, (vetoCounts.get(label) || 0) + 1);
+  }
+  const topVetoReasons = Array.from(vetoCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([reason, count]) => ({ reason, count }));
+
+  const recommendedTweaks: string[] = [];
+  if (closedSells.length < 30) {
+    recommendedTweaks.push(
+      `Continuer le paper-trade jusqu'à 30+ trades fermés (${closedSells.length}/30 actuellement) avant tout passage réel.`
+    );
+  }
+  const toxicMicro = params.bracketInsights.find((b) => b.bracket === 'Micro (<$20k)' && b.verdict === 'TOXIQUE');
+  if (toxicMicro) {
+    recommendedTweaks.push(
+      `La tranche Micro (<$20k MC) est toxique (${toxicMicro.netPnlSol.toFixed(4)} SOL sur ${toxicMicro.tradesCount} trades) : relever minLiquidityUsd à $10k–$12k.`
+    );
+  }
+  const timeStops = losses.filter((t) => t.reason.includes('TIME_STOP')).length;
+  if (timeStops >= 3) {
+    recommendedTweaks.push(
+      `${timeStops} pertes viennent du Time-Stop : raccourcir timeStopMinutes à 5–6m ou exiger un ratio B/S >= 1.5x.`
+    );
+  }
+  const slHits = losses.filter((t) => t.reason.includes('SL') || t.reason.includes('RUG')).length;
+  if (slHits >= 3) {
+    recommendedTweaks.push(
+      `${slHits} stops/rugs touchés : durcir Top10 <= 18% et ratio Liquidité/MC >= 14%.`
+    );
+  }
+  if (params.bestStrategy && params.bestStrategy.strategyId !== 'baseline' && params.bestStrategy.vsBaselineDeltaSol > 0) {
+    recommendedTweaks.push(
+      `Tester/conserver « ${params.bestStrategy.name} » (+${params.bestStrategy.vsBaselineDeltaSol.toFixed(4)} SOL vs active sur replay).`
+    );
+  }
+  if (recommendedTweaks.length === 0) {
+    recommendedTweaks.push(
+      'Laisser tourner le serveur en continu aujourd’hui pour accumuler plus de coins observés et de sorties TP/SL réelles.'
+    );
+  }
+
+  const sessionHours = params.serverStartedAt
+    ? Number(((Date.now() - params.serverStartedAt) / 3_600_000).toFixed(1))
+    : 0;
+  const generatedAt = new Date().toISOString();
+
+  const mdLines = [
+    `# Rapport Session TrenchDesk Paper (${new Date(generatedAt).toLocaleString('fr-FR')})`,
+    `- **Verdict Mainnet** : ${params.readinessVerdict}`,
+    `- **Durée session** : ${sessionHours}h | **Coins réels observés** : ${params.replaySamplesCount} (${params.totalPricePoints} points prix) | **Cycles IA** : ${params.trainingCycles}`,
+    `- **Trades fermés** : ${closedSells.length} (${wins.length} gains / ${losses.length} pertes · Winrate ${winratePct}%)`,
+    `- **PnL Net Paper (après slippage + 1% DEX + Jito)** : ${netPnlSol >= 0 ? '+' : ''}${netPnlSol.toFixed(4)} SOL (Frais payés : ${totalFeesPaidSol.toFixed(4)} SOL)`,
+    `- **Profit Factor** : ${profitFactor} | **Max Drawdown** : -${maxDd.toFixed(1)}%`,
+    '',
+    '## Brackets MC',
+    ...params.bracketInsights.map(
+      (b) => `- ${b.bracket} : ${b.tradesCount} trades, WR ${b.winratePct}%, PnL ${b.netPnlSol >= 0 ? '+' : ''}${b.netPnlSol.toFixed(4)} SOL (${b.verdict})`
+    ),
+    '',
+    '## Top Gains / Pertes',
+    ...(topWinners.length > 0
+      ? topWinners.map((w) => `- GAIN $${w.ticker} ($${Math.round(w.mcUsd / 1000)}k MC) : +${w.pnlSol.toFixed(4)} SOL (${w.reason})`)
+      : ['- Aucun trade gagnant fermé pour le moment']),
+    ...(topLosers.length > 0
+      ? topLosers.map((l) => `- PERTE $${l.ticker} ($${Math.round(l.mcUsd / 1000)}k MC) : ${l.pnlSol.toFixed(4)} SOL (${l.reason})`)
+      : ['- Aucune perte fermée pour le moment']),
+    '',
+    '## Évolutions Auto-IA',
+    ...(params.evolutionLog.length > 0
+      ? params.evolutionLog.slice(0, 5).map((e) => `- ${e.fromStrategy} -> ${e.toStrategy} (+${e.deltaSol.toFixed(4)} SOL sur ${e.tradesCount} trades)`)
+      : ['- Aucune promotion auto déclenchée (stratégie active conservée)']),
+    '',
+    '## Ce qu’il faut ajuster ce soir',
+    ...recommendedTweaks.map((t) => `- ${t}`),
+  ];
+
+  return {
+    generatedAt,
+    sessionHours,
+    closedTradesCount: closedSells.length,
+    winsCount: wins.length,
+    lossesCount: losses.length,
+    winratePct,
+    netPnlSol,
+    profitFactor,
+    maxDrawdownPct: Number(maxDd.toFixed(2)),
+    totalFeesPaidSol,
+    topWinners,
+    topLosers,
+    topVetoReasons,
+    recommendedTweaks,
+    markdownReport: mdLines.join('\n'),
+  };
+}
+
+export function runSelfLearningCycle(params: {
+  activeConfig: TraderConfig;
+  trades: TradeRecord[];
+  replaySamples: TokenReplaySample[];
+  trainingCyclesPrev: number;
+  autoEvolveEnabled: boolean;
+  aiCandidate?: { candidate: StrategyCandidate; summary: string } | null;
+  aiProviderUsed?: string;
+  evolutionLog?: EvolutionEvent[];
+  rejected?: Array<{ reason: string }>;
+  serverStartedAt?: number;
+}): LearningState {
+  const closedSells = params.trades.filter((t) => t.action === 'SELL');
+  const challengers = generateChallengerStrategies(params.activeConfig, params.trainingCyclesPrev);
+  if (params.aiCandidate) {
+    challengers.push(params.aiCandidate.candidate);
+  }
+
+  const rawReports = challengers.map((c) =>
+    simulateStrategyOnReplaySamples(c, params.replaySamples, params.activeConfig.initialCapitalSol)
+  );
+
+  const baselineReport = rawReports.find((r) => r.strategyId === 'baseline') || rawReports[0] || null;
+  const baselinePnl = baselineReport?.netPnlSol ?? 0;
+
+  const reports = rawReports
+    .map((r) => ({
+      ...r,
+      vsBaselineDeltaSol: Number((r.netPnlSol - baselinePnl).toFixed(4)),
+    }))
+    .sort((a, b) => b.scoreComposite - a.scoreComposite);
+
+  const bestStrategy = reports[0] || null;
+  const readiness = computeMainnetReadiness(closedSells, baselineReport);
+  const bracketInsights = computeBracketInsights(closedSells);
+  const totalPricePoints = params.replaySamples.reduce((s, r) => s + r.priceSamples.length, 0);
+  const evolutionLog = params.evolutionLog || [];
+  const nextCycles = params.trainingCyclesPrev + 1;
+
+  let defaultHypothesis =
+    params.replaySamples.length < 5
+      ? 'Collecte des trajectoires live en cours : laissez tourner 15–30 minutes pour accumuler assez de bougies réelles à rejouer.'
+      : bestStrategy && bestStrategy.strategyId !== 'baseline' && bestStrategy.vsBaselineDeltaSol > 0
+        ? `Le challenger « ${bestStrategy.name} » surpasse la stratégie active de +${bestStrategy.vsBaselineDeltaSol.toFixed(4)} SOL sur les ${params.replaySamples.length} mêmes coins observés.`
+        : `La stratégie active reste la meilleure sur les ${params.replaySamples.length} tokens observés (en attente de plus d'échantillons).`;
+
+  if (params.aiCandidate?.summary) {
+    defaultHypothesis = params.aiCandidate.summary;
+  }
+
+  const dailyReport = buildDailyDebriefReport({
+    trades: params.trades,
+    rejected: params.rejected,
+    replaySamplesCount: params.replaySamples.length,
+    totalPricePoints,
+    trainingCycles: nextCycles,
+    serverStartedAt: params.serverStartedAt,
+    bracketInsights,
+    bestStrategy,
+    evolutionLog,
+    readinessVerdict: readiness.readinessVerdict,
+  });
+
+  return {
+    lastTrainedAt: new Date().toISOString(),
+    trainingCycles: nextCycles,
+    totalReplayTokens: params.replaySamples.length,
+    totalPricePoints,
+    activeStrategyId: 'baseline',
+    autoEvolveEnabled: params.autoEvolveEnabled,
+    readinessScore: readiness.readinessScore,
+    isViableForMainnet: readiness.isViableForMainnet,
+    readinessVerdict: readiness.readinessVerdict,
+    readinessCriteria: readiness.readinessCriteria,
+    candidates: reports,
+    bestStrategy,
+    aiHypothesisSummary: defaultHypothesis,
+    aiProviderUsed: params.aiProviderUsed || 'Moteur Quant Replay (Local)',
+    bracketInsights,
+    evolutionLog,
+    dailyReport,
+  };
+}

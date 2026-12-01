@@ -15,6 +15,15 @@ import type {
 } from './lib/tradingEngine';
 
 import type { LiveSourceStatus, OhlcvCandle } from './lib/liveSolanaFeed';
+import type {
+  BacktestReport,
+  BracketInsight,
+  DailyDebriefReport,
+  EvolutionEvent,
+  LearningState,
+  ReadinessCriterion,
+  StrategyParams,
+} from './lib/selfLearningEngine';
 
 export type {
   ActivePosition,
@@ -32,6 +41,13 @@ export type {
   WalletTradeEvent,
   LiveSourceStatus,
   OhlcvCandle,
+  BacktestReport,
+  BracketInsight,
+  DailyDebriefReport,
+  EvolutionEvent,
+  LearningState,
+  ReadinessCriterion,
+  StrategyParams,
 };
 
 export interface RejectedEntry {
@@ -112,6 +128,7 @@ export interface DashboardState {
   mlWeights: Record<string, unknown>;
   perfBaseline: Record<string, number>;
   narrativeAudits: NarrativeAuditEntry[];
+  learningState: LearningState;
   hardwareStatus: {
     orchestrator: string;
     freeLlmReachable: boolean;

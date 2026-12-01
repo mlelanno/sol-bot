@@ -169,8 +169,9 @@ export function parseGeckoSwapTrade(
     solAmount = Number(attr.to_token_amount || 0);
   } else {
     const volUsd = Number(attr.volume_in_usd || 0);
-    const solPrice = Number(attr.price_to_in_usd || attr.price_from_in_usd || 75);
-    solAmount = solPrice > 10 ? volUsd / solPrice : volUsd / 75;
+    const defaultSolUsd = Number(process.env.SOL_PRICE_USD || 185) || 185;
+    const solPrice = Number(attr.price_to_in_usd || attr.price_from_in_usd || defaultSolUsd);
+    solAmount = solPrice > 10 ? volUsd / solPrice : volUsd / defaultSolUsd;
   }
 
   if (!Number.isFinite(solAmount) || solAmount <= 0.005) return null;
@@ -955,11 +956,12 @@ export function startPumpPortalStream(options: {
           const data = JSON.parse(String(event.data || '{}')) as Record<string, unknown>;
           if (data.txType === 'create' && typeof data.mint === 'string') {
             const mcSol = Number(data.marketCapSol || 28);
+            const solUsd = Number(process.env.SOL_PRICE_USD || 185) || 185;
             const entry = {
               mint: data.mint,
               ticker: String(data.symbol || data.mint.slice(0, 6)),
               name: String(data.name || 'Pump.fun Launch'),
-              mcUsd: Math.round(mcSol * 75),
+              mcUsd: Math.round(mcSol * solUsd),
               traderPublicKey: typeof data.traderPublicKey === 'string' ? data.traderPublicKey : undefined,
               solAmount: Number(data.solAmount || 0),
               signature: typeof data.signature === 'string' ? data.signature : undefined,

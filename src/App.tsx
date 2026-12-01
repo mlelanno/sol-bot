@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Bot,
+  Brain,
   Layers,
   Moon,
   PauseCircle,
@@ -21,9 +22,10 @@ import { PositionsView } from './components/PositionsView';
 import { CopytradeSolscanView } from './components/CopytradeSolscanView';
 import { J7NarrativeView } from './components/J7NarrativeView';
 import { AgentsConfigView } from './components/AgentsConfigView';
+import { LearningLabView } from './components/LearningLabView';
 import type { ActivePosition, DashboardState, SquadCycleReport, TraderConfig, TrenchToken } from './types';
 
-type TabId = 'squad' | 'trenches' | 'positions' | 'copytrade' | 'j7' | 'config' | 'tape';
+type TabId = 'squad' | 'trenches' | 'positions' | 'copytrade' | 'j7' | 'learning' | 'config' | 'tape';
 
 const NAV_ITEMS: Array<{
   id: Exclude<TabId, 'tape'>;
@@ -36,6 +38,7 @@ const NAV_ITEMS: Array<{
   { id: 'positions', label: 'Positions & Paliers', mobileLabel: 'Positions', icon: Layers },
   { id: 'copytrade', label: 'Copytrade & Solscan', mobileLabel: 'Wallets', icon: Search },
   { id: 'j7', label: 'J7Tracker & AI', mobileLabel: 'J7 & AI', icon: Sparkles },
+  { id: 'learning', label: 'Lab Auto-IA', mobileLabel: 'Lab IA', icon: Brain },
   { id: 'config', label: 'Agents & Risk Guard', mobileLabel: 'Config', icon: SlidersHorizontal },
 ];
 
@@ -456,6 +459,93 @@ export default function App() {
     }
   }
 
+  async function handleTrainLearning(useAi = true) {
+    setBusyAction('learning-train');
+    try {
+      const res = await fetch('/api/learning/train', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ useAi }),
+      });
+      const data = (await res.json()) as {
+        appliedStrategyName?: string | null;
+        learningState?: DashboardState['learningState'];
+      };
+      await fetchState();
+      if (!res.ok) {
+        setNotice({ kind: 'err', text: "Échec du cycle d'auto-apprentissage." });
+      } else if (data.appliedStrategyName) {
+        setNotice({
+          kind: 'ok',
+          text: `Auto-Evolve : stratégie « ${data.appliedStrategyName} » promue automatiquement.`,
+        });
+      } else {
+        const best = data.learningState?.bestStrategy;
+        setNotice({
+          kind: 'ok',
+          text: best
+            ? `Cycle Replay terminé (${data.learningState?.totalReplayTokens ?? 0} coins) · Meilleure : ${best.name} (${best.netPnlSol >= 0 ? '+' : ''}${best.netPnlSol.toFixed(4)} SOL).`
+            : "Cycle d'entraînement terminé.",
+        });
+      }
+    } catch {
+      setNotice({ kind: 'err', text: "Erreur réseau lors de l'entraînement IA." });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleApplyStrategy(strategyId: string) {
+    setBusyAction(`learning-apply-${strategyId}`);
+    try {
+      const res = await fetch('/api/learning/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ strategyId }),
+      });
+      const data = (await res.json()) as { appliedName?: string; error?: string };
+      await fetchState();
+      if (!res.ok) {
+        setNotice({ kind: 'err', text: data.error || 'Impossible d’appliquer la stratégie.' });
+      } else {
+        setNotice({
+          kind: 'ok',
+          text: `Paramètres de « ${data.appliedName || strategyId} » appliqués au moteur actif.`,
+        });
+      }
+    } catch {
+      setNotice({ kind: 'err', text: 'Erreur réseau en appliquant la stratégie.' });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleToggleAutoEvolve() {
+    if (!state) return;
+    setBusyAction('learning-auto');
+    try {
+      const nextEnabled = !state.learningState?.autoEvolveEnabled;
+      const res = await fetch('/api/learning/auto-evolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      await fetchState();
+      if (res.ok) {
+        setNotice({
+          kind: 'ok',
+          text: nextEnabled
+            ? 'Auto-Evolve activé : promotion automatique uniquement si un challenger surclasse la baseline sur >= 8 trades rejoués.'
+            : 'Auto-Evolve désactivé (validation manuelle requise).',
+        });
+      }
+    } catch {
+      setNotice({ kind: 'err', text: 'Impossible de modifier Auto-Evolve.' });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   function handleSelectFromLeftTape(mint: string) {
     setSelectedMint(mint);
     if (activeTab === 'tape') {
@@ -789,6 +879,17 @@ export default function App() {
               />
             )}
 
+            {activeTab === 'learning' && state.learningState && (
+              <LearningLabView
+                learningState={state.learningState}
+                hardwareStatus={state.hardwareStatus}
+                onTrainLearning={handleTrainLearning}
+                onApplyStrategy={handleApplyStrategy}
+                onToggleAutoEvolve={handleToggleAutoEvolve}
+                busyAction={busyAction}
+              />
+            )}
+
             {activeTab === 'config' && (
               <AgentsConfigView
                 config={config}
@@ -803,10 +904,10 @@ export default function App() {
         </main>
       </div>
 
-      {/* Mobile Fixed Bottom Thumb Tab Bar (< lg) — 1-handed TikTok/mobile control */}
+      {/* Mobile Fixed Bottom Thumb Tab Bar (< lg) — 1-handed mobile control */}
       <nav
         aria-label="Navigation mobile"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-white/95 dark:bg-[#0D121C]/95 backdrop-blur-sm border-t border-slate-200 dark:border-slate-800 px-2 flex items-center justify-around"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-white/95 dark:bg-[#0D121C]/95 backdrop-blur-sm border-t border-slate-200 dark:border-slate-800 px-1.5 flex items-center justify-between gap-0.5"
       >
         {(
           [
@@ -814,6 +915,7 @@ export default function App() {
             { id: 'tape', label: 'Tape', icon: Activity },
             { id: 'trenches', label: 'Trenches', icon: Radar },
             { id: 'positions', label: 'Paliers', icon: Layers },
+            { id: 'learning', label: 'Lab IA', icon: Brain },
             { id: 'config', label: 'Config', icon: SlidersHorizontal },
           ] as const
         ).map((item) => {
@@ -824,14 +926,14 @@ export default function App() {
               key={item.id}
               type="button"
               onClick={() => setActiveTab(item.id)}
-              className={`flex flex-col items-center justify-center min-w-[56px] h-11 rounded-lg px-2 transition-colors ${
+              className={`flex-1 min-w-0 flex flex-col items-center justify-center h-11 rounded-lg px-1 transition-colors ${
                 active
                   ? 'text-slate-900 dark:text-white bg-slate-100 dark:bg-slate-800 font-semibold'
                   : 'text-slate-500 dark:text-slate-400'
               }`}
             >
               <Icon className="w-4 h-4 shrink-0" />
-              <span className="text-[10px] mt-0.5 leading-none">{item.label}</span>
+              <span className="text-[10px] mt-0.5 leading-none truncate max-w-full">{item.label}</span>
             </button>
           );
         })}

@@ -6,6 +6,7 @@ import type {
   TradeRecord,
   TraderConfig,
 } from './tradingEngine';
+import type { EvolutionEvent, LearningState, TokenReplaySample } from './selfLearningEngine';
 
 export interface PersistedEquityPoint {
   time: string;
@@ -55,6 +56,10 @@ export interface PaperLedgerSnapshot {
   rejectedTokens: PersistedRejectedEntry[];
   narrativeAudits: PersistedNarrativeAudit[];
   j7Watchlist: PersistedJ7WatchItem[];
+  replaySamples?: TokenReplaySample[];
+  autoEvolveEnabled?: boolean;
+  evolutionLog?: EvolutionEvent[];
+  learningState?: LearningState | null;
 }
 
 export function sanitizeLoadedLedger(
@@ -109,6 +114,24 @@ export function sanitizeLoadedLedger(
       ? (obj.j7Watchlist as PersistedJ7WatchItem[])
       : defaultJ7Watchlist;
 
+  const replaySamples = Array.isArray(obj.replaySamples)
+    ? (obj.replaySamples as TokenReplaySample[])
+        .filter((s) => s && typeof s.mint === 'string' && Array.isArray(s.priceSamples))
+        .slice(0, 160)
+    : [];
+
+  const autoEvolveEnabled =
+    typeof obj.autoEvolveEnabled === 'boolean' ? obj.autoEvolveEnabled : true;
+
+  const evolutionLog = Array.isArray(obj.evolutionLog)
+    ? (obj.evolutionLog as EvolutionEvent[]).slice(0, 30)
+    : [];
+
+  const learningState =
+    obj.learningState && typeof obj.learningState === 'object'
+      ? (obj.learningState as LearningState)
+      : null;
+
   return {
     version: 1,
     savedAt: typeof obj.savedAt === 'string' ? obj.savedAt : new Date().toISOString(),
@@ -121,6 +144,10 @@ export function sanitizeLoadedLedger(
     rejectedTokens,
     narrativeAudits,
     j7Watchlist,
+    replaySamples,
+    autoEvolveEnabled,
+    evolutionLog,
+    learningState,
   };
 }
 

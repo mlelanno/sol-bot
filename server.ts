@@ -10,6 +10,8 @@ import {
   analyzeCopytradeWallet,
   computeCapitalHierarchy,
   computePortfolioMetrics,
+  computeRealisticExecutionCost,
+  evaluateDeadPoolRugExit,
   evaluateFiveAgentSquad,
   evaluatePositionExits,
   evaluateRiskGuard,
@@ -42,6 +44,15 @@ import {
   loadPaperLedgerFromDisk,
   savePaperLedgerToDisk,
 } from './src/lib/ledgerPersistence';
+import {
+  parseAiProposedStrategy,
+  runSelfLearningCycle,
+  updateReplaySamples,
+  type EvolutionEvent,
+  type LearningState,
+  type StrategyParams,
+  type TokenReplaySample,
+} from './src/lib/selfLearningEngine';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -246,6 +257,20 @@ const equityHistory: Array<{ time: string; balanceSol: number; pnlPct: number }>
 ];
 
 let lastLedgerSavedAt: string | null = null;
+let replaySamples: TokenReplaySample[] = [];
+let autoEvolveEnabled = true;
+let evolutionLog: EvolutionEvent[] = [];
+let inFlightTraining = false;
+let learningState: LearningState = runSelfLearningCycle({
+  activeConfig: traderConfig,
+  trades: [],
+  replaySamples: [],
+  trainingCyclesPrev: 0,
+  autoEvolveEnabled,
+  evolutionLog,
+  rejected: rejectedTokens,
+  serverStartedAt,
+});
 
 function persistPaperLedger(): void {
   const savedAt = new Date().toISOString();
@@ -261,6 +286,10 @@ function persistPaperLedger(): void {
     rejectedTokens: rejectedTokens.slice(0, 40),
     narrativeAudits: narrativeAudits.slice(0, 30),
     j7Watchlist,
+    replaySamples: replaySamples.slice(0, 160),
+    autoEvolveEnabled,
+    evolutionLog: evolutionLog.slice(0, 30),
+    learningState,
   });
   if (ok) {
     lastLedgerSavedAt = savedAt;
@@ -287,6 +316,22 @@ if (hydratedLedger) {
     j7Watchlist.length = 0;
     j7Watchlist.push(...hydratedLedger.j7Watchlist);
   }
+  replaySamples = hydratedLedger.replaySamples || [];
+  autoEvolveEnabled = hydratedLedger.autoEvolveEnabled ?? true;
+  evolutionLog = hydratedLedger.evolutionLog || [];
+  learningState =
+    hydratedLedger.learningState && hydratedLedger.learningState.dailyReport
+      ? hydratedLedger.learningState
+      : runSelfLearningCycle({
+          activeConfig: traderConfig,
+          trades: tradeHistory,
+          replaySamples,
+          trainingCyclesPrev: hydratedLedger.learningState?.trainingCycles ?? 0,
+          autoEvolveEnabled,
+          evolutionLog,
+          rejected: rejectedTokens,
+          serverStartedAt,
+        });
   lastLedgerSavedAt = hydratedLedger.savedAt;
 }
 
@@ -352,10 +397,55 @@ async function syncLivePositionPrices(): Promise<string[]> {
 
   const livePrices = await fetchLiveTokenPrices(mints);
   const nowMs = Date.now();
+  const solPriceUsd = Number(process.env.SOL_PRICE_USD || 185);
   const events: string[] = [];
 
   for (const [mint, pos] of Array.from(activePositions.entries())) {
     const live = livePrices.get(mint);
+    if (!live || live.priceUsd <= 0) {
+      pos.stalePriceMisses = (pos.stalePriceMisses ?? 0) + 1;
+    } else {
+      pos.stalePriceMisses = 0;
+      if (live.liquidityUsd > 0) {
+        pos.liquidityUsd = live.liquidityUsd;
+      }
+    }
+
+    const deadRug = evaluateDeadPoolRugExit(pos, live, nowMs);
+    if (deadRug.triggered) {
+      const soldSol = Number(pos.remainingSol.toFixed(4));
+      const sellCost = computeRealisticExecutionCost({
+        solAmount: soldSol,
+        liquidityUsd: Math.max(1500, live?.liquidityUsd || 1500),
+        side: 'SELL',
+        isStopLossExit: true,
+        solPriceUsd,
+      });
+      const realizedExitPrice = deadRug.forcedPriceUsd * sellCost.effectivePriceMult;
+      const netPct = ((realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100;
+      const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
+
+      tradeHistory.push({
+        id: `sell-${Date.now()}-${mint.slice(0, 4)}`,
+        timestamp: new Date().toISOString(),
+        action: 'SELL',
+        mint,
+        ticker: pos.ticker,
+        priceUsd: realizedExitPrice,
+        mcUsd: live?.marketCapUsd ?? 0,
+        amountSol: soldSol,
+        pnlSol,
+        pnlPct: Number(netPct.toFixed(2)),
+        feesSol: Number(sellCost.totalFeeSol.toFixed(4)),
+        reason: deadRug.reason,
+        kols: pos.kols,
+      });
+      updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
+      activePositions.delete(mint);
+      events.push(`${pos.ticker}: ${deadRug.reason}`);
+      continue;
+    }
+
     if (!live || live.priceUsd <= 0) continue;
 
     const newPrice = live.priceUsd;
@@ -365,13 +455,34 @@ async function syncLivePositionPrices(): Promise<string[]> {
     pos.currentPriceUsd = newPrice;
     pos.currentMcUsd = newMc;
     pos.pnlPct = Number(((mult - 1) * 100).toFixed(2));
+    pos.peakPnlPct = Math.max(pos.peakPnlPct ?? pos.pnlPct, pos.pnlPct);
+
+    const existingSample = replaySamples.find((s) => s.mint === mint);
+    if (existingSample) {
+      const lastPt = existingSample.priceSamples[existingSample.priceSamples.length - 1];
+      if (!lastPt || nowMs - lastPt.t >= 8_000) {
+        existingSample.priceSamples.push({ t: nowMs, priceUsd: newPrice, mcUsd: newMc });
+        if (existingSample.priceSamples.length > 60) existingSample.priceSamples.shift();
+      }
+      existingSample.peakMcUsd = Math.max(existingSample.peakMcUsd, newMc);
+      existingSample.minMcUsd = Math.min(existingSample.minMcUsd, newMc);
+      existingSample.finalMcUsd = newMc;
+    }
 
     const exit = evaluatePositionExits(pos, newPrice, newMc, nowMs, traderConfig);
     if (exit.type !== 'NONE') {
       const soldSol = Number((pos.remainingSol * exit.sellFraction).toFixed(4));
-      const pnlPct = ((newPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100;
-      const jitoTip = exit.type === 'BOT_STOP_LOSS' ? 0.0025 : 0.0015;
-      const pnlSol = Number((soldSol * (pnlPct / 100) - jitoTip).toFixed(4));
+      const sellCost = computeRealisticExecutionCost({
+        solAmount: soldSol,
+        liquidityUsd: pos.liquidityUsd || 4500,
+        side: 'SELL',
+        isStopLossExit: exit.type === 'BOT_STOP_LOSS',
+        solPriceUsd,
+      });
+      const realizedExitPrice = newPrice * sellCost.effectivePriceMult;
+      const netPct = ((realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100;
+      const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
+      const totalFeesRounded = Number(sellCost.totalFeeSol.toFixed(4));
 
       tradeHistory.push({
         id: `sell-${Date.now()}-${mint.slice(0, 4)}`,
@@ -379,13 +490,13 @@ async function syncLivePositionPrices(): Promise<string[]> {
         action: 'SELL',
         mint,
         ticker: pos.ticker,
-        priceUsd: newPrice,
+        priceUsd: realizedExitPrice,
         mcUsd: newMc,
         amountSol: soldSol,
         pnlSol,
-        pnlPct: Number(pnlPct.toFixed(2)),
-        feesSol: jitoTip,
-        reason: exit.reason,
+        pnlPct: Number(netPct.toFixed(2)),
+        feesSol: totalFeesRounded,
+        reason: `${exit.reason} · Slip ${(sellCost.slippagePct * 100).toFixed(1)}% + 1% DEX`,
         kols: pos.kols,
       });
       updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
@@ -402,7 +513,21 @@ async function syncLivePositionPrices(): Promise<string[]> {
 
   getPortfolioState();
   if (events.length > 0) {
+    learningState = runSelfLearningCycle({
+      activeConfig: traderConfig,
+      trades: tradeHistory,
+      replaySamples,
+      trainingCyclesPrev: Math.max(0, learningState.trainingCycles - 1),
+      autoEvolveEnabled,
+      aiProviderUsed: learningState.aiProviderUsed,
+      evolutionLog,
+      rejected: rejectedTokens,
+      serverStartedAt,
+    });
     persistPaperLedger();
+    if (replaySamples.length >= 3) {
+      void executeSelfLearningTraining(true);
+    }
   }
   return events;
 }
@@ -427,6 +552,7 @@ async function syncLiveMarketData(force = false): Promise<void> {
 
       if (snapshot.tokens.length > 0) {
         trenchFeed = snapshot.tokens;
+        replaySamples = updateReplaySamples(replaySamples, snapshot.tokens, Date.now());
       }
 
       // Merge live pool swaps + Helius/PumpPortal webhook events + existing recent tape (never wipe on transient 429)
@@ -451,6 +577,11 @@ async function syncLiveMarketData(force = false): Promise<void> {
         heliusConfigured,
       };
       lastMarketSyncMs = Date.now();
+      learningState = {
+        ...learningState,
+        totalReplayTokens: replaySamples.length,
+        totalPricePoints: replaySamples.reduce((s, r) => s + r.priceSamples.length, 0),
+      };
     } finally {
       inFlightMarketSync = null;
     }
@@ -564,10 +695,15 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
   let outcome: SquadCycleReport['outcome'] = 'VETOED';
 
   if (verdict.approved) {
-    const slippage = candidate.marketCapUsd < 50_000 ? 0.08 : 0.05;
-    const execPrice = candidate.priceUsd * (1 + slippage);
-    const jitoTip = 0.0015;
-    const netInvested = Number((verdict.allocatedSol - jitoTip).toFixed(4));
+    const buyCost = computeRealisticExecutionCost({
+      solAmount: verdict.allocatedSol,
+      liquidityUsd: candidate.liquidityUsd,
+      side: 'BUY',
+      solPriceUsd: Number(process.env.SOL_PRICE_USD || 185),
+    });
+    const execPrice = candidate.priceUsd * buyCost.effectivePriceMult;
+    const netInvested = Number(Math.max(0.01, verdict.allocatedSol - buyCost.totalFeeSol).toFixed(4));
+    const buyFeeRounded = Number(buyCost.totalFeeSol.toFixed(4));
     activePositions.set(candidate.mint, {
       mint: candidate.mint,
       ticker: candidate.ticker,
@@ -578,6 +714,7 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
       currentMcUsd: candidate.marketCapUsd,
       investedSol: netInvested,
       remainingSol: netInvested,
+      liquidityUsd: candidate.liquidityUsd,
       pnlPct: 0,
       tp1Hit: false,
       botStopLossPct: verdict.botStopLossPct,
@@ -597,8 +734,8 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
       amountSol: netInvested,
       pnlSol: 0,
       pnlPct: 0,
-      feesSol: jitoTip,
-      reason: `SQUAD_${verdict.convictionTier} (${verdict.allocationPct}% · SL ${verdict.botStopLossPct}%)`,
+      feesSol: buyFeeRounded,
+      reason: `SQUAD_${verdict.convictionTier} (${verdict.allocationPct}% · Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${verdict.botStopLossPct}%)`,
       kols: candidate.kolSignals.map((k) => k.name),
     });
     outcome = 'PAPER_BUY';
@@ -712,6 +849,169 @@ function getPortfolioState() {
   };
 }
 
+function applyBoundedStrategyParams(params: StrategyParams): void {
+  traderConfig.maxTokenAgeMinutes = Math.min(15, Math.max(2, Math.round(params.maxTokenAgeMinutes)));
+  traderConfig.minScore = Math.min(90, Math.max(50, Math.round(params.minScore)));
+  traderConfig.minLiquidityUsd = Math.min(35000, Math.max(4000, Math.round(params.minLiquidityUsd)));
+  traderConfig.minBuySellRatio = Number(Math.min(3.0, Math.max(1.0, params.minBuySellRatio)).toFixed(2));
+  traderConfig.maxTop10Pct = Math.min(25, Math.max(12, Math.round(params.maxTop10Pct)));
+  traderConfig.minLiqMcRatioPct = Math.min(30, Math.max(8, Math.round(params.minLiqMcRatioPct)));
+  traderConfig.tp1Multiple = Number(Math.min(4.0, Math.max(1.4, params.tp1Multiple)).toFixed(2));
+  traderConfig.tp1SellPct = Math.min(85, Math.max(25, Math.round(params.tp1SellPct)));
+  traderConfig.tp2TargetMcUsd = Math.min(200_000, Math.max(30_000, Math.round(params.tp2TargetMcUsd)));
+  traderConfig.botSlMinPct = Math.min(-10, Math.max(-30, Math.round(params.botSlMinPct)));
+  traderConfig.botSlMaxPct = Math.min(traderConfig.botSlMinPct, Math.max(-45, Math.round(params.botSlMaxPct)));
+  traderConfig.timeStopMinutes = Math.min(18, Math.max(3, Math.round(params.timeStopMinutes)));
+}
+
+async function executeSelfLearningTraining(useAi = true): Promise<{
+  learningState: LearningState;
+  appliedStrategyName: string | null;
+}> {
+  if (inFlightTraining) {
+    return { learningState, appliedStrategyName: null };
+  }
+  inFlightTraining = true;
+
+  try {
+    let aiCandidate: ReturnType<typeof parseAiProposedStrategy> = null;
+    let aiProviderUsed = 'Moteur Quant Replay (Local)';
+
+    const closedSells = tradeHistory.filter((t) => t.action === 'SELL').slice(-15);
+    const freeLlmCfg = getFreeLlmConfig();
+    const freeLlmOnline = useAi ? await checkFreeLlmCached() : false;
+
+    if (useAi && freeLlmOnline) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9500);
+      try {
+        const recentLosses = closedSells
+          .filter((t) => t.pnlSol <= 0)
+          .slice(-5)
+          .map((t) => `${t.ticker} ($${Math.round(t.mcUsd)} MC, ${t.pnlSol.toFixed(4)} SOL, ${t.reason})`)
+          .join('; ');
+        const recentWins = closedSells
+          .filter((t) => t.pnlSol > 0)
+          .slice(-5)
+          .map((t) => `${t.ticker} ($${Math.round(t.mcUsd)} MC, +${t.pnlSol.toFixed(4)} SOL, ${t.reason})`)
+          .join('; ');
+        const sampleSummary = replaySamples
+          .slice(0, 12)
+          .map((s) => `${s.ticker}(liq $${Math.round(s.liquidityUsd)}, age ${s.ageMinutesAtDiscovery.toFixed(1)}m, peak $${Math.round(s.peakMcUsd)}, end $${Math.round(s.finalMcUsd)})`)
+          .join(', ');
+
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (freeLlmCfg.apiKey) headers.Authorization = `Bearer ${freeLlmCfg.apiKey}`;
+
+        const r = await fetch(`${freeLlmCfg.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify({
+            model: freeLlmCfg.model || 'auto',
+            temperature: 0.25,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'Tu es un chercheur quantitatif Solana. Propose UNE amélioration de stratégie bornée en JSON strict : ' +
+                  '{"strategyName":"nom court","hypothesis":"1-2 phrases en français expliquant le défaut identifié et le réglage proposé",' +
+                  '"maxTokenAgeMinutes":3-10,"minScore":60-85,"minLiquidityUsd":5000-25000,"minBuySellRatio":1.1-2.5,' +
+                  '"maxTop10Pct":14-24,"minLiqMcRatioPct":10-24,"tp1Multiple":1.6-2.5,"tp1SellPct":45-75,"tp2TargetMcUsd":40000-120000,' +
+                  '"botSlMinPct":-25 à -14,"botSlMaxPct":-42 à -26,"timeStopMinutes":4-12}.',
+              },
+              {
+                role: 'user',
+                content:
+                  `Config actuelle: ageMax=${traderConfig.maxTokenAgeMinutes}m, minScore=${traderConfig.minScore}, ` +
+                  `minLiq=$${traderConfig.minLiquidityUsd ?? 4000}, minBS=${traderConfig.minBuySellRatio ?? 1.0}, ` +
+                  `TP1=${traderConfig.tp1Multiple}x (${traderConfig.tp1SellPct}%), TP2=$${traderConfig.tp2TargetMcUsd}, ` +
+                  `SL=${traderConfig.botSlMinPct}%..${traderConfig.botSlMaxPct}%, TimeStop=${traderConfig.timeStopMinutes}m.\n` +
+                  `Pertes récentes: ${recentLosses || 'aucune pour le moment'}.\n` +
+                  `Gains récents: ${recentWins || 'aucun pour le moment'}.\n` +
+                  `Tokens observés (${replaySamples.length}): ${sampleSummary || 'collecte initiale'}.`,
+              },
+            ],
+          }),
+        });
+        if (r.ok) {
+          const d = (await r.json()) as {
+            model?: string;
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+          const content = d.choices?.[0]?.message?.content || '';
+          const parsed = parseAiProposedStrategy(content, traderConfig);
+          if (parsed) {
+            aiCandidate = parsed;
+            aiProviderUsed = `FreeLLMAPI (${d.model || freeLlmCfg.model || 'auto'})`;
+          }
+        }
+      } catch {
+        // Fallback safely to pure quant evolution
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    learningState = runSelfLearningCycle({
+      activeConfig: traderConfig,
+      trades: tradeHistory,
+      replaySamples,
+      trainingCyclesPrev: learningState.trainingCycles,
+      autoEvolveEnabled,
+      aiCandidate,
+      aiProviderUsed,
+      evolutionLog,
+      rejected: rejectedTokens,
+      serverStartedAt,
+    });
+
+    let appliedStrategyName: string | null = null;
+    const baseline = learningState.candidates.find((c) => c.strategyId === 'baseline');
+    const best = learningState.bestStrategy;
+
+    // Continuous Bounded Auto-Evolution: promote challenger only when beating baseline on >= 6 replayed trades
+    if (
+      autoEvolveEnabled &&
+      best &&
+      baseline &&
+      best.strategyId !== 'baseline' &&
+      best.tradesCount >= 6 &&
+      best.vsBaselineDeltaSol >= 0.015 &&
+      best.maxDrawdownPct <= baseline.maxDrawdownPct + 3
+    ) {
+      applyBoundedStrategyParams(best.params);
+      appliedStrategyName = best.name;
+      evolutionLog.unshift({
+        timestamp: new Date().toISOString(),
+        fromStrategy: baseline.name,
+        toStrategy: best.name,
+        deltaSol: best.vsBaselineDeltaSol,
+        tradesCount: best.tradesCount,
+      });
+      if (evolutionLog.length > 30) evolutionLog.pop();
+
+      learningState = runSelfLearningCycle({
+        activeConfig: traderConfig,
+        trades: tradeHistory,
+        replaySamples,
+        trainingCyclesPrev: learningState.trainingCycles - 1,
+        autoEvolveEnabled,
+        aiCandidate,
+        aiProviderUsed,
+        evolutionLog,
+        rejected: rejectedTokens,
+        serverStartedAt,
+      });
+    }
+
+    persistPaperLedger();
+    return { learningState, appliedStrategyName };
+  } finally {
+    inFlightTraining = false;
+  }
+}
+
 // ── Express API ───────────────────────────────────────────────────────────────
 
 const app = express();
@@ -762,6 +1062,7 @@ app.get('/api/state', async (_req: Request, res: Response) => {
     mlWeights,
     perfBaseline,
     narrativeAudits: narrativeAudits.slice(0, 20),
+    learningState,
     hardwareStatus: {
       orchestrator: 'Ubuntu Server 192.168.1.42 (24/7)',
       freeLlmReachable: freeLlmOnline,
@@ -900,10 +1201,15 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
     return;
   }
 
-  const slippage = token.marketCapUsd < 50_000 ? 0.08 : 0.05;
-  const execPrice = token.priceUsd * (1 + slippage);
-  const jitoTip = 0.0015;
-  const netInvested = Number((decision.allocatedSol - jitoTip).toFixed(4));
+  const buyCost = computeRealisticExecutionCost({
+    solAmount: decision.allocatedSol,
+    liquidityUsd: token.liquidityUsd,
+    side: 'BUY',
+    solPriceUsd: Number(process.env.SOL_PRICE_USD || 185),
+  });
+  const execPrice = token.priceUsd * buyCost.effectivePriceMult;
+  const netInvested = Number(Math.max(0.01, decision.allocatedSol - buyCost.totalFeeSol).toFixed(4));
+  const buyFeeRounded = Number(buyCost.totalFeeSol.toFixed(4));
 
   const pos: ActivePosition = {
     mint: token.mint,
@@ -915,6 +1221,7 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
     currentMcUsd: token.marketCapUsd,
     investedSol: netInvested,
     remainingSol: netInvested,
+    liquidityUsd: token.liquidityUsd,
     pnlPct: 0,
     tp1Hit: false,
     botStopLossPct: decision.botStopLossPct,
@@ -936,8 +1243,8 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
     amountSol: netInvested,
     pnlSol: 0,
     pnlPct: 0,
-    feesSol: jitoTip,
-    reason: `AGENT_BUY_${decision.convictionTier} (SL ${decision.botStopLossPct}%)`,
+    feesSol: buyFeeRounded,
+    reason: `AGENT_BUY_${decision.convictionTier} (Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${decision.botStopLossPct}%)`,
     kols: pos.kols,
   });
 
@@ -952,7 +1259,7 @@ app.post('/api/positions/sync-prices', async (_req: Request, res: Response) => {
   res.json({ status: 'ok', events, updatedAt: new Date().toISOString() });
 });
 
-// Manual sell (partial 50% or full 100%) at real current price
+// Manual sell (partial 50% or full 100%) at real current price + realistic exit friction
 app.post('/api/positions/:mint/sell', async (req: Request, res: Response) => {
   const mint = String(req.params.mint || '');
   const pos = activePositions.get(mint);
@@ -972,8 +1279,19 @@ app.post('/api/positions/:mint/sell', async (req: Request, res: Response) => {
 
   const ratio = Math.min(1, Math.max(0.1, Number((req.body as { ratio?: number })?.ratio ?? 1)));
   const soldSol = Number((pos.remainingSol * ratio).toFixed(4));
-  const jitoTip = 0.0015;
-  const pnlSol = Number(((soldSol * (pos.pnlPct / 100)) - jitoTip).toFixed(4));
+  const sellCost = computeRealisticExecutionCost({
+    solAmount: soldSol,
+    liquidityUsd: pos.liquidityUsd || 4500,
+    side: 'SELL',
+    solPriceUsd: Number(process.env.SOL_PRICE_USD || 185),
+  });
+  const realizedExitPrice = pos.currentPriceUsd * sellCost.effectivePriceMult;
+  const netPct =
+    pos.entryPriceUsd > 0
+      ? ((realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100
+      : pos.pnlPct;
+  const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
+  const totalFeesRounded = Number(sellCost.totalFeeSol.toFixed(4));
 
   tradeHistory.push({
     id: `manual-${Date.now()}`,
@@ -981,13 +1299,15 @@ app.post('/api/positions/:mint/sell', async (req: Request, res: Response) => {
     action: 'SELL',
     mint,
     ticker: pos.ticker,
-    priceUsd: pos.currentPriceUsd,
+    priceUsd: realizedExitPrice,
     mcUsd: pos.currentMcUsd,
     amountSol: soldSol,
     pnlSol,
-    pnlPct: pos.pnlPct,
-    feesSol: jitoTip,
-    reason: ratio >= 0.99 ? 'MANUAL_EXIT_100%' : `MANUAL_PARTIAL_${Math.round(ratio * 100)}%`,
+    pnlPct: Number(netPct.toFixed(2)),
+    feesSol: totalFeesRounded,
+    reason:
+      (ratio >= 0.99 ? 'MANUAL_EXIT_100%' : `MANUAL_PARTIAL_${Math.round(ratio * 100)}%`) +
+      ` · Slip ${(sellCost.slippagePct * 100).toFixed(1)}% + 1% DEX`,
     kols: pos.kols,
   });
   updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
@@ -1201,6 +1521,7 @@ app.post('/api/ledger/reset', (_req: Request, res: Response) => {
   squadCycles.length = 0;
   rejectedTokens.length = 0;
   narrativeAudits.length = 0;
+  evolutionLog.length = 0;
   evaluatedLiveMints.clear();
   equityHistory.length = 0;
   equityHistory.push({
@@ -1208,8 +1529,98 @@ app.post('/api/ledger/reset', (_req: Request, res: Response) => {
     balanceSol: traderConfig.initialCapitalSol,
     pnlPct: 0,
   });
+  learningState = runSelfLearningCycle({
+    activeConfig: traderConfig,
+    trades: tradeHistory,
+    replaySamples,
+    trainingCyclesPrev: 0,
+    autoEvolveEnabled,
+    evolutionLog,
+    rejected: rejectedTokens,
+    serverStartedAt,
+  });
   persistPaperLedger();
   res.json({ status: 'ok', balanceSol: traderConfig.initialCapitalSol });
+});
+
+app.get('/api/learning/report', (_req: Request, res: Response) => {
+  learningState = runSelfLearningCycle({
+    activeConfig: traderConfig,
+    trades: tradeHistory,
+    replaySamples,
+    trainingCyclesPrev: Math.max(0, learningState.trainingCycles - 1),
+    autoEvolveEnabled,
+    aiProviderUsed: learningState.aiProviderUsed,
+    evolutionLog,
+    rejected: rejectedTokens,
+    serverStartedAt,
+  });
+  res.json({
+    report: learningState.dailyReport,
+    markdown: learningState.dailyReport.markdownReport,
+  });
+});
+
+app.post('/api/learning/train', async (req: Request, res: Response) => {
+  const useAi = (req.body as { useAi?: boolean })?.useAi !== false;
+  const result = await executeSelfLearningTraining(useAi);
+  res.json({
+    status: 'ok',
+    learningState: result.learningState,
+    appliedStrategyName: result.appliedStrategyName,
+  });
+});
+
+app.post('/api/learning/apply', (req: Request, res: Response) => {
+  const strategyId = String((req.body as { strategyId?: string })?.strategyId || '').trim();
+  const candidate = learningState.candidates.find((c) => c.strategyId === strategyId);
+  if (!candidate) {
+    res.status(404).json({ error: 'Stratégie introuvable dans les derniers backtests.' });
+    return;
+  }
+  applyBoundedStrategyParams(candidate.params);
+  evolutionLog.unshift({
+    timestamp: new Date().toISOString(),
+    fromStrategy: 'Stratégie Active',
+    toStrategy: candidate.name,
+    deltaSol: candidate.vsBaselineDeltaSol,
+    tradesCount: candidate.tradesCount,
+  });
+  if (evolutionLog.length > 30) evolutionLog.pop();
+
+  learningState = runSelfLearningCycle({
+    activeConfig: traderConfig,
+    trades: tradeHistory,
+    replaySamples,
+    trainingCyclesPrev: Math.max(0, learningState.trainingCycles - 1),
+    autoEvolveEnabled,
+    aiProviderUsed: learningState.aiProviderUsed,
+    evolutionLog,
+    rejected: rejectedTokens,
+    serverStartedAt,
+  });
+  persistPaperLedger();
+  res.json({
+    status: 'ok',
+    appliedName: candidate.name,
+    config: traderConfig,
+    learningState,
+  });
+});
+
+app.post('/api/learning/auto-evolve', (req: Request, res: Response) => {
+  const enabled = (req.body as { enabled?: boolean })?.enabled;
+  autoEvolveEnabled = typeof enabled === 'boolean' ? enabled : !autoEvolveEnabled;
+  learningState = {
+    ...learningState,
+    autoEvolveEnabled,
+  };
+  persistPaperLedger();
+  res.json({
+    status: 'ok',
+    autoEvolveEnabled,
+    learningState,
+  });
 });
 
 app.post('/api/j7tracker', (req: Request, res: Response) => {
@@ -1608,12 +2019,21 @@ async function startServer() {
         const first = trenchFeed.find((t) => t.ageMinutes <= traderConfig.maxTokenAgeMinutes) || trenchFeed[0];
         if (first) await evaluateAndRecordSquadCycle(first);
       }
+      if (replaySamples.length >= 2) {
+        void executeSelfLearningTraining(true);
+      }
     });
 
-    // 3. Background live loop: sync open positions prices + refresh live market data every 24s
+    // 3. Fast 10s exit polling on open positions (minimizes dump slippage vs 24s)
+    setInterval(() => {
+      if (activePositions.size > 0) {
+        void syncLivePositionPrices();
+      }
+    }, 10_000);
+
+    // 4. Background live market scan & 5-Agent Squad Auto-Pilot every 24s
     setInterval(() => {
       void (async () => {
-        await syncLivePositionPrices();
         await syncLiveMarketData(false);
         if (squadAutopilot && !traderConfig.botPaused && trenchFeed.length > 0) {
           const fresh = trenchFeed.find(
@@ -1628,6 +2048,13 @@ async function startServer() {
         }
       })();
     }, 24_000);
+
+    // 5. Continuous Autonomous Self-Learning Replay & FreeLLMAPI hypothesis loop every 3 minutes
+    setInterval(() => {
+      if (replaySamples.length >= 2) {
+        void executeSelfLearningTraining(true);
+      }
+    }, 180_000);
   });
 }
 
