@@ -703,8 +703,8 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
   if (freeLlmOnline) {
     const freeResult = await queryFreeLlmNarrativeJudge(
       freeLlmCfg,
-      'You are a Solana ultra-early (<10m) memecoin quantitative Judge. Return strict JSON {"externalCatalyst":boolean,"shillPatternDetected":boolean,"narrativeStrength":0-45,"keywords":["..."],"summary":"1 short French sentence"}.',
-      `Live Solana token ${candidate.ticker} (age ${candidate.ageMinutes}m, MC $${candidate.marketCapUsd}, liq $${candidate.liquidityUsd}, buys/sells 5m ${candidate.buys5m}/${candidate.sells5m}, X link ${candidate.twitterPulse?.xUrl || 'none'}).`,
+      'You are a Solana ultra-early memecoin quantitative Judge for NEW/SOON/MIGRATED trenches. Return strict JSON {"externalCatalyst":boolean,"shillPatternDetected":boolean,"narrativeStrength":0-45,"keywords":["..."],"summary":"1 short French sentence"}. Do NOT penalize a missing X link when buy/sell flow and volume are organic; set narrativeStrength >= 20 for healthy organic momentum and shillPatternDetected:true only for clear bot spam/copycat scam.',
+      `Live Solana token ${candidate.ticker} (stage ${stageInfo.stage}, age ${candidate.ageMinutes}m, MC $${candidate.marketCapUsd}, liq $${candidate.liquidityUsd}, buys/sells 5m ${candidate.buys5m}/${candidate.sells5m}, X link ${candidate.twitterPulse?.xUrl || 'none'}).`,
       candidate.ticker,
       freeLlmTracker
     );
@@ -848,8 +848,8 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
     outcome = 'PAPER_BUY';
   } else {
     const scoutOk = verdict.steps.find((s) => s.agentId === 'scout')?.verdict === 'PASS';
-    if (scoutOk && candidate.rugChecked !== true) {
-      // Allow fast 45s retry when RugCheck is still indexing a fresh token
+    if (scoutOk && candidate.rugChecked !== true && candidate.ageMinutes <= 20) {
+      // Allow fast 45s retry only when RugCheck is still indexing a fresh (<20m) token
       evaluatedLiveMints.set(
         candidate.mint,
         Date.now() - (EVALUATED_MINT_TTL_MS - EVALUATED_RUG_RETRY_MS)

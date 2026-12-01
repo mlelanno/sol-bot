@@ -381,12 +381,17 @@ export function mapDexAndGeckoToTrenchToken(params: {
     (ga?.pool_created_at ? Date.parse(ga.pool_created_at) : nowMs - 60_000);
   const ageMinutes = Number(Math.max(0.2, (nowMs - createdMs) / 60_000).toFixed(1));
 
+  const dexId = pair?.dexId || gecko?.relationships?.dex?.data?.id || 'pumpfun';
+  const rawName = pair?.baseToken?.name || (ga?.name ? ga.name.split('/')[0].trim() : params.mint.slice(0, 6));
+  const rawTicker = pair?.baseToken?.symbol || rawName.slice(0, 10);
+  const dexLower = dexId.toLowerCase();
+  const isMigrated =
+    Boolean(params.migratedMints?.has(params.mint)) ||
+    (/pumpswap|raydium|meteora|orca/.test(dexLower) && !/pumpfun|pump\.fun/.test(dexLower));
+
   const priceUsd = Number(pair?.priceUsd || ga?.base_token_price_usd || 0);
   const mcUsd = Math.round(
     Number(pair?.marketCap || pair?.fdv || ga?.market_cap_usd || ga?.fdv_usd || 0)
-  );
-  const liqUsd = Math.round(
-    Number(pair?.liquidity?.usd || ga?.reserve_in_usd || 0)
   );
   const vol5mUsd = Math.round(
     Number(pair?.volume?.m5 || ga?.volume_usd?.m5 || 0)
@@ -405,6 +410,21 @@ export function mapDexAndGeckoToTrenchToken(params: {
   const sells5m = Number(pair?.txns?.m5?.sells ?? ga?.transactions?.m5?.sells ?? 0);
   const uniqueTraders5m = Number(ga?.transactions?.m5?.unique_traders ?? buys5m + sells5m);
 
+  // DexScreener frequently omits `liquidity.usd` on pre-migration Pump.fun bonding curves;
+  // derive conservative curve depth (~40% of MC, matching GeckoTerminal pumpfun reserve_in_usd)
+  // while keeping migrated pools strict ($0 stays $0 to catch real liquidity rugs).
+  const rawLiqUsd = Math.round(
+    Number(pair?.liquidity?.usd || ga?.reserve_in_usd || 0)
+  );
+  const isPumpBondingCurve =
+    !isMigrated && (/pumpfun|pump\.fun/.test(dexLower) || params.mint.endsWith('pump'));
+  const liqUsd =
+    rawLiqUsd > 0
+      ? rawLiqUsd
+      : isPumpBondingCurve && mcUsd >= 3500 && (buys5m + sells5m > 0 || vol5mUsd > 0)
+        ? Math.round(Math.min(18_000, Math.max(1_800, mcUsd * 0.4)))
+        : 0;
+
   const socials = pair?.info?.socials || [];
   const xSocial = socials.find(
     (s) =>
@@ -414,14 +434,6 @@ export function mapDexAndGeckoToTrenchToken(params: {
   );
   const hasOfficialX = Boolean(xSocial?.url);
   const boostsActive = Number(pair?.boosts?.active ?? 0);
-
-  const dexId = pair?.dexId || gecko?.relationships?.dex?.data?.id || 'pumpfun';
-  const rawName = pair?.baseToken?.name || (ga?.name ? ga.name.split('/')[0].trim() : params.mint.slice(0, 6));
-  const rawTicker = pair?.baseToken?.symbol || rawName.slice(0, 10);
-  const dexLower = dexId.toLowerCase();
-  const isMigrated =
-    Boolean(params.migratedMints?.has(params.mint)) ||
-    (/pumpswap|raydium|meteora|orca/.test(dexLower) && !/pumpfun|pump\.fun/.test(dexLower));
 
   const rug = params.rug;
   const top10HoldersPct = rug ? rug.top10HoldersPct : 100;
@@ -913,10 +925,19 @@ export async function fetchLiveMarketSnapshot(params: {
         activeFilters.enabledStages.migrated &&
         isMigrated &&
         mc >= activeFilters.migrated.minMarketCapUsd;
+      const isTrenchCap = mc <= 500_000;
       const scoreHint =
-        (inNewWindow ? 95 : inSoonWindow ? 80 : inMigratedWindow ? 70 : 15) +
+        (inNewWindow
+          ? 125
+          : inSoonWindow
+            ? 110
+            : inMigratedWindow
+              ? isTrenchCap
+                ? 95
+                : 30
+              : 15) +
         Math.min(35, Math.floor(vol / 1000)) +
-        (mc >= activeFilters.soon.minMarketCapUsd ? 15 : 0);
+        (mc >= activeFilters.soon.minMarketCapUsd && isTrenchCap ? 15 : 0);
       return { mint, scoreHint, ageMin, liq, mc };
     })
     .filter((x) => x.mc >= 1000)

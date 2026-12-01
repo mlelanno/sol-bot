@@ -288,4 +288,60 @@ test('fetchLiveTokenPrices switches from drained pinned pumpfun pool (<$1k liq) 
   }
 });
 
+test('mapDexAndGeckoToTrenchToken derives Pump.fun bonding curve depth when DexScreener omits liquidity, without masking migrated $0 rugs', () => {
+  const now = Date.now();
+  const newCurve = mapDexAndGeckoToTrenchToken({
+    mint: 'AlifeCurveMint1111111111111111111111111pump',
+    nowMs: now,
+    pair: {
+      dexId: 'pumpfun',
+      pairAddress: 'PumpCurvePool',
+      baseToken: { address: 'AlifeCurveMint1111111111111111111111111pump', name: 'ALIFE', symbol: 'ALIFE' },
+      priceUsd: '0.000005568',
+      marketCap: 5568,
+      volume: { m5: 3614 },
+      txns: { m5: { buys: 40, sells: 16 } },
+      pairCreatedAt: now - 42_000,
+    },
+    rug: {
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      top10HoldersPct: 19.1,
+      bundledWallets: 0,
+      risks: [],
+      fetchedAt: now,
+    },
+  });
+
+  assert.equal(newCurve.terminalStage, 'NEW');
+  assert.ok(newCurve.liquidityUsd >= 1800, `expected derived curve depth >= 1800, got ${newCurve.liquidityUsd}`);
+  assert.ok(newCurve.agentScore >= 60, `expected score >= 60, got ${newCurve.agentScore}`);
+
+  const migratedEmpty = mapDexAndGeckoToTrenchToken({
+    mint: 'DrainedMigMint111111111111111111111111pump',
+    nowMs: now,
+    pair: {
+      dexId: 'pumpswap',
+      pairAddress: 'DrainedPool',
+      baseToken: { address: 'DrainedMigMint111111111111111111111111pump', name: 'RUG', symbol: 'RUG' },
+      priceUsd: '0.000012',
+      marketCap: 12_000,
+      volume: { m5: 2500, h1: 45_000 },
+      txns: { m5: { buys: 5, sells: 12 } },
+      pairCreatedAt: now - 90 * 60_000,
+    },
+    rug: {
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      top10HoldersPct: 18,
+      bundledWallets: 0,
+      risks: [],
+      fetchedAt: now,
+    },
+  });
+
+  assert.equal(migratedEmpty.liquidityUsd, 0);
+});
+
+
 

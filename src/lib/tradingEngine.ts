@@ -1298,7 +1298,9 @@ export function evaluateFiveAgentSquad(
   steps: AgentStepReport[];
 } {
   const effectiveNarrativeScore = narrativeOverride
-    ? narrativeOverride.strength
+    ? narrativeOverride.shill
+      ? Math.min(12, narrativeOverride.strength)
+      : Math.max(narrativeOverride.strength, Math.round(token.narrativeScore * 0.85))
     : token.narrativeScore;
   const filters = cloneTerminalFilters(config.terminalFilters);
   const strictTerminal = filters.strictOnly !== false;

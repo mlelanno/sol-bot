@@ -670,4 +670,27 @@ test('RiskGuard enforces $2,500 MIGRATED liquidity floor when minLiquidityUsd <=
   assert.ok(strictGuard.reasons.some((r) => r.includes('Liquidity too thin') && r.includes('12')));
 });
 
+test('evaluateFiveAgentSquad preserves non-shill on-chain narrative floor while vetoing explicit shill=true overrides', () => {
+  const nonShillPass = evaluateFiveAgentSquad(
+    sampleToken,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false,
+    { provider: 'FreeLLMAPI', strength: 10, shill: false, summary: 'No X link provided' }
+  );
+  assert.equal(nonShillPass.approved, true);
+  assert.equal(nonShillPass.steps.find((s) => s.agentId === 'narrative')?.verdict, 'PASS');
+
+  const shillVeto = evaluateFiveAgentSquad(
+    sampleToken,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false,
+    { provider: 'FreeLLMAPI', strength: 30, shill: true, summary: 'Coordinated shill spam' }
+  );
+  assert.equal(shillVeto.approved, false);
+  assert.equal(shillVeto.steps.find((s) => s.agentId === 'narrative')?.verdict, 'VETO');
+});
+
+
 
