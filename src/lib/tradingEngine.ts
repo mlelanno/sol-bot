@@ -457,6 +457,7 @@ export interface ActivePosition {
   kols: string[];
   openedAt: number; // epoch ms
   exitPlan: string;
+  terminalStage?: TerminalStage;
 }
 
 export interface LivePriceQuote {
@@ -589,6 +590,7 @@ export interface TradeRecord {
   feesSol: number;
   reason: string;
   kols: string[];
+  terminalStage?: TerminalStage;
 }
 
 export interface WalletTradeSample {
@@ -795,9 +797,15 @@ export function evaluateRiskGuard(
   }
   const maxTop10 = config.maxTop10Pct ?? 25;
   const isBondingCurveStage = stageCheck.stage === 'NEW' || stageCheck.stage === 'SOON';
-  const minLiq = strictTerminal && isBondingCurveStage
-    ? Math.min(config.minLiquidityUsd ?? 4000, 1500)
-    : (config.minLiquidityUsd ?? 4000);
+  const configuredMinLiq = config.minLiquidityUsd ?? 4000;
+  const minLiq =
+    strictTerminal && configuredMinLiq <= 4000
+      ? isBondingCurveStage
+        ? Math.min(configuredMinLiq, 1500)
+        : stageCheck.stage === 'MIGRATED'
+          ? Math.min(configuredMinLiq, 2500)
+          : configuredMinLiq
+      : configuredMinLiq;
   const minBsRatio = config.minBuySellRatio ?? 1.0;
   const minLiqMcRatioPct = config.minLiqMcRatioPct ?? 8;
   const liqMcRatioPct = token.marketCapUsd > 0 ? (token.liquidityUsd / token.marketCapUsd) * 100 : 0;
@@ -1303,9 +1311,15 @@ export function evaluateFiveAgentSquad(
   const j7Count = token.kolSignals.filter((k) => k.fromJ7Tracker).length;
 
   const isBondingCurveStage = stageCheck.stage === 'NEW' || stageCheck.stage === 'SOON';
-  const minLiq = strictTerminal && isBondingCurveStage
-    ? Math.min(config.minLiquidityUsd ?? 4000, 1500)
-    : (config.minLiquidityUsd ?? 4000);
+  const configuredMinLiq = config.minLiquidityUsd ?? 4000;
+  const minLiq =
+    strictTerminal && configuredMinLiq <= 4000
+      ? isBondingCurveStage
+        ? Math.min(configuredMinLiq, 1500)
+        : stageCheck.stage === 'MIGRATED'
+          ? Math.min(configuredMinLiq, 2500)
+          : configuredMinLiq
+      : configuredMinLiq;
   const devOk =
     stageCheck.stage !== 'SOON' || (token.devHoldingPct ?? 0) <= filters.soon.maxDevHoldingPct;
   const snipersOk =

@@ -6,12 +6,14 @@ import {
   CheckCircle2,
   ClipboardCopy,
   Cpu,
+  Download,
   FileText,
   Play,
   ShieldAlert,
   Sparkles,
   Zap,
 } from 'lucide-react';
+import { downloadSessionExport } from '../lib/downloadSessionExport';
 import type { DashboardState, LearningState } from '../types';
 
 interface LearningLabViewProps {
@@ -32,6 +34,8 @@ export const LearningLabView: React.FC<LearningLabViewProps> = ({
   busyAction,
 }) => {
   const [copiedReport, setCopiedReport] = useState(false);
+  const [downloadingFormat, setDownloadingFormat] = useState<'md' | 'json' | null>(null);
+  const [downloadFeedback, setDownloadFeedback] = useState<string | null>(null);
   const isTraining = busyAction === 'learning-train';
   const isTogglingAuto = busyAction === 'learning-auto';
   const report = learningState.dailyReport;
@@ -44,6 +48,21 @@ export const LearningLabView: React.FC<LearningLabViewProps> = ({
       setTimeout(() => setCopiedReport(false), 2500);
     } catch {
       // Fallback: ignore restricted clipboard
+    }
+  }
+
+  async function handleDownloadExport(format: 'md' | 'json') {
+    if (downloadingFormat) return;
+    setDownloadingFormat(format);
+    setDownloadFeedback(null);
+    try {
+      const filename = await downloadSessionExport(format);
+      setDownloadFeedback(`Téléchargé : ${filename}`);
+      setTimeout(() => setDownloadFeedback(null), 4000);
+    } catch (err) {
+      setDownloadFeedback(err instanceof Error ? err.message : 'Erreur lors du téléchargement.');
+    } finally {
+      setDownloadingFormat(null);
     }
   }
 
@@ -289,32 +308,60 @@ export const LearningLabView: React.FC<LearningLabViewProps> = ({
               <FileText className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Rapport du Soir — Données de Marché Réelles, Exécution Simulée
+                  Rapport du Soir &amp; Export Complet 24h — Données de Marché Réelles, Exécution Simulée
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Copie ce bilan en 1 clic ce soir pour qu&apos;on ajuste ensemble tes filtres exacts.
+                  Télécharge le récapitulatif complet à la fin de tes 24h (tous les trades, stages New/Soon/Migrated, vetos, OOS et courbes) en 1 clic.
                 </p>
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => void handleCopyReport()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700 whitespace-nowrap"
-            >
-              {copiedReport ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  Rapport copié !
-                </>
-              ) : (
-                <>
-                  <ClipboardCopy className="w-3.5 h-3.5" />
-                  Copier le Rapport du Soir
-                </>
-              )}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={downloadingFormat !== null}
+                onClick={() => void handleDownloadExport('md')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white whitespace-nowrap transition-colors"
+              >
+                <Download className={`w-3.5 h-3.5 ${downloadingFormat === 'md' ? 'animate-pulse' : ''}`} />
+                {downloadingFormat === 'md' ? 'Export .md...' : 'Télécharger Récap 24h (.md)'}
+              </button>
+
+              <button
+                type="button"
+                disabled={downloadingFormat !== null}
+                onClick={() => void handleDownloadExport('json')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap transition-colors"
+              >
+                <Download className={`w-3.5 h-3.5 ${downloadingFormat === 'json' ? 'animate-pulse' : ''}`} />
+                {downloadingFormat === 'json' ? 'Export .json...' : 'Export Brut (.json)'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleCopyReport()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700 whitespace-nowrap"
+              >
+                {copiedReport ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    Rapport copié !
+                  </>
+                ) : (
+                  <>
+                    <ClipboardCopy className="w-3.5 h-3.5" />
+                    Copier le Rapport du Soir
+                  </>
+                )}
+              </button>
+            </div>
           </div>
+
+          {downloadFeedback && (
+            <div className="text-[11px] font-mono px-3 py-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 text-emerald-800 dark:text-emerald-200">
+              {downloadFeedback}
+            </div>
+          )}
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
             <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800">

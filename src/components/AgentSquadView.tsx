@@ -6,6 +6,7 @@ import {
   Copy,
   Cpu,
   Database,
+  Download,
   Flame,
   Layers,
   Play,
@@ -18,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { LiveCandleChart } from './LiveCandleChart';
+import { downloadSessionExport } from '../lib/downloadSessionExport';
 import type {
   ActivePosition,
   AgentStepReport,
@@ -234,6 +236,19 @@ export const AgentSquadView: React.FC<AgentSquadViewProps> = ({
   const [logFilter, setLogFilter] = useState<'all' | 'trades' | 'veto'>('all');
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [showAuditDetails, setShowAuditDetails] = useState<boolean>(false);
+  const [downloadingRecap, setDownloadingRecap] = useState<boolean>(false);
+
+  async function handleDownload24hRecap() {
+    if (downloadingRecap) return;
+    setDownloadingRecap(true);
+    try {
+      await downloadSessionExport('md');
+    } catch {
+      // Ignore transient export errors
+    } finally {
+      setDownloadingRecap(false);
+    }
+  }
 
   // Live 1s clock for the Night Desk session timer
   useEffect(() => {
@@ -499,6 +514,17 @@ export const AgentSquadView: React.FC<AgentSquadViewProps> = ({
               >
                 <Play className="w-3.5 h-3.5 shrink-0" />
                 {busyAction === 'squad-cycle' ? 'Analyse...' : 'Run Cycle'}
+              </button>
+
+              <button
+                type="button"
+                disabled={downloadingRecap}
+                onClick={() => void handleDownload24hRecap()}
+                title="Télécharger le récapitulatif complet de session (.md)"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                <Download className={`w-3.5 h-3.5 shrink-0 ${downloadingRecap ? 'animate-pulse' : ''}`} />
+                {downloadingRecap ? 'Export...' : 'Récap 24h (.md)'}
               </button>
             </div>
           </div>

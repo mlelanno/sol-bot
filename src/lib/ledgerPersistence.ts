@@ -48,6 +48,7 @@ export interface PersistedJ7WatchItem {
 export interface PaperLedgerSnapshot {
   version: 1;
   savedAt: string;
+  sessionStartedAt?: number;
   config: TraderConfig;
   squadAutopilot: boolean;
   activePositions: ActivePosition[];
@@ -91,27 +92,27 @@ export function sanitizeLoadedLedger(
     : [];
 
   const tradeHistory = Array.isArray(obj.tradeHistory)
-    ? (obj.tradeHistory as TradeRecord[]).filter(
-        (t) => t && typeof t.mint === 'string' && (t.action === 'BUY' || t.action === 'SELL')
-      )
+    ? (obj.tradeHistory as TradeRecord[])
+        .filter((t) => t && typeof t.mint === 'string' && (t.action === 'BUY' || t.action === 'SELL'))
+        .slice(-2000)
     : [];
 
   const equityHistory = Array.isArray(obj.equityHistory)
     ? (obj.equityHistory as PersistedEquityPoint[])
         .filter((pt) => pt && typeof pt.time === 'string' && Number.isFinite(Number(pt.balanceSol)))
-        .slice(-60)
+        .slice(-1440)
     : [];
 
   const squadCycles = Array.isArray(obj.squadCycles)
-    ? (obj.squadCycles as SquadCycleReport[]).slice(0, 25)
+    ? (obj.squadCycles as SquadCycleReport[]).slice(0, 250)
     : [];
 
   const rejectedTokens = Array.isArray(obj.rejectedTokens)
-    ? (obj.rejectedTokens as PersistedRejectedEntry[]).slice(0, 40)
+    ? (obj.rejectedTokens as PersistedRejectedEntry[]).slice(0, 500)
     : [];
 
   const narrativeAudits = Array.isArray(obj.narrativeAudits)
-    ? (obj.narrativeAudits as PersistedNarrativeAudit[]).slice(0, 30)
+    ? (obj.narrativeAudits as PersistedNarrativeAudit[]).slice(0, 60)
     : [];
 
   const j7Watchlist =
@@ -122,14 +123,14 @@ export function sanitizeLoadedLedger(
   const replaySamples = Array.isArray(obj.replaySamples)
     ? (obj.replaySamples as TokenReplaySample[])
         .filter((s) => s && typeof s.mint === 'string' && Array.isArray(s.priceSamples))
-        .slice(0, 160)
+        .slice(0, 400)
     : [];
 
   const autoEvolveEnabled =
     typeof obj.autoEvolveEnabled === 'boolean' ? obj.autoEvolveEnabled : true;
 
   const evolutionLog = Array.isArray(obj.evolutionLog)
-    ? (obj.evolutionLog as EvolutionEvent[]).slice(0, 30)
+    ? (obj.evolutionLog as EvolutionEvent[]).slice(0, 50)
     : [];
 
   const nowMs = Date.now();
@@ -144,7 +145,7 @@ export function sanitizeLoadedLedger(
             nowMs - Number(e.at) < 3_600_000
         )
         .map((e) => ({ mint: String(e.mint), at: Number(e.at) }))
-        .slice(0, 500)
+        .slice(0, 1500)
     : [];
 
   const learningState =
@@ -152,9 +153,17 @@ export function sanitizeLoadedLedger(
       ? (obj.learningState as LearningState)
       : null;
 
+  const sessionStartedAt =
+    typeof obj.sessionStartedAt === 'number' &&
+    Number.isFinite(obj.sessionStartedAt) &&
+    obj.sessionStartedAt > 0
+      ? obj.sessionStartedAt
+      : undefined;
+
   return {
     version: 1,
     savedAt: typeof obj.savedAt === 'string' ? obj.savedAt : new Date().toISOString(),
+    sessionStartedAt,
     config,
     squadAutopilot: typeof obj.squadAutopilot === 'boolean' ? obj.squadAutopilot : true,
     activePositions,

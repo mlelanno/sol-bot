@@ -10,6 +10,7 @@ import {
 } from './tradingEngine';
 import {
   buildDailyDebriefReport,
+  buildFullSessionExportMarkdown,
   computeMainnetReadiness,
   generateChallengerStrategies,
   parseAiProposedStrategy,
@@ -504,4 +505,186 @@ test('computeMainnetReadiness deducts totalBuyFeesSol from expectancy criterion'
   assert.equal(expCrit.passed, false);
   assert.equal(readiness.isViableForMainnet, false);
 });
+
+test('buildFullSessionExportMarkdown renders complete 24h sections, stage breakdown, positions, and all trades', () => {
+  const sessionStartedAt = Date.parse('2026-12-01T00:00:00.000Z');
+  const generatedAt = '2026-12-01T12:30:00.000Z';
+  const trades: TradeRecord[] = [
+    {
+      id: 'b1',
+      timestamp: '2026-12-01T01:00:00.000Z',
+      action: 'BUY',
+      mint: 'NewMint111',
+      ticker: 'NEW1',
+      priceUsd: 0.00001,
+      mcUsd: 5000,
+      amountSol: 0.12,
+      pnlSol: 0,
+      pnlPct: 0,
+      feesSol: 0.003,
+      reason: '[NEW] SQUAD_TIER_B',
+      kols: [],
+      terminalStage: 'NEW',
+    },
+    {
+      id: 's1',
+      timestamp: '2026-12-01T01:04:00.000Z',
+      action: 'SELL',
+      mint: 'NewMint111',
+      ticker: 'NEW1',
+      priceUsd: 0.00002,
+      mcUsd: 10000,
+      amountSol: 0.06,
+      pnlSol: 0.055,
+      pnlPct: 91.6,
+      feesSol: 0.002,
+      reason: 'TP1_PARTIAL',
+      kols: [],
+      terminalStage: 'NEW',
+    },
+    {
+      id: 'b2',
+      timestamp: '2026-12-01T03:00:00.000Z',
+      action: 'BUY',
+      mint: 'MigMint222',
+      ticker: 'MIG2',
+      priceUsd: 0.00003,
+      mcUsd: 15000,
+      amountSol: 0.2,
+      pnlSol: 0,
+      pnlPct: 0,
+      feesSol: 0.004,
+      reason: '[MIGRATED] SQUAD_TIER_S',
+      kols: ['Cented'],
+      terminalStage: 'MIGRATED',
+    },
+  ];
+  const positions: ActivePosition[] = [
+    {
+      mint: 'MigMint222',
+      ticker: 'MIG2',
+      name: 'Migrated Two',
+      entryPriceUsd: 0.00003,
+      currentPriceUsd: 0.000036,
+      entryMcUsd: 15000,
+      currentMcUsd: 18000,
+      investedSol: 0.2,
+      remainingSol: 0.2,
+      pnlPct: 20,
+      tp1Hit: false,
+      botStopLossPct: -22,
+      score: 78,
+      kols: ['Cented'],
+      openedAt: Date.parse('2026-12-01T03:00:00.000Z'),
+      exitPlan: 'TP1 2x -> TP2 $60k MC',
+      terminalStage: 'MIGRATED',
+    },
+  ];
+  const learningState = runSelfLearningCycle({
+    activeConfig: { ...DEFAULT_TRADER_CONFIG, initialCapitalSol: 5.0 },
+    trades,
+    replaySamples: [buildReplaySample()],
+    trainingCyclesPrev: 0,
+    autoEvolveEnabled: true,
+    rejected: [{ reason: 'Hors filtres Terminal (New/Soon/Migrated).' }],
+    serverStartedAt: sessionStartedAt,
+  });
+
+  const md = buildFullSessionExportMarkdown({
+    generatedAt,
+    sessionStartedAt,
+    config: { ...DEFAULT_TRADER_CONFIG, initialCapitalSol: 5.0 },
+    metrics: {
+      solBalance: 5.052,
+      availableSol: 4.852,
+      lockedSol: 0.2,
+      totalPnlSol: 0.052,
+      totalPnlPct: 1.04,
+      dailyPnlSol: 0.052,
+      dailyDrawdownPct: 1.04,
+      winratePct: 100,
+      profitFactor: 99,
+      maxDrawdownPct: 0.1,
+      activePositionsCount: 1,
+      closedTradesCount: 1,
+      dailyKillSwitchTriggered: false,
+    },
+    positions,
+    trades,
+    squadCycles: [],
+    rejectedTokens: [
+      {
+        timestamp: generatedAt,
+        mint: 'Rej111',
+        ticker: 'REJ',
+        score: 45,
+        mcUsd: 3000,
+        reason: 'Hors filtres Terminal (New/Soon/Migrated).',
+      },
+    ],
+    equityHistory: [
+      { time: '2026-12-01T00:00:00.000Z', balanceSol: 5.0, pnlPct: 0 },
+      { time: generatedAt, balanceSol: 5.092, pnlPct: 1.84 },
+    ],
+    learningState,
+    liveStatus: {
+      geckoTerminalOk: true,
+      dexScreenerOk: true,
+      rugCheckOk: true,
+      pumpPortalConnected: true,
+      heliusConfigured: false,
+      realTokensCount: 18,
+      realTradesCount: 42,
+    },
+    squadAutopilot: true,
+  });
+
+  assert.ok(md.includes('12h 30m'));
+  assert.ok(md.includes('5.0000 SOL'));
+  assert.ok(md.includes('+0.0400 SOL')); // unrealized 20% of 0.2 SOL
+  assert.ok(md.includes('| NEW | 1 | 1 | 1 | 0 | 100.0% | +0.0520 | 0.0050 |'));
+  assert.ok(md.includes('| MIGRATED | 1 | 0 |'));
+  assert.ok(md.includes('$MIG2'));
+  assert.ok(md.includes('`NewMint111`'));
+  assert.ok(md.includes('## 10. Évolutions Auto-IA & Recommandations'));
+});
+
+test('computeMainnetReadiness and buildDailyDebriefReport compute drawdown relative to custom initialCapitalSol', () => {
+  const trades: TradeRecord[] = Array.from({ length: 10 }, (_, idx) => ({
+    id: `loss-${idx}`,
+    timestamp: `2026-12-01T10:0${idx}:00Z`,
+    action: 'SELL',
+    mint: `Mint${idx}`,
+    ticker: `L${idx}`,
+    priceUsd: 0.00001,
+    mcUsd: 10_000,
+    amountSol: 0.2,
+    pnlSol: -0.05, // -0.50 SOL total = -25% on 2 SOL, -10% on 5 SOL
+    pnlPct: -25,
+    feesSol: 0.001,
+    reason: 'BOT_STOP_LOSS',
+    kols: [],
+  }));
+
+  const r5 = computeMainnetReadiness(trades, null, 0, 5.0);
+  const ddCrit5 = r5.readinessCriteria.find((c) => c.id === 'drawdown');
+  assert.ok(ddCrit5);
+  assert.equal(ddCrit5.actual, '-10.0%');
+  assert.equal(ddCrit5.passed, true);
+
+  const report5 = buildDailyDebriefReport({
+    trades,
+    replaySamplesCount: 10,
+    totalPricePoints: 20,
+    trainingCycles: 1,
+    initialCapitalSol: 5.0,
+    bracketInsights: [],
+    bestStrategy: null,
+    evolutionLog: [],
+    readinessVerdict: r5.readinessVerdict,
+  });
+  assert.equal(report5.maxDrawdownPct, 10);
+});
+
+
 

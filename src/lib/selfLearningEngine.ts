@@ -6,7 +6,10 @@ import {
   computeRealisticExecutionCost,
   evaluatePositionExits,
   type ActivePosition,
+  type PortfolioMetrics,
+  type SquadCycleReport,
   type TerminalFiltersConfig,
+  type TerminalStage,
   type TradeRecord,
   type TraderConfig,
   type TrenchToken,
@@ -195,7 +198,7 @@ export function updateReplaySamples(
   existing: TokenReplaySample[],
   liveTokens: TrenchToken[],
   nowMs: number,
-  maxTokens = 160,
+  maxTokens = 400,
   maxPointsPerToken = 60
 ): TokenReplaySample[] {
   const byMint = new Map<string, TokenReplaySample>();
@@ -362,7 +365,16 @@ export function simulateStrategyOnReplaySamples(
       if (tok.initialMcUsd < 8000) continue;
     }
 
-    if (tok.liquidityUsd < p.minLiquidityUsd) continue;
+    const isBondingCurveStage = stageRes.stage === 'NEW' || stageRes.stage === 'SOON';
+    const effectiveMinLiq =
+      strictTerminal && p.minLiquidityUsd <= 4000
+        ? isBondingCurveStage
+          ? Math.min(p.minLiquidityUsd, 1500)
+          : stageRes.stage === 'MIGRATED'
+            ? Math.min(p.minLiquidityUsd, 2500)
+            : p.minLiquidityUsd
+        : p.minLiquidityUsd;
+    if (tok.liquidityUsd < effectiveMinLiq) continue;
     if (tok.agentScore < p.minScore) continue;
 
     const liqMcRatioPct = tok.initialMcUsd > 0 ? (tok.liquidityUsd / tok.initialMcUsd) * 100 : 0;
@@ -739,7 +751,8 @@ export function computeBracketInsights(closedSells: TradeRecord[]): BracketInsig
 export function computeMainnetReadiness(
   closedSells: TradeRecord[],
   baselineReport: BacktestReport | null,
-  totalBuyFeesSol = 0
+  totalBuyFeesSol = 0,
+  initialCapitalSol = 2.0
 ): {
   readinessScore: number;
   isViableForMainnet: boolean;
@@ -751,7 +764,8 @@ export function computeMainnetReadiness(
   let grossProfit = 0;
   let grossLoss = 0;
   let netPnl = -Math.max(0, totalBuyFeesSol);
-  let equity = 2.0 - Math.max(0, totalBuyFeesSol);
+  const startCap = initialCapitalSol > 0 ? initialCapitalSol : 2.0;
+  let equity = startCap - Math.max(0, totalBuyFeesSol);
   let peak = Math.max(0.01, equity);
   let maxDd = 0;
 
@@ -887,6 +901,7 @@ export function buildDailyDebriefReport(params: {
   totalPricePoints: number;
   trainingCycles: number;
   serverStartedAt?: number;
+  initialCapitalSol?: number;
   bracketInsights: BracketInsight[];
   bestStrategy: BacktestReport | null;
   evolutionLog: EvolutionEvent[];
@@ -907,12 +922,18 @@ export function buildDailyDebriefReport(params: {
   const profitFactor =
     grossLoss > 0 ? Number((grossProfit / grossLoss).toFixed(2)) : grossProfit > 0 ? 99 : 0;
 
-  let equity = 2.0;
-  let peak = 2.0;
+  const startCap =
+    params.initialCapitalSol && params.initialCapitalSol > 0 ? params.initialCapitalSol : 2.0;
+  let equity = startCap;
+  let peak = startCap;
   let maxDd = 0;
-  for (const t of closedSells) {
-    equity += t.pnlSol;
-    if (equity > peak) peak = equity;
+  for (const t of params.trades) {
+    if (t.action === 'BUY') {
+      equity -= t.feesSol || 0;
+    } else if (t.action === 'SELL') {
+      equity += t.pnlSol || 0;
+      if (equity > peak) peak = equity;
+    }
     const dd = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
     if (dd > maxDd) maxDd = dd;
   }
@@ -1128,7 +1149,12 @@ export function runSelfLearningCycle(params: {
 
   const baselineReport = mergedReports.find((r) => r.strategyId === 'baseline') || mergedReports[0] || null;
   const bestStrategy = mergedReports[0] || null;
-  const readiness = computeMainnetReadiness(closedSells, baselineReport, totalBuyFeesSol);
+  const readiness = computeMainnetReadiness(
+    closedSells,
+    baselineReport,
+    totalBuyFeesSol,
+    params.activeConfig.initialCapitalSol
+  );
   const bracketInsights = computeBracketInsights(closedSells);
   const totalPricePoints = params.replaySamples.reduce((s, r) => s + r.priceSamples.length, 0);
   const evolutionLog = params.evolutionLog || [];
@@ -1154,6 +1180,7 @@ export function runSelfLearningCycle(params: {
     totalPricePoints,
     trainingCycles: nextCycles,
     serverStartedAt: params.serverStartedAt,
+    initialCapitalSol: params.activeConfig.initialCapitalSol,
     bracketInsights,
     bestStrategy,
     evolutionLog,
@@ -1182,4 +1209,252 @@ export function runSelfLearningCycle(params: {
     evolutionLog,
     dailyReport,
   };
+}
+
+export interface FullSessionExportInput {
+  generatedAt?: string;
+  sessionStartedAt: number;
+  config: TraderConfig;
+  metrics: PortfolioMetrics;
+  positions: ActivePosition[];
+  trades: TradeRecord[];
+  squadCycles: SquadCycleReport[];
+  rejectedTokens: Array<{
+    timestamp: string;
+    mint: string;
+    ticker: string;
+    score: number;
+    mcUsd: number;
+    reason: string;
+  }>;
+  equityHistory: Array<{ time: string; balanceSol: number; pnlPct: number }>;
+  learningState: LearningState;
+  liveStatus?: {
+    geckoTerminalOk: boolean;
+    dexScreenerOk: boolean;
+    rugCheckOk: boolean;
+    pumpPortalConnected: boolean;
+    heliusConfigured: boolean;
+    realTokensCount: number;
+    realTradesCount: number;
+  };
+  squadAutopilot?: boolean;
+}
+
+export function buildFullSessionExportMarkdown(input: FullSessionExportInput): string {
+  const generatedAt = input.generatedAt || new Date().toISOString();
+  const generatedMs = Date.parse(generatedAt) || Date.now();
+  const elapsedMs = Math.max(0, generatedMs - input.sessionStartedAt);
+  const totalMinutes = Math.floor(elapsedMs / 60_000);
+  const hrs = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+
+  const buys = input.trades.filter((t) => t.action === 'BUY');
+  const sells = input.trades.filter((t) => t.action === 'SELL');
+  const wins = sells.filter((t) => t.pnlSol > 0);
+  const losses = sells.filter((t) => t.pnlSol <= 0);
+  const totalBuyFees = buys.reduce((s, t) => s + (t.feesSol || 0), 0);
+  const totalSellFees = sells.reduce((s, t) => s + (t.feesSol || 0), 0);
+  const totalFeesPaid = totalBuyFees + totalSellFees;
+
+  const unrealizedSol = input.positions.reduce(
+    (s, p) => s + (p.remainingSol || 0) * ((p.pnlPct || 0) / 100),
+    0
+  );
+  const effectiveEquitySol = Number((input.metrics.solBalance + unrealizedSol).toFixed(4));
+  const tf = cloneTerminalFilters(input.config.terminalFilters);
+
+  // Build mint -> stage map from BUY trades and positions
+  const mintStageMap = new Map<string, TerminalStage | 'NON_CLASSE'>();
+  for (const p of input.positions) {
+    if (p.terminalStage) mintStageMap.set(p.mint, p.terminalStage);
+  }
+  for (const t of input.trades) {
+    if (t.terminalStage && !mintStageMap.has(t.mint)) {
+      mintStageMap.set(t.mint, t.terminalStage);
+    }
+  }
+
+  const resolveStage = (t: TradeRecord): TerminalStage | 'NON_CLASSE' => {
+    if (t.terminalStage) return t.terminalStage;
+    const fromMap = mintStageMap.get(t.mint);
+    if (fromMap) return fromMap;
+    const r = t.reason || '';
+    if (r.includes('[NEW]') || r.includes('NEW')) return 'NEW';
+    if (r.includes('[SOON]') || r.includes('SOON')) return 'SOON';
+    if (r.includes('[MIGRATED]') || r.includes('MIGRATED')) return 'MIGRATED';
+    return 'NON_CLASSE';
+  };
+
+  type StageBucket = {
+    buys: number;
+    sells: number;
+    wins: number;
+    losses: number;
+    pnlSol: number;
+    feesSol: number;
+  };
+  const stageBuckets = new Map<TerminalStage | 'NON_CLASSE', StageBucket>([
+    ['NEW', { buys: 0, sells: 0, wins: 0, losses: 0, pnlSol: 0, feesSol: 0 }],
+    ['SOON', { buys: 0, sells: 0, wins: 0, losses: 0, pnlSol: 0, feesSol: 0 }],
+    ['MIGRATED', { buys: 0, sells: 0, wins: 0, losses: 0, pnlSol: 0, feesSol: 0 }],
+    ['OUT_OF_SCOPE', { buys: 0, sells: 0, wins: 0, losses: 0, pnlSol: 0, feesSol: 0 }],
+    ['NON_CLASSE', { buys: 0, sells: 0, wins: 0, losses: 0, pnlSol: 0, feesSol: 0 }],
+  ]);
+
+  for (const t of input.trades) {
+    const st = resolveStage(t);
+    const b = stageBuckets.get(st)!;
+    b.feesSol += t.feesSol || 0;
+    if (t.action === 'BUY') {
+      b.buys += 1;
+      b.pnlSol -= t.feesSol || 0;
+    } else if (t.action === 'SELL') {
+      b.sells += 1;
+      b.pnlSol += t.pnlSol || 0;
+      if ((t.pnlSol || 0) > 0) b.wins += 1;
+      else b.losses += 1;
+    }
+  }
+
+  const eqVals = input.equityHistory.map((e) => e.balanceSol);
+  const eqMin = eqVals.length > 0 ? Math.min(...eqVals) : input.metrics.solBalance;
+  const eqMax = eqVals.length > 0 ? Math.max(...eqVals) : input.metrics.solBalance;
+
+  const vetoCounts = new Map<string, number>();
+  for (const r of input.rejectedTokens) {
+    const label = normalizeVetoLabel(r.reason || 'Veto');
+    vetoCounts.set(label, (vetoCounts.get(label) || 0) + 1);
+  }
+  const topVetos = Array.from(vetoCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 15);
+
+  const cycleBuys = input.squadCycles.filter((c) => c.outcome === 'PAPER_BUY').length;
+  const cycleVetos = input.squadCycles.filter((c) => c.outcome === 'VETOED').length;
+
+  const cleanCell = (val: string) => val.replace(/\|/g, '/').replace(/\r?\n/g, ' ').trim();
+
+  const lines: string[] = [
+    '# Récapitulatif Complet de Session 24h — TrenchDesk Autonomous Quant',
+    '',
+    '> **Mode d\'exécution** : Données de marché réelles (GeckoTerminal, DexScreener, RugCheck, PumpPortal WS), exécution simulée (Paper Trading avec slippage AMM + 1% DEX A/R + Jito tips).',
+    '',
+    '## 1. Métadonnées & État Système',
+    `- **Généré le (UTC)** : ${generatedAt}`,
+    `- **Début de session (UTC)** : ${new Date(input.sessionStartedAt).toISOString()}`,
+    `- **Durée totale mesurée** : ${hrs}h ${String(mins).padStart(2, '0')}m (${(elapsedMs / 3_600_000).toFixed(2)}h)`,
+    `- **Auto-Pilot Squad** : ${input.squadAutopilot === false ? 'OFF' : 'ON'} | **Bot Pause / Kill Switch** : ${input.config.botPaused ? 'PAUSÉ' : 'ACTIF'} | **Auto-Evolve IA** : ${input.learningState.autoEvolveEnabled ? 'ON' : 'OFF'}`,
+    `- **Verdict Gate Paper** : ${input.learningState.readinessVerdict}`,
+    ...(input.liveStatus
+      ? [
+          `- **Flux Live** : GeckoTerminal ${input.liveStatus.geckoTerminalOk ? 'OK' : 'KO'} | DexScreener ${input.liveStatus.dexScreenerOk ? 'OK' : 'KO'} | RugCheck ${input.liveStatus.rugCheckOk ? 'OK' : 'KO'} | PumpPortal WS ${input.liveStatus.pumpPortalConnected ? 'CONNECTÉ' : 'OFFLINE'} | Helius ${input.liveStatus.heliusConfigured ? 'CONFIGURÉ' : 'NON CONFIGURÉ'} (${input.liveStatus.realTokensCount} tokens actifs / ${input.liveStatus.realTradesCount} swaps)`,
+        ]
+      : []),
+    '',
+    '## 2. Bilan Financier Paper (SOL)',
+    `- **Capital Initial** : ${input.config.initialCapitalSol.toFixed(4)} SOL`,
+    `- **Solde Réalisé** : ${input.metrics.solBalance.toFixed(4)} SOL (${input.metrics.totalPnlSol >= 0 ? '+' : ''}${input.metrics.totalPnlSol.toFixed(4)} SOL · ${input.metrics.totalPnlPct >= 0 ? '+' : ''}${input.metrics.totalPnlPct.toFixed(2)}%)`,
+    `- **PnL Latent (Positions ouvertes)** : ${unrealizedSol >= 0 ? '+' : ''}${unrealizedSol.toFixed(4)} SOL`,
+    `- **Équité Effective Totale** : ${effectiveEquitySol.toFixed(4)} SOL`,
+    `- **Capital Verrouillé / Disponible** : ${input.metrics.lockedSol.toFixed(4)} SOL verrouillés · ${input.metrics.availableSol.toFixed(4)} SOL disponibles (Reserve Floor ${input.config.reserveFloorPct}%)`,
+    `- **Trades Exécutés** : ${buys.length} achats · ${sells.length} sorties (${wins.length} gains / ${losses.length} pertes · Winrate **${input.metrics.winratePct.toFixed(1)}%**)`,
+    `- **Profit Factor** : ${input.metrics.profitFactor} | **Max Drawdown Réalisé** : -${input.metrics.maxDrawdownPct.toFixed(2)}% | **Drawdown Jour** : ${input.metrics.dailyDrawdownPct.toFixed(2)}%`,
+    `- **Frais Simulés Totaux** : ${totalFeesPaid.toFixed(4)} SOL (Achat ${totalBuyFees.toFixed(4)} + Vente ${totalSellFees.toFixed(4)} SOL)`,
+    `- **Courbe d'Équité (${input.equityHistory.length} points)** : Min ${eqMin.toFixed(4)} SOL · Max ${eqMax.toFixed(4)} SOL · Actuel ${effectiveEquitySol.toFixed(4)} SOL`,
+    '',
+    '## 3. Performance par Stage Terminal (New / Soon / Migrated)',
+    '| Stage | Achats | Sorties | Gains | Pertes | Winrate | PnL Net (SOL) | Frais (SOL) |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    ...(['NEW', 'SOON', 'MIGRATED', 'NON_CLASSE'] as const).map((st) => {
+      const b = stageBuckets.get(st)!;
+      const wr = b.sells > 0 ? ((b.wins / b.sells) * 100).toFixed(1) : '0.0';
+      return `| ${st} | ${b.buys} | ${b.sells} | ${b.wins} | ${b.losses} | ${wr}% | ${b.pnlSol >= 0 ? '+' : ''}${b.pnlSol.toFixed(4)} | ${b.feesSol.toFixed(4)} |`;
+    }),
+    '',
+    '## 4. Paramètres Terminal & Risk Guard Actifs',
+    `- **Mode Terminal Strict** : ${tf.strictOnly ? 'ACTIVÉ (New / Soon / Migrated uniquement)' : 'DÉSACTIVÉ'} | **Mayhem Mode** : ${tf.hideMayhemMode ? 'Masqué (Hide)' : 'Visible'}`,
+    `- **New Pairs** (${tf.enabledStages.newPairs ? 'ON' : 'OFF'}) : Âge <= ${tf.newPairs.maxAgeMinutes}m · Vol >= $${tf.newPairs.minVolumeUsd.toLocaleString()} · MC >= $${tf.newPairs.minMarketCapUsd.toLocaleString()}`,
+    `- **Soon** (${tf.enabledStages.soon ? 'ON' : 'OFF'}) : Âge <= ${tf.soon.maxAgeMinutes}m · Dev <= ${tf.soon.maxDevHoldingPct}% · Snipers <= ${tf.soon.maxSnipersHoldingPct}% · Bundles <= ${tf.soon.maxBundlesHoldingPct}% · Vol >= $${tf.soon.minVolumeUsd.toLocaleString()} · MC >= $${tf.soon.minMarketCapUsd.toLocaleString()}`,
+    `- **Migrated** (${tf.enabledStages.migrated ? 'ON' : 'OFF'}) : Pools DEX migrés (pas de limite d'âge) · MC >= $${tf.migrated.minMarketCapUsd.toLocaleString()} · Total Fees >= ${tf.migrated.minTotalFeesSol} SOL`,
+    `- **Risk & Sorties** : Score >= ${input.config.minScore} · Max Pos ${input.config.maxOpenPositions} · Max Size ${input.config.maxPositionPct}% · TP1 ${input.config.tp1Multiple}x (${input.config.tp1SellPct}%) · TP2 $${input.config.tp2TargetMcUsd.toLocaleString()} MC · SL [${input.config.botSlMinPct}%, ${input.config.botSlMaxPct}%] · TimeStop ${input.config.timeStopMinutes}m · Kill Switch ${input.config.dailyKillSwitchPct}%`,
+    '',
+    `## 5. Positions Encore Ouvertes (${input.positions.length})`,
+  ];
+
+  if (input.positions.length === 0) {
+    lines.push('- Aucune position ouverte au moment de l\'export.');
+  } else {
+    lines.push(
+      '| Ticker | Stage | Mint | MC Entrée | MC Actuelle | Restant (SOL) | PnL % | Bot SL % | TP1 | Plan |',
+      '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |'
+    );
+    for (const p of input.positions) {
+      lines.push(
+        `| $${cleanCell(p.ticker)} | ${p.terminalStage || 'N/A'} | \`${p.mint}\` | $${Math.round(p.entryMcUsd).toLocaleString()} | $${Math.round(p.currentMcUsd).toLocaleString()} | ${p.remainingSol.toFixed(4)} | ${p.pnlPct >= 0 ? '+' : ''}${p.pnlPct.toFixed(2)}% | ${p.botStopLossPct}% | ${p.tp1Hit ? 'OUI' : 'NON'} | ${cleanCell(p.exitPlan)} |`
+      );
+    }
+  }
+
+  lines.push('', `## 6. Historique Complet des Trades (${input.trades.length} opérations)`);
+  if (input.trades.length === 0) {
+    lines.push('- Aucun trade exécuté pendant cette session.');
+  } else {
+    lines.push(
+      '| # | Date / Heure (UTC) | Action | Stage | Ticker | Mint | MC | Montant SOL | PnL Net SOL | PnL % | Frais SOL | Raison |',
+      '| ---: | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |'
+    );
+    input.trades.forEach((t, idx) => {
+      const st = resolveStage(t);
+      const pnlCol =
+        t.action === 'BUY'
+          ? '0.0000'
+          : `${t.pnlSol >= 0 ? '+' : ''}${t.pnlSol.toFixed(4)}`;
+      lines.push(
+        `| ${idx + 1} | ${t.timestamp.replace('T', ' ').slice(0, 19)} | ${t.action} | ${st} | $${cleanCell(t.ticker)} | \`${t.mint}\` | $${Math.round(t.mcUsd).toLocaleString()} | ${t.amountSol.toFixed(4)} | ${pnlCol} | ${t.pnlPct >= 0 ? '+' : ''}${t.pnlPct.toFixed(2)}% | ${(t.feesSol || 0).toFixed(4)} | ${cleanCell(t.reason)} |`
+      );
+    });
+  }
+
+  lines.push(
+    '',
+    `## 7. Cycles 5-Agents & Motifs de Rejet (${input.squadCycles.length} cycles récents · ${input.rejectedTokens.length} rejets enregistrés)`,
+    `- **Cycles récents** : ${cycleBuys} PAPER_BUY · ${cycleVetos} VETOED`,
+    ...(topVetos.length > 0
+      ? topVetos.map(([reason, count]) => `- **${count}x** — ${reason}`)
+      : ['- Aucun veto enregistré pour le moment.']),
+    '',
+    '## 8. Diagnostic par Tranche de Market Cap',
+    ...input.learningState.bracketInsights.map(
+      (b) => `- **${b.bracket}** : ${b.tradesCount} trades · WR ${b.winratePct.toFixed(1)}% · PnL ${b.netPnlSol >= 0 ? '+' : ''}${b.netPnlSol.toFixed(4)} SOL (${b.verdict})`
+    ),
+    '',
+    `## 9. Lab Auto-IA & Validation OOS 60/40 (${input.learningState.totalReplayTokens} coins observés · ${input.learningState.totalPricePoints} points prix · ${input.learningState.trainingCycles} cycles)`,
+    `- **Mode Validation** : ${input.learningState.validationMode} (${input.learningState.trainTokensCount} Train / ${input.learningState.oosTokensCount} OOS)`,
+    `- **Hypothèse Active** : ${input.learningState.aiHypothesisSummary}`,
+    '',
+    '| Critère Gate Mainnet | Actuel | Cible | Statut |',
+    '| --- | --- | --- | --- |',
+    ...input.learningState.readinessCriteria.map(
+      (c) => `| ${cleanCell(c.label)} | ${cleanCell(c.actual)} | ${cleanCell(c.target)} | ${c.passed ? 'PASS' : 'EN ATTENTE'} |`
+    ),
+    '',
+    '| Stratégie | Source | Train (T / SOL) | OOS Trades | OOS WR | OOS Net PnL | OOS PF | OOS Max DD | OOS Delta |',
+    '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    ...input.learningState.candidates.map(
+      (c) =>
+        `| ${cleanCell(c.name)} | ${c.source} | ${c.trainTradesCount}T / ${c.trainNetPnlSol >= 0 ? '+' : ''}${c.trainNetPnlSol.toFixed(4)} | ${c.oosTradesCount} | ${c.oosWinratePct.toFixed(1)}% | ${c.oosNetPnlSol >= 0 ? '+' : ''}${c.oosNetPnlSol.toFixed(4)} | ${c.oosProfitFactor} | -${c.oosMaxDrawdownPct.toFixed(1)}% | ${c.oosVsBaselineDeltaSol >= 0 ? '+' : ''}${c.oosVsBaselineDeltaSol.toFixed(4)} |`
+    ),
+    '',
+    '## 10. Évolutions Auto-IA & Recommandations',
+    ...(input.learningState.evolutionLog.length > 0
+      ? input.learningState.evolutionLog.map(
+          (e) => `- [${e.timestamp}] ${e.fromStrategy} -> ${e.toStrategy} (+${e.deltaSol.toFixed(4)} SOL OOS sur ${e.tradesCount} trades)`
+        )
+      : ['- Aucune promotion auto déclenchée sur cette session.']),
+    ...input.learningState.dailyReport.recommendedTweaks.map((tip) => `- **Recommandation** : ${tip}`),
+    ''
+  );
+
+  return lines.join('\n');
 }

@@ -631,3 +631,43 @@ test('Terminal filters strictly classify and enforce New Pairs, Soon, Migrated, 
   assert.equal(mayhemRes.matched, false);
 });
 
+test('RiskGuard enforces $2,500 MIGRATED liquidity floor when minLiquidityUsd <= 4000 and honors strict >4000 overrides', () => {
+  const migBase: TrenchToken = {
+    ...sampleToken,
+    mint: 'MigLiqFloorMint111111111111111111111111pump',
+    dexId: 'pumpswap',
+    isMigrated: true,
+    ageMinutes: 140,
+    marketCapUsd: 12_000,
+    liquidityUsd: 2_800,
+    totalFeesSol: 3.1,
+  };
+
+  const okMig = evaluateRiskGuard(
+    migBase,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(okMig.approved, true);
+
+  const lowLiqMig = evaluateRiskGuard(
+    { ...migBase, liquidityUsd: 2_000 },
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(lowLiqMig.approved, false);
+  assert.ok(lowLiqMig.reasons.some((r) => r.includes('Liquidity')));
+
+  const strictGuard = evaluateRiskGuard(
+    { ...sampleToken, ageMinutes: 12, liquidityUsd: 5_000, marketCapUsd: 20_000, isMigrated: false },
+    { ...DEFAULT_TRADER_CONFIG, minLiquidityUsd: 12_000 },
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(strictGuard.approved, false);
+  assert.ok(strictGuard.reasons.some((r) => r.includes('Liquidity too thin') && r.includes('12')));
+});
+
+

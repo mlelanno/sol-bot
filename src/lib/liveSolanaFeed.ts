@@ -1,5 +1,6 @@
 import {
   classifyTerminalToken,
+  cloneTerminalFilters,
   type KolSignal,
   type TerminalFiltersConfig,
   type TrenchToken,
@@ -310,29 +311,42 @@ export function computeRealNarrativeAndScore(params: {
   freezeAuth: boolean;
   kolCount: number;
   ageMinutes: number;
+  isMigrated?: boolean;
 }): { narrativeScore: number; agentScore: number } {
   let nar = 8;
   if (params.hasOfficialX) nar += 14;
   if (params.boostsActive > 0) nar += Math.min(8, 3 + Math.floor(params.boostsActive / 10));
   if (params.buys5m >= 40 && params.buys5m > params.sells5m) nar += 11;
-  else if (params.buys5m >= 15 && params.buys5m >= params.sells5m * 0.9) nar += 7;
-  else if (params.buys5m >= 6) nar += 3;
-  if (params.vol5mUsd >= 15000) nar += 5;
-  else if (params.vol5mUsd >= 5000) nar += 3;
-  if (params.sells5m > params.buys5m * 1.45 && params.sells5m >= 10) nar -= 8;
+  else if (params.buys5m >= 15 && params.buys5m >= params.sells5m * 0.9) nar += 8;
+  else if (params.buys5m >= 10 && params.buys5m >= params.sells5m) nar += 7;
+  else if (params.buys5m >= 6) nar += 4;
+
+  if (params.vol5mUsd >= 15000) nar += 6;
+  else if (params.vol5mUsd >= 4000) nar += 4;
+  else if (params.vol5mUsd >= 2500) nar += 3;
+
+  if (params.buys5m >= 10 && params.buys5m >= params.sells5m * 1.25 && params.vol5mUsd >= 2500) {
+    nar += 2;
+  }
+  if (params.sells5m > params.buys5m * 1.45 && params.sells5m >= 8) nar -= 8;
 
   const narrativeScore = Math.max(0, Math.min(45, Math.round(nar)));
 
   let score = narrativeScore;
-  if (params.mcUsd >= 12000 && params.mcUsd <= 120000) score += 16;
-  else if (params.mcUsd >= 8000) score += 10;
+  if (params.mcUsd >= 12000 && params.mcUsd <= 250000) score += 16;
+  else if (params.mcUsd >= 8000) score += 14;
+  else if (params.mcUsd >= 4000) score += 12;
 
-  if (params.liqUsd >= 12000) score += 14;
-  else if (params.liqUsd >= 5000) score += 9;
-  else if (params.liqUsd >= 2500) score += 4;
+  if (params.liqUsd >= 12000) score += 16;
+  else if (params.liqUsd >= 5000) score += 12;
+  else if (params.liqUsd >= 1500) score += 8;
 
-  if (params.ageMinutes <= 10) score += 10;
-  else if (params.ageMinutes <= 30) score += 5;
+  if (params.ageMinutes <= 10) score += 12;
+  else if (params.ageMinutes <= 45) score += 10;
+  else if (params.isMigrated) score += 8;
+
+  if (params.buys5m >= 12 && params.buys5m >= params.sells5m * 1.2) score += 8;
+  else if (params.buys5m >= 8 && params.buys5m >= params.sells5m) score += 4;
 
   if (params.kolCount >= 2) score += 15;
   else if (params.kolCount === 1) score += 9;
@@ -436,6 +450,7 @@ export function mapDexAndGeckoToTrenchToken(params: {
     freezeAuth: freezeAuthorityActive,
     kolCount: kolSignals.length,
     ageMinutes,
+    isMigrated,
   });
 
   const xSummaryParts: string[] = [];
@@ -612,9 +627,9 @@ export async function fetchLiveTokenPrices(
 
     const preferredPool = preferredPoolsByMint?.get(mint);
     const existing = out.get(mint);
-    const isPreferred = Boolean(preferredPool && pairAddress === preferredPool && liquidityUsd >= 300);
+    const isPreferred = Boolean(preferredPool && pairAddress === preferredPool && liquidityUsd >= 1000);
     const existingIsPreferred = Boolean(
-      preferredPool && existing?.pairAddress === preferredPool && existing.liquidityUsd >= 300
+      preferredPool && existing?.pairAddress === preferredPool && existing.liquidityUsd >= 1000
     );
 
     if (
@@ -700,6 +715,9 @@ export async function fetchSingleLiveToken(
   return mapped.priceUsd > 0 ? mapped : null;
 }
 
+let geckoPollIndex = 0;
+let geckoBackoffUntil = 0;
+
 export async function fetchLiveMarketSnapshot(params: {
   walletDirectory: Map<string, { address: string; name: string }>;
   tier1Addresses: Set<string>;
@@ -711,33 +729,37 @@ export async function fetchLiveMarketSnapshot(params: {
   status: Omit<LiveSourceStatus, 'pumpPortalConnected' | 'heliusConfigured'>;
 }> {
   const now = Date.now();
-  const useCachedPools = Boolean(geckoPoolsCache && now - geckoPoolsCache.fetchedAt < 35_000);
+  const activeFilters = cloneTerminalFilters(params.terminalFilters);
+  const useCachedPools = Boolean(geckoPoolsCache && now - geckoPoolsCache.fetchedAt < 60_000);
+  const inGeckoCooldown = now < geckoBackoffUntil;
 
-  const [gtNew1, gtNew2, gtPumpSwap, gtTrending, dsProfiles, dsBoosts] = await Promise.all([
-    useCachedPools
-      ? Promise.resolve(null)
-      : fetchJsonWithTimeout<{ data?: GeckoPoolRaw[] }>(
-          'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1',
-          5500
-        ),
-    useCachedPools
-      ? Promise.resolve(null)
-      : fetchJsonWithTimeout<{ data?: GeckoPoolRaw[] }>(
-          'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=2',
-          5500
-        ),
-    useCachedPools
-      ? Promise.resolve(null)
-      : fetchJsonWithTimeout<{ data?: GeckoPoolRaw[] }>(
-          'https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=1',
-          5500
-        ),
-    useCachedPools
-      ? Promise.resolve(null)
-      : fetchJsonWithTimeout<{ data?: GeckoPoolRaw[] }>(
-          'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1',
-          5500
-        ),
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  let didFetchGeckoThisCycle = false;
+  const fetchGeckoPoolsStaggered = async (): Promise<GeckoPoolRaw[]> => {
+    if (useCachedPools || inGeckoCooldown) return [];
+    didFetchGeckoThisCycle = true;
+    const gtNew1 = await fetchJsonWithTimeout<{ data?: GeckoPoolRaw[] }>(
+      'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1',
+      5500
+    );
+    await sleep(1250);
+    const secondaryUrl =
+      geckoPollIndex % 2 === 0
+        ? 'https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=1'
+        : 'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1';
+    geckoPollIndex += 1;
+    const gtSecondary = await fetchJsonWithTimeout<{ data?: GeckoPoolRaw[] }>(secondaryUrl, 5500);
+    const combined = [...(gtNew1?.data || []), ...(gtSecondary?.data || [])];
+    if (combined.length === 0) {
+      geckoBackoffUntil = Date.now() + 90_000;
+    } else {
+      geckoBackoffUntil = 0;
+    }
+    return combined;
+  };
+
+  const [freshPools, dsProfiles, dsBoosts] = await Promise.all([
+    fetchGeckoPoolsStaggered(),
     fetchJsonWithTimeout<Array<{ chainId?: string; tokenAddress?: string }>>(
       'https://api.dexscreener.com/token-profiles/latest/v1',
       5000
@@ -748,16 +770,19 @@ export async function fetchLiveMarketSnapshot(params: {
     ),
   ]);
 
-  const freshPools = [
-    ...(gtNew1?.data || []),
-    ...(gtNew2?.data || []),
-    ...(gtPumpSwap?.data || []),
-    ...(gtTrending?.data || []),
-  ];
   if (freshPools.length > 0) {
-    geckoPoolsCache = { fetchedAt: now, pools: freshPools };
+    const mergedById = new Map<string, GeckoPoolRaw>();
+    for (const p of freshPools) {
+      if (p?.id) mergedById.set(p.id, p);
+    }
+    for (const prev of geckoPoolsCache?.pools || []) {
+      if (prev?.id && !mergedById.has(prev.id) && mergedById.size < 60) {
+        mergedById.set(prev.id, prev);
+      }
+    }
+    geckoPoolsCache = { fetchedAt: now, pools: Array.from(mergedById.values()) };
   }
-  const activePools = freshPools.length > 0 ? freshPools : geckoPoolsCache?.pools || [];
+  const activePools = geckoPoolsCache?.pools || [];
 
   const geckoOk = activePools.length > 0;
   const geckoByMint = new Map<string, GeckoPoolRaw>();
@@ -872,22 +897,43 @@ export async function fetchLiveMarketSnapshot(params: {
       const isMigrated =
         migratedSet.has(mint) ||
         (/pumpswap|raydium|meteora|orca/.test(dexLower) && !/pumpfun|pump\.fun/.test(dexLower));
-      const inNewWindow = !isMigrated && ageMin <= 1 && vol >= 2500 && mc >= 4000;
-      const inSoonWindow = !isMigrated && ageMin <= 45 && vol >= 4000 && mc >= 4700;
-      const inMigratedWindow = isMigrated && mc >= 8000;
+      const inNewWindow =
+        activeFilters.enabledStages.newPairs &&
+        !isMigrated &&
+        ageMin <= activeFilters.newPairs.maxAgeMinutes &&
+        vol >= activeFilters.newPairs.minVolumeUsd &&
+        mc >= activeFilters.newPairs.minMarketCapUsd;
+      const inSoonWindow =
+        activeFilters.enabledStages.soon &&
+        !isMigrated &&
+        ageMin <= activeFilters.soon.maxAgeMinutes &&
+        vol >= activeFilters.soon.minVolumeUsd &&
+        mc >= activeFilters.soon.minMarketCapUsd;
+      const inMigratedWindow =
+        activeFilters.enabledStages.migrated &&
+        isMigrated &&
+        mc >= activeFilters.migrated.minMarketCapUsd;
       const scoreHint =
         (inNewWindow ? 95 : inSoonWindow ? 80 : inMigratedWindow ? 70 : 15) +
         Math.min(35, Math.floor(vol / 1000)) +
-        (mc >= 4700 ? 15 : 0);
+        (mc >= activeFilters.soon.minMarketCapUsd ? 15 : 0);
       return { mint, scoreHint, ageMin, liq, mc };
     })
     .filter((x) => x.mc >= 1000)
     .sort((a, b) => b.scoreHint - a.scoreHint)
     .slice(0, 20);
 
-  // RugCheck enrichment (top 12 candidates in parallel)
-  const rugTargetMints = rankedForEnrich.slice(0, 12).map((x) => x.mint);
-  const rugResults = await Promise.all(rugTargetMints.map((m) => fetchRugCheckReport(m)));
+  // RugCheck enrichment (top 16 candidates in 2 staggered batches of 8)
+  const rugTargetMints = rankedForEnrich.slice(0, 16).map((x) => x.mint);
+  const rugBatch1 = await Promise.all(rugTargetMints.slice(0, 8).map((m) => fetchRugCheckReport(m)));
+  const rugBatch2 =
+    rugTargetMints.length > 8
+      ? await (async () => {
+          await sleep(120);
+          return Promise.all(rugTargetMints.slice(8, 16).map((m) => fetchRugCheckReport(m)));
+        })()
+      : [];
+  const rugResults = [...rugBatch1, ...rugBatch2];
   const rugByMint = new Map<string, RugCheckSummary | null>();
   let rugOk = false;
   rugTargetMints.forEach((m, idx) => {
@@ -896,10 +942,15 @@ export async function fetchLiveMarketSnapshot(params: {
     rugByMint.set(m, r);
   });
 
-  // Live on-chain swap tape from top 2 active GeckoTerminal pools (cached 35s to avoid 429 rate limits)
+  // Live on-chain swap tape from top active GeckoTerminal pool (cached 60s to avoid 429 rate limits)
   const liveTrades: WalletTradeEvent[] = [];
-  if (geckoTradesCache && Date.now() - geckoTradesCache.fetchedAt < 35_000 && geckoTradesCache.trades.length > 0) {
-    liveTrades.push(...geckoTradesCache.trades);
+  if (
+    (geckoTradesCache && Date.now() - geckoTradesCache.fetchedAt < 60_000 && geckoTradesCache.trades.length > 0) ||
+    Date.now() < geckoBackoffUntil
+  ) {
+    if (geckoTradesCache?.trades?.length) {
+      liveTrades.push(...geckoTradesCache.trades);
+    }
   } else {
     const poolsForTrades = rankedForEnrich
       .map((x) => ({
@@ -911,8 +962,11 @@ export async function fetchLiveMarketSnapshot(params: {
       }))
       .filter((x) => Boolean(x.gecko?.attributes?.address || x.pair?.pairAddress))
       .sort((a, b) => Number(Boolean(b.gecko?.attributes?.address)) - Number(Boolean(a.gecko?.attributes?.address)))
-      .slice(0, 2);
+      .slice(0, 1);
 
+    if (poolsForTrades.length > 0 && didFetchGeckoThisCycle) {
+      await sleep(1250);
+    }
     for (const item of poolsForTrades) {
       const poolAddr = item.gecko?.attributes?.address || item.pair?.pairAddress;
       if (!poolAddr) continue;
@@ -924,7 +978,7 @@ export async function fetchLiveMarketSnapshot(params: {
         item.pair?.baseToken?.symbol ||
         item.gecko?.attributes?.name?.split('/')[0]?.trim() ||
         item.mint.slice(0, 6);
-      for (const raw of (res?.data || []).slice(0, 12)) {
+      for (const raw of (res?.data || []).slice(0, 15)) {
         const parsed = parseGeckoSwapTrade(
           raw,
           { mint: item.mint, ticker, mcUsd: item.mc, ageMinutes: Number(item.ageMin.toFixed(1)) },
@@ -933,7 +987,6 @@ export async function fetchLiveMarketSnapshot(params: {
         );
         if (parsed) liveTrades.push(parsed);
       }
-      await new Promise((r) => setTimeout(r, 200));
     }
     liveTrades.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
     if (liveTrades.length > 0) {
@@ -1170,9 +1223,19 @@ export function startPumpPortalStream(options: {
   let closedByCaller = false;
   let ws: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  let lastMessageAt = Date.now();
   let reconnectAttempts = 0;
 
+  const clearWatchdog = () => {
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+  };
+
   const scheduleReconnect = () => {
+    clearWatchdog();
     if (closedByCaller || reconnectTimer) return;
     const delayMs = Math.min(300_000, 10_000 * Math.pow(2, reconnectAttempts));
     reconnectAttempts += 1;
@@ -1192,6 +1255,7 @@ export function startPumpPortalStream(options: {
 
       ws.onopen = () => {
         reconnectAttempts = 0;
+        lastMessageAt = Date.now();
         options.onStatusChange(true);
         ws?.send(JSON.stringify({ method: 'subscribeNewToken' }));
         ws?.send(JSON.stringify({ method: 'subscribeMigration' }));
@@ -1205,9 +1269,20 @@ export function startPumpPortalStream(options: {
             );
           }
         }
+        clearWatchdog();
+        watchdogTimer = setInterval(() => {
+          if (ws && Date.now() - lastMessageAt > 180_000) {
+            try {
+              ws.close();
+            } catch {
+              scheduleReconnect();
+            }
+          }
+        }, 30_000);
       };
 
       ws.onmessage = (event) => {
+        lastMessageAt = Date.now();
         try {
           const data = JSON.parse(String(event.data || '{}')) as Record<string, unknown>;
           if (data.txType === 'create' && typeof data.mint === 'string') {
@@ -1269,6 +1344,7 @@ export function startPumpPortalStream(options: {
 
   return () => {
     closedByCaller = true;
+    clearWatchdog();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;

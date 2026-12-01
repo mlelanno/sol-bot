@@ -136,3 +136,43 @@ test('sanitizeLoadedLedger preserves fresh evaluatedMints and expires entries ol
   assert.equal(res.evaluatedMints?.[0]?.mint, 'FreshMint111');
 });
 
+test('sanitizeLoadedLedger preserves sessionStartedAt and full 24h equity/trade retention caps', () => {
+  const startedAt = 1_760_000_000_000;
+  const manyTrades = Array.from({ length: 420 }, (_, i) => ({
+    id: `tr-${i}`,
+    timestamp: new Date(startedAt + i * 60_000).toISOString(),
+    action: i % 2 === 0 ? 'BUY' : 'SELL',
+    mint: `Mint${i}`,
+    ticker: `TK${i}`,
+    priceUsd: 0.00002,
+    mcUsd: 20_000,
+    amountSol: 0.1,
+    pnlSol: i % 2 === 0 ? 0 : 0.02,
+    pnlPct: i % 2 === 0 ? 0 : 20,
+    feesSol: 0.002,
+    reason: 'TEST',
+    kols: [],
+  }));
+  const manyEquity = Array.from({ length: 180 }, (_, i) => ({
+    time: new Date(startedAt + i * 60_000).toISOString(),
+    balanceSol: 2.0 + i * 0.001,
+    pnlPct: i * 0.05,
+  }));
+
+  const res = sanitizeLoadedLedger(
+    {
+      sessionStartedAt: startedAt,
+      tradeHistory: manyTrades,
+      equityHistory: manyEquity,
+    },
+    DEFAULT_TRADER_CONFIG,
+    DEFAULT_J7
+  );
+
+  assert.ok(res);
+  assert.equal(res.sessionStartedAt, startedAt);
+  assert.equal(res.tradeHistory.length, 420);
+  assert.equal(res.equityHistory.length, 180);
+});
+
+

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   analyzeRugCheckHolders,
   analyzeRugCheckTerminalMetrics,
+  computeRealNarrativeAndScore,
   fetchLiveTokenPrices,
   fetchLiveWalletSwapsFromRpc,
   fetchRugCheckReport,
@@ -209,4 +210,82 @@ test('mapDexAndGeckoToTrenchToken tags migrated PumpSwap pools with totalFeesSol
   assert.ok((tok.totalFeesSol ?? 0) >= 2);
   assert.equal(tok.terminalStage, 'MIGRATED');
 });
+
+test('computeRealNarrativeAndScore lets clean NEW ($4.2k MC) and MIGRATED ($15k MC) without X pass narrative >= 18 and score >= 60', () => {
+  const cleanNew = computeRealNarrativeAndScore({
+    mcUsd: 4_200,
+    liqUsd: 1_900,
+    vol5mUsd: 2_600,
+    buys5m: 14,
+    sells5m: 4,
+    hasOfficialX: false,
+    boostsActive: 0,
+    top10Pct: 18,
+    bundledWallets: 0,
+    mintAuth: false,
+    freezeAuth: false,
+    kolCount: 0,
+    ageMinutes: 0.6,
+    isMigrated: false,
+  });
+  assert.ok(cleanNew.narrativeScore >= 18, `expected narrative >= 18, got ${cleanNew.narrativeScore}`);
+  assert.ok(cleanNew.agentScore >= 60, `expected score >= 60, got ${cleanNew.agentScore}`);
+
+  const cleanMigrated = computeRealNarrativeAndScore({
+    mcUsd: 15_000,
+    liqUsd: 8_500,
+    vol5mUsd: 12_000,
+    buys5m: 42,
+    sells5m: 19,
+    hasOfficialX: false,
+    boostsActive: 0,
+    top10Pct: 16,
+    bundledWallets: 0,
+    mintAuth: false,
+    freezeAuth: false,
+    kolCount: 0,
+    ageMinutes: 90,
+    isMigrated: true,
+  });
+  assert.ok(cleanMigrated.narrativeScore >= 18, `expected narrative >= 18, got ${cleanMigrated.narrativeScore}`);
+  assert.ok(cleanMigrated.agentScore >= 60, `expected score >= 60, got ${cleanMigrated.agentScore}`);
+});
+
+test('fetchLiveTokenPrices switches from drained pinned pumpfun pool (<$1k liq) to graduated PumpSwap pool', async () => {
+  const originalFetch = globalThis.fetch;
+  const mint = 'GraduatedMint111111111111111111111111111pump';
+
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify([
+          {
+            baseToken: { address: mint },
+            pairAddress: 'OldBondingCurvePool',
+            priceUsd: '0.00001',
+            marketCap: 10_000,
+            liquidity: { usd: 420 }, // drained after migration
+          },
+          {
+            baseToken: { address: mint },
+            pairAddress: 'GraduatedPumpSwapPool',
+            priceUsd: '0.000068',
+            marketCap: 68_000,
+            liquidity: { usd: 24_500 },
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const preferred = new Map([[mint, 'OldBondingCurvePool']]);
+    const quotes = await fetchLiveTokenPrices([mint], preferred);
+    const quote = quotes.get(mint);
+    assert.ok(quote);
+    assert.equal(quote.pairAddress, 'GraduatedPumpSwapPool');
+    assert.equal(quote.marketCapUsd, 68_000);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 

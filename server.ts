@@ -51,6 +51,7 @@ import {
   savePaperLedgerToDisk,
 } from './src/lib/ledgerPersistence';
 import {
+  buildFullSessionExportMarkdown,
   parseAiProposedStrategy,
   runSelfLearningCycle,
   updateReplaySamples,
@@ -256,27 +257,50 @@ const narrativeAudits: NarrativeAuditEntry[] = [];
 let squadAutopilot = true;
 const squadCycles: SquadCycleReport[] = [];
 const EVALUATED_MINT_TTL_MS = 3_600_000;
+const EVALUATED_RUG_RETRY_MS = 45_000;
 const evaluatedLiveMints = new Map<string, number>();
+const evaluatedLiveStages = new Map<string, string>();
 
 function pruneEvaluatedMints(nowMs = Date.now()): void {
   for (const [mint, at] of evaluatedLiveMints.entries()) {
     if (nowMs - at >= EVALUATED_MINT_TTL_MS) {
       evaluatedLiveMints.delete(mint);
+      evaluatedLiveStages.delete(mint);
     }
   }
 }
 
-function hasRecentlyEvaluatedMint(mint: string, nowMs = Date.now()): boolean {
+function hasRecentlyEvaluatedMint(
+  mint: string,
+  currentStage?: string,
+  nowMs = Date.now()
+): boolean {
   const at = evaluatedLiveMints.get(mint);
   if (at === undefined) return false;
   if (nowMs - at >= EVALUATED_MINT_TTL_MS) {
     evaluatedLiveMints.delete(mint);
+    evaluatedLiveStages.delete(mint);
+    return false;
+  }
+  const prevStage = evaluatedLiveStages.get(mint);
+  if (currentStage && prevStage && prevStage !== currentStage && currentStage !== 'OUT_OF_SCOPE') {
     return false;
   }
   return true;
 }
 
-const serverStartedAt = Date.now();
+function hasBoughtMintInSession(mint: string): boolean {
+  return tradeHistory.some((t) => t.action === 'BUY' && t.mint === mint);
+}
+
+function appendTradeRecord(record: TradeRecord): void {
+  tradeHistory.push(record);
+  if (tradeHistory.length > 2000) {
+    tradeHistory.shift();
+  }
+}
+
+let serverStartedAt = Date.now();
 const equityHistory: Array<{ time: string; balanceSol: number; pnlPct: number }> = [
   { time: new Date().toISOString(), balanceSol: DEFAULT_TRADER_CONFIG.initialCapitalSol, pnlPct: 0 },
 ];
@@ -303,18 +327,19 @@ function persistPaperLedger(): void {
   const ok = savePaperLedgerToDisk(PAPER_LEDGER_PATH, {
     version: 1,
     savedAt,
+    sessionStartedAt: serverStartedAt,
     config: traderConfig,
     squadAutopilot,
     activePositions: Array.from(activePositions.values()),
-    tradeHistory: tradeHistory.slice(-250),
-    equityHistory: equityHistory.slice(-60),
-    squadCycles: squadCycles.slice(0, 25),
-    rejectedTokens: rejectedTokens.slice(0, 40),
-    narrativeAudits: narrativeAudits.slice(0, 30),
+    tradeHistory: tradeHistory.slice(-2000),
+    equityHistory: equityHistory.slice(-1440),
+    squadCycles: squadCycles.slice(0, 250),
+    rejectedTokens: rejectedTokens.slice(0, 500),
+    narrativeAudits: narrativeAudits.slice(0, 60),
     j7Watchlist,
-    replaySamples: replaySamples.slice(0, 160),
+    replaySamples: replaySamples.slice(0, 400),
     autoEvolveEnabled,
-    evolutionLog: evolutionLog.slice(0, 30),
+    evolutionLog: evolutionLog.slice(0, 50),
     evaluatedMints: Array.from(evaluatedLiveMints.entries()).map(([mint, at]) => ({ mint, at })),
     learningState,
   });
@@ -326,6 +351,9 @@ function persistPaperLedger(): void {
 // Hydrate persisted session from disk if available (Ubuntu server restart resilience)
 const hydratedLedger = loadPaperLedgerFromDisk(PAPER_LEDGER_PATH, DEFAULT_TRADER_CONFIG, j7Watchlist);
 if (hydratedLedger) {
+  if (hydratedLedger.sessionStartedAt) {
+    serverStartedAt = hydratedLedger.sessionStartedAt;
+  }
   traderConfig = { ...DEFAULT_TRADER_CONFIG, ...hydratedLedger.config };
   squadAutopilot = hydratedLedger.squadAutopilot;
   for (const pos of hydratedLedger.activePositions) {
@@ -380,6 +408,7 @@ function getFreeLlmConfig() {
 let pumpPortalConnected = false;
 let lastMarketSyncMs = 0;
 let inFlightMarketSync: Promise<void> | null = null;
+let inFlightPriceSync: Promise<string[]> | null = null;
 
 const heliusConfigured = Boolean(process.env.HELIUS_API_KEY || process.env.HELIUS_RPC_URL);
 
@@ -427,154 +456,171 @@ function updateMlBracketCalibration(mcUsd: number, netPnlSol: number): void {
 }
 
 async function syncLivePositionPrices(): Promise<string[]> {
-  const mints = Array.from(activePositions.keys());
-  if (mints.length === 0) return [];
+  if (inFlightPriceSync) return inFlightPriceSync;
+  inFlightPriceSync = (async () => {
+    const mints = Array.from(activePositions.keys());
+    if (mints.length === 0) return [];
 
-  const preferredPools = new Map<string, string>();
-  for (const [mint, pos] of activePositions.entries()) {
-    if (pos.poolAddress) preferredPools.set(mint, pos.poolAddress);
-  }
+    const preferredPools = new Map<string, string>();
+    for (const [mint, pos] of activePositions.entries()) {
+      if (pos.poolAddress) preferredPools.set(mint, pos.poolAddress);
+    }
 
-  const livePrices = await fetchLiveTokenPrices(mints, preferredPools);
-  const nowMs = Date.now();
-  const solPriceUsd = Number(process.env.SOL_PRICE_USD || 185);
-  const events: string[] = [];
+    const livePrices = await fetchLiveTokenPrices(mints, preferredPools);
+    const nowMs = Date.now();
+    const solPriceUsd = Number(process.env.SOL_PRICE_USD || 185);
+    const events: string[] = [];
 
-  for (const [mint, pos] of Array.from(activePositions.entries())) {
-    const live = livePrices.get(mint);
-    if (!live || live.priceUsd <= 0) {
-      pos.stalePriceMisses = (pos.stalePriceMisses ?? 0) + 1;
-    } else {
-      const tickCheck = validatePositionPriceTick(pos, live);
-      if (!tickCheck.valid) {
-        // Ignore anomalous multi-pair spike instead of letting a secondary pool fabricate PnL
+    for (const [mint, pos] of Array.from(activePositions.entries())) {
+      const live = livePrices.get(mint);
+      let tickValid = false;
+      if (!live || live.priceUsd <= 0) {
+        pos.stalePriceMisses = (pos.stalePriceMisses ?? 0) + 1;
+      } else {
+        const tickCheck = validatePositionPriceTick(pos, live);
+        if (!tickCheck.valid) {
+          // Reject anomalous multi-pair spike, track consecutive invalid misses so dead pools still unwind
+          pos.stalePriceMisses = (pos.stalePriceMisses ?? 0) + 1;
+        } else {
+          tickValid = true;
+          pos.stalePriceMisses = 0;
+          if (live.liquidityUsd > 0) {
+            pos.liquidityUsd = live.liquidityUsd;
+          }
+          if (live.pairAddress && live.pairAddress !== pos.poolAddress && live.liquidityUsd >= 1000) {
+            pos.poolAddress = live.pairAddress;
+          }
+        }
+      }
+
+      const deadRug = evaluateDeadPoolRugExit(pos, tickValid ? live : undefined, nowMs);
+      if (deadRug.triggered) {
+        const soldSol = Number(pos.remainingSol.toFixed(4));
+        const sellCost = computeRealisticExecutionCost({
+          solAmount: soldSol,
+          liquidityUsd: Math.max(1500, (tickValid ? live?.liquidityUsd : pos.liquidityUsd) || 1500),
+          side: 'SELL',
+          isStopLossExit: true,
+          solPriceUsd,
+        });
+        const realizedExitPrice = deadRug.forcedPriceUsd * sellCost.effectivePriceMult;
+        const netPct = ((realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100;
+        const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
+
+        appendTradeRecord({
+          id: `sell-${Date.now()}-${mint.slice(0, 4)}`,
+          timestamp: new Date().toISOString(),
+          action: 'SELL',
+          mint,
+          ticker: pos.ticker,
+          priceUsd: realizedExitPrice,
+          mcUsd: (tickValid ? live?.marketCapUsd : pos.currentMcUsd) ?? 0,
+          amountSol: soldSol,
+          pnlSol,
+          pnlPct: Number(netPct.toFixed(2)),
+          feesSol: Number(sellCost.totalFeeSol.toFixed(4)),
+          reason: deadRug.reason,
+          kols: pos.kols,
+          terminalStage: pos.terminalStage,
+        });
+        updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
+        activePositions.delete(mint);
+        events.push(`${pos.ticker}: ${deadRug.reason}`);
         continue;
       }
-      pos.stalePriceMisses = 0;
-      if (live.liquidityUsd > 0) {
-        pos.liquidityUsd = live.liquidityUsd;
+
+      if (!live || live.priceUsd <= 0 || !tickValid) continue;
+
+      const newPrice = live.priceUsd;
+      const newMc = live.marketCapUsd > 0 ? live.marketCapUsd : Math.round(pos.entryMcUsd * (newPrice / pos.entryPriceUsd));
+      const mult = pos.entryPriceUsd > 0 ? newPrice / pos.entryPriceUsd : 1;
+
+      pos.currentPriceUsd = newPrice;
+      pos.currentMcUsd = newMc;
+      pos.pnlPct = Number(((mult - 1) * 100).toFixed(2));
+      pos.peakPnlPct = Math.max(pos.peakPnlPct ?? pos.pnlPct, pos.pnlPct);
+
+      const existingSample = replaySamples.find((s) => s.mint === mint);
+      if (existingSample) {
+        const lastPt = existingSample.priceSamples[existingSample.priceSamples.length - 1];
+        if (!lastPt || nowMs - lastPt.t >= 8_000) {
+          existingSample.priceSamples.push({ t: nowMs, priceUsd: newPrice, mcUsd: newMc });
+          if (existingSample.priceSamples.length > 60) existingSample.priceSamples.shift();
+        }
+        existingSample.peakMcUsd = Math.max(existingSample.peakMcUsd, newMc);
+        existingSample.minMcUsd = Math.min(existingSample.minMcUsd, newMc);
+        existingSample.finalMcUsd = newMc;
+      }
+
+      const exit = evaluatePositionExits(pos, newPrice, newMc, nowMs, traderConfig);
+      if (exit.type !== 'NONE') {
+        const soldSol = Number((pos.remainingSol * exit.sellFraction).toFixed(4));
+        const sellCost = computeRealisticExecutionCost({
+          solAmount: soldSol,
+          liquidityUsd: pos.liquidityUsd || 4500,
+          side: 'SELL',
+          isStopLossExit: exit.type === 'BOT_STOP_LOSS',
+          solPriceUsd,
+        });
+        const realizedExitPrice = newPrice * sellCost.effectivePriceMult;
+        const netPct = ((realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100;
+        const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
+        const totalFeesRounded = Number(sellCost.totalFeeSol.toFixed(4));
+
+        appendTradeRecord({
+          id: `sell-${Date.now()}-${mint.slice(0, 4)}`,
+          timestamp: new Date().toISOString(),
+          action: 'SELL',
+          mint,
+          ticker: pos.ticker,
+          priceUsd: realizedExitPrice,
+          mcUsd: newMc,
+          amountSol: soldSol,
+          pnlSol,
+          pnlPct: Number(netPct.toFixed(2)),
+          feesSol: totalFeesRounded,
+          reason: `${exit.reason} · Slip ${(sellCost.slippagePct * 100).toFixed(1)}% + 1% DEX`,
+          kols: pos.kols,
+          terminalStage: pos.terminalStage,
+        });
+        updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
+
+        if (exit.sellFraction >= 0.99) {
+          activePositions.delete(mint);
+        } else {
+          pos.remainingSol = Number((pos.remainingSol - soldSol).toFixed(4));
+          pos.tp1Hit = true;
+        }
+        events.push(`${pos.ticker}: ${exit.reason}`);
       }
     }
 
-    const deadRug = evaluateDeadPoolRugExit(pos, live, nowMs);
-    if (deadRug.triggered) {
-      const soldSol = Number(pos.remainingSol.toFixed(4));
-      const sellCost = computeRealisticExecutionCost({
-        solAmount: soldSol,
-        liquidityUsd: Math.max(1500, live?.liquidityUsd || 1500),
-        side: 'SELL',
-        isStopLossExit: true,
-        solPriceUsd,
+    getPortfolioState();
+    if (events.length > 0) {
+      learningState = runSelfLearningCycle({
+        activeConfig: traderConfig,
+        trades: tradeHistory,
+        replaySamples,
+        trainingCyclesPrev: Math.max(0, learningState.trainingCycles - 1),
+        autoEvolveEnabled,
+        aiProviderUsed: learningState.aiProviderUsed,
+        evolutionLog,
+        rejected: rejectedTokens,
+        serverStartedAt,
       });
-      const realizedExitPrice = deadRug.forcedPriceUsd * sellCost.effectivePriceMult;
-      const netPct = ((realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100;
-      const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
-
-      tradeHistory.push({
-        id: `sell-${Date.now()}-${mint.slice(0, 4)}`,
-        timestamp: new Date().toISOString(),
-        action: 'SELL',
-        mint,
-        ticker: pos.ticker,
-        priceUsd: realizedExitPrice,
-        mcUsd: live?.marketCapUsd ?? 0,
-        amountSol: soldSol,
-        pnlSol,
-        pnlPct: Number(netPct.toFixed(2)),
-        feesSol: Number(sellCost.totalFeeSol.toFixed(4)),
-        reason: deadRug.reason,
-        kols: pos.kols,
-      });
-      updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
-      activePositions.delete(mint);
-      events.push(`${pos.ticker}: ${deadRug.reason}`);
-      continue;
-    }
-
-    if (!live || live.priceUsd <= 0) continue;
-
-    const newPrice = live.priceUsd;
-    const newMc = live.marketCapUsd > 0 ? live.marketCapUsd : Math.round(pos.entryMcUsd * (newPrice / pos.entryPriceUsd));
-    const mult = pos.entryPriceUsd > 0 ? newPrice / pos.entryPriceUsd : 1;
-
-    pos.currentPriceUsd = newPrice;
-    pos.currentMcUsd = newMc;
-    pos.pnlPct = Number(((mult - 1) * 100).toFixed(2));
-    pos.peakPnlPct = Math.max(pos.peakPnlPct ?? pos.pnlPct, pos.pnlPct);
-
-    const existingSample = replaySamples.find((s) => s.mint === mint);
-    if (existingSample) {
-      const lastPt = existingSample.priceSamples[existingSample.priceSamples.length - 1];
-      if (!lastPt || nowMs - lastPt.t >= 8_000) {
-        existingSample.priceSamples.push({ t: nowMs, priceUsd: newPrice, mcUsd: newMc });
-        if (existingSample.priceSamples.length > 60) existingSample.priceSamples.shift();
+      persistPaperLedger();
+      if (replaySamples.length >= 3) {
+        void executeSelfLearningTraining(true);
       }
-      existingSample.peakMcUsd = Math.max(existingSample.peakMcUsd, newMc);
-      existingSample.minMcUsd = Math.min(existingSample.minMcUsd, newMc);
-      existingSample.finalMcUsd = newMc;
     }
+    return events;
+  })();
 
-    const exit = evaluatePositionExits(pos, newPrice, newMc, nowMs, traderConfig);
-    if (exit.type !== 'NONE') {
-      const soldSol = Number((pos.remainingSol * exit.sellFraction).toFixed(4));
-      const sellCost = computeRealisticExecutionCost({
-        solAmount: soldSol,
-        liquidityUsd: pos.liquidityUsd || 4500,
-        side: 'SELL',
-        isStopLossExit: exit.type === 'BOT_STOP_LOSS',
-        solPriceUsd,
-      });
-      const realizedExitPrice = newPrice * sellCost.effectivePriceMult;
-      const netPct = ((realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100;
-      const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
-      const totalFeesRounded = Number(sellCost.totalFeeSol.toFixed(4));
-
-      tradeHistory.push({
-        id: `sell-${Date.now()}-${mint.slice(0, 4)}`,
-        timestamp: new Date().toISOString(),
-        action: 'SELL',
-        mint,
-        ticker: pos.ticker,
-        priceUsd: realizedExitPrice,
-        mcUsd: newMc,
-        amountSol: soldSol,
-        pnlSol,
-        pnlPct: Number(netPct.toFixed(2)),
-        feesSol: totalFeesRounded,
-        reason: `${exit.reason} · Slip ${(sellCost.slippagePct * 100).toFixed(1)}% + 1% DEX`,
-        kols: pos.kols,
-      });
-      updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
-
-      if (exit.sellFraction >= 0.99) {
-        activePositions.delete(mint);
-      } else {
-        pos.remainingSol = Number((pos.remainingSol - soldSol).toFixed(4));
-        pos.tp1Hit = true;
-      }
-      events.push(`${pos.ticker}: ${exit.reason}`);
-    }
+  try {
+    return await inFlightPriceSync;
+  } finally {
+    inFlightPriceSync = null;
   }
-
-  getPortfolioState();
-  if (events.length > 0) {
-    learningState = runSelfLearningCycle({
-      activeConfig: traderConfig,
-      trades: tradeHistory,
-      replaySamples,
-      trainingCyclesPrev: Math.max(0, learningState.trainingCycles - 1),
-      autoEvolveEnabled,
-      aiProviderUsed: learningState.aiProviderUsed,
-      evolutionLog,
-      rejected: rejectedTokens,
-      serverStartedAt,
-    });
-    persistPaperLedger();
-    if (replaySamples.length >= 3) {
-      void executeSelfLearningTraining(true);
-    }
-  }
-  return events;
 }
 
 async function syncLiveMarketData(force = false): Promise<void> {
@@ -643,6 +689,8 @@ async function syncLiveMarketData(force = false): Promise<void> {
 }
 
 async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<SquadCycleReport> {
+  const stageInfo = classifyTerminalToken(candidate, traderConfig.terminalFilters);
+  evaluatedLiveStages.set(candidate.mint, stageInfo.stage);
   evaluatedLiveMints.set(candidate.mint, Date.now());
   pruneEvaluatedMints();
 
@@ -779,8 +827,9 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
       kols: candidate.kolSignals.map((k) => k.name),
       openedAt: Date.now(),
       exitPlan: `TP1 ${traderConfig.tp1Multiple}x (${traderConfig.tp1SellPct}%) -> TP2 $${Math.round(traderConfig.tp2TargetMcUsd / 1000)}k MC`,
+      terminalStage: stageInfo.stage,
     });
-    tradeHistory.push({
+    appendTradeRecord({
       id: `sq-buy-${Date.now()}`,
       timestamp: new Date().toISOString(),
       action: 'BUY',
@@ -792,14 +841,23 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
       pnlSol: 0,
       pnlPct: 0,
       feesSol: buyFeeRounded,
-      reason: `SQUAD_${verdict.convictionTier} (${verdict.allocationPct}% · Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${verdict.botStopLossPct}%)`,
+      reason: `[${stageInfo.stage}] SQUAD_${verdict.convictionTier} (${verdict.allocationPct}% · Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${verdict.botStopLossPct}%)`,
       kols: candidate.kolSignals.map((k) => k.name),
+      terminalStage: stageInfo.stage,
     });
     outcome = 'PAPER_BUY';
   } else {
+    const scoutOk = verdict.steps.find((s) => s.agentId === 'scout')?.verdict === 'PASS';
+    if (scoutOk && candidate.rugChecked !== true) {
+      // Allow fast 45s retry when RugCheck is still indexing a fresh token
+      evaluatedLiveMints.set(
+        candidate.mint,
+        Date.now() - (EVALUATED_MINT_TTL_MS - EVALUATED_RUG_RETRY_MS)
+      );
+    }
     const vetoReason =
       verdict.steps.find((s) => s.verdict === 'VETO')?.summary || 'Squad vetoed launch';
-    if (!rejectedTokens.some((r) => r.mint === candidate.mint)) {
+    if (!rejectedTokens.some((r) => r.mint === candidate.mint && r.reason === vetoReason)) {
       rejectedTokens.unshift({
         timestamp: new Date().toISOString(),
         mint: candidate.mint,
@@ -808,7 +866,7 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
         mcUsd: candidate.marketCapUsd,
         reason: vetoReason,
       });
-      if (rejectedTokens.length > 40) rejectedTokens.pop();
+      if (rejectedTokens.length > 500) rejectedTokens.pop();
     }
   }
 
@@ -829,7 +887,7 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
     steps: verdict.steps,
   };
   squadCycles.unshift(cycle);
-  if (squadCycles.length > 25) squadCycles.pop();
+  if (squadCycles.length > 250) squadCycles.pop();
 
   getPortfolioState();
   persistPaperLedger();
@@ -901,14 +959,14 @@ function getPortfolioState() {
   const effectiveBalance = Number((metrics.solBalance + unrealizedSol).toFixed(4));
   const lastPt = equityHistory[equityHistory.length - 1];
   const elapsedMs = lastPt ? Date.now() - Date.parse(lastPt.time) : 999_999;
-  if (!lastPt || Math.abs(lastPt.balanceSol - effectiveBalance) >= 0.0005 || elapsedMs >= 20_000) {
+  if (!lastPt || Math.abs(lastPt.balanceSol - effectiveBalance) >= 0.0005 || elapsedMs >= 60_000) {
     const base = traderConfig.initialCapitalSol || 2.0;
     equityHistory.push({
       time: new Date().toISOString(),
       balanceSol: effectiveBalance,
       pnlPct: Number((((effectiveBalance - base) / base) * 100).toFixed(2)),
     });
-    if (equityHistory.length > 60) equityHistory.shift();
+    if (equityHistory.length > 1440) equityHistory.shift();
   }
 
   return {
@@ -917,10 +975,18 @@ function getPortfolioState() {
   };
 }
 
-function applyBoundedStrategyParams(params: StrategyParams): void {
-  traderConfig.maxTokenAgeMinutes = Math.min(15, Math.max(2, Math.round(params.maxTokenAgeMinutes)));
-  traderConfig.minScore = Math.min(90, Math.max(50, Math.round(params.minScore)));
-  traderConfig.minLiquidityUsd = Math.min(35000, Math.max(4000, Math.round(params.minLiquidityUsd)));
+function applyBoundedStrategyParams(params: StrategyParams, respectStrictTerminal = true): void {
+  const strictTerminal =
+    respectStrictTerminal && traderConfig.terminalFilters?.strictOnly !== false;
+  traderConfig.maxTokenAgeMinutes = strictTerminal
+    ? Math.max(45, traderConfig.maxTokenAgeMinutes)
+    : Math.min(45, Math.max(2, Math.round(params.maxTokenAgeMinutes)));
+  traderConfig.minScore = strictTerminal
+    ? Math.min(72, Math.max(55, Math.round(params.minScore)))
+    : Math.min(90, Math.max(50, Math.round(params.minScore)));
+  traderConfig.minLiquidityUsd = strictTerminal
+    ? 4000
+    : Math.min(35000, Math.max(4000, Math.round(params.minLiquidityUsd)));
   traderConfig.minBuySellRatio = Number(Math.min(3.0, Math.max(1.0, params.minBuySellRatio)).toFixed(2));
   traderConfig.maxTop10Pct = Math.min(25, Math.max(12, Math.round(params.maxTop10Pct)));
   traderConfig.minLiqMcRatioPct = Math.min(30, Math.max(8, Math.round(params.minLiqMcRatioPct)));
@@ -1110,7 +1176,7 @@ app.get('/api/state', async (_req: Request, res: Response) => {
     squadAutopilot,
     squadCycles: squadCycles.slice(0, 20),
     metrics,
-    equityHistory,
+    equityHistory: equityHistory.slice(-180),
     trenches: trenchFeed,
     walletTapeFeed: walletTapeFeed.slice(0, 40),
     positions: positionsArr,
@@ -1280,12 +1346,13 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
       mcUsd: token.marketCapUsd,
       reason: decision.reasons.join(' · '),
     });
-    if (rejectedTokens.length > 40) rejectedTokens.pop();
+    if (rejectedTokens.length > 500) rejectedTokens.pop();
     persistPaperLedger();
     res.status(400).json({ approved: false, reasons: decision.reasons });
     return;
   }
 
+  const stageInfo = classifyTerminalToken(token, traderConfig.terminalFilters);
   const buyCost = computeRealisticExecutionCost({
     solAmount: decision.allocatedSol,
     liquidityUsd: token.liquidityUsd,
@@ -1315,10 +1382,11 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
     kols: token.kolSignals.map((k) => k.name),
     openedAt: Date.now(),
     exitPlan: `TP1 ${traderConfig.tp1Multiple}x (${traderConfig.tp1SellPct}%) -> TP2 $${Math.round(traderConfig.tp2TargetMcUsd / 1000)}k MC`,
+    terminalStage: stageInfo.stage,
   };
 
   activePositions.set(token.mint, pos);
-  tradeHistory.push({
+  appendTradeRecord({
     id: `buy-${Date.now()}`,
     timestamp: new Date().toISOString(),
     action: 'BUY',
@@ -1330,8 +1398,9 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
     pnlSol: 0,
     pnlPct: 0,
     feesSol: buyFeeRounded,
-    reason: `AGENT_BUY_${decision.convictionTier} (Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${decision.botStopLossPct}%)`,
+    reason: `[${stageInfo.stage}] AGENT_BUY_${decision.convictionTier} (Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${decision.botStopLossPct}%)`,
     kols: pos.kols,
+    terminalStage: stageInfo.stage,
   });
 
   getPortfolioState();
@@ -1380,7 +1449,7 @@ app.post('/api/positions/:mint/sell', async (req: Request, res: Response) => {
   const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
   const totalFeesRounded = Number(sellCost.totalFeeSol.toFixed(4));
 
-  tradeHistory.push({
+  appendTradeRecord({
     id: `manual-${Date.now()}`,
     timestamp: new Date().toISOString(),
     action: 'SELL',
@@ -1396,6 +1465,7 @@ app.post('/api/positions/:mint/sell', async (req: Request, res: Response) => {
       (ratio >= 0.99 ? 'MANUAL_EXIT_100%' : `MANUAL_PARTIAL_${Math.round(ratio * 100)}%`) +
       ` · Slip ${(sellCost.slippagePct * 100).toFixed(1)}% + 1% DEX`,
     kols: pos.kols,
+    terminalStage: pos.terminalStage,
   });
   updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
 
@@ -1610,6 +1680,7 @@ app.post('/api/freellm/test', async (_req: Request, res: Response) => {
 });
 
 app.post('/api/ledger/reset', (_req: Request, res: Response) => {
+  serverStartedAt = Date.now();
   activePositions.clear();
   tradeHistory.length = 0;
   squadCycles.length = 0;
@@ -1617,6 +1688,7 @@ app.post('/api/ledger/reset', (_req: Request, res: Response) => {
   narrativeAudits.length = 0;
   evolutionLog.length = 0;
   evaluatedLiveMints.clear();
+  evaluatedLiveStages.clear();
   equityHistory.length = 0;
   equityHistory.push({
     time: new Date().toISOString(),
@@ -1634,7 +1706,83 @@ app.post('/api/ledger/reset', (_req: Request, res: Response) => {
     serverStartedAt,
   });
   persistPaperLedger();
-  res.json({ status: 'ok', balanceSol: traderConfig.initialCapitalSol });
+  res.json({ status: 'ok', balanceSol: traderConfig.initialCapitalSol, serverStartedAt });
+});
+
+app.get('/api/session/export', (req: Request, res: Response) => {
+  const format = String(req.query.format || 'md').toLowerCase() === 'json' ? 'json' : 'md';
+  const generatedAt = new Date().toISOString();
+  const stamp = generatedAt.slice(0, 16).replace(/:/g, '-');
+  const { metrics, positionsArr } = getPortfolioState();
+
+  const refreshedLearning = runSelfLearningCycle({
+    activeConfig: traderConfig,
+    trades: tradeHistory,
+    replaySamples,
+    trainingCyclesPrev: Math.max(0, learningState.trainingCycles - 1),
+    autoEvolveEnabled,
+    aiProviderUsed: learningState.aiProviderUsed,
+    evolutionLog,
+    rejected: rejectedTokens,
+    serverStartedAt,
+  });
+  learningState = refreshedLearning;
+
+  if (format === 'json') {
+    const payload = {
+      generatedAt,
+      sessionStartedAt: serverStartedAt,
+      elapsedHours: Number(((Date.now() - serverStartedAt) / 3_600_000).toFixed(3)),
+      squadAutopilot,
+      config: traderConfig,
+      liveStatus: {
+        ...liveStatus,
+        pumpPortalConnected,
+        heliusConfigured,
+      },
+      metrics,
+      positions: positionsArr,
+      trades: tradeHistory,
+      squadCycles,
+      rejectedTokens,
+      equityHistory,
+      learningState: refreshedLearning,
+      replaySamplesCount: replaySamples.length,
+    };
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="trenchdesk-session-24h-${stamp}.json"`
+    );
+    res.send(JSON.stringify(payload, null, 2));
+    return;
+  }
+
+  const markdown = buildFullSessionExportMarkdown({
+    generatedAt,
+    sessionStartedAt: serverStartedAt,
+    config: traderConfig,
+    metrics,
+    positions: positionsArr,
+    trades: tradeHistory,
+    squadCycles,
+    rejectedTokens,
+    equityHistory,
+    learningState: refreshedLearning,
+    liveStatus: {
+      ...liveStatus,
+      pumpPortalConnected,
+      heliusConfigured,
+    },
+    squadAutopilot,
+  });
+
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="trenchdesk-recap-24h-${stamp}.md"`
+  );
+  res.send(markdown);
 });
 
 app.get('/api/learning/report', (_req: Request, res: Response) => {
@@ -1672,7 +1820,7 @@ app.post('/api/learning/apply', (req: Request, res: Response) => {
     res.status(404).json({ error: 'Stratégie introuvable dans les derniers backtests.' });
     return;
   }
-  applyBoundedStrategyParams(candidate.params);
+  applyBoundedStrategyParams(candidate.params, false);
   evolutionLog.unshift({
     timestamp: new Date().toISOString(),
     fromStrategy: 'Stratégie Active',
@@ -1773,17 +1921,24 @@ app.post('/api/squad/run-cycle', async (req: Request, res: Response) => {
     : trenchFeed.find(
         (t) =>
           !activePositions.has(t.mint) &&
-          !hasRecentlyEvaluatedMint(t.mint) &&
+          !hasBoughtMintInSession(t.mint) &&
+          !hasRecentlyEvaluatedMint(
+            t.mint,
+            classifyTerminalToken(t, traderConfig.terminalFilters).stage
+          ) &&
           isCandidateAllowedByTerminal(t)
       ) ||
       trenchFeed.find(
-        (t) => !activePositions.has(t.mint) && isCandidateAllowedByTerminal(t)
+        (t) =>
+          !activePositions.has(t.mint) &&
+          !hasBoughtMintInSession(t.mint) &&
+          isCandidateAllowedByTerminal(t)
       );
 
   if (!candidate) {
     res.status(409).json({
       error:
-        'Aucun token live ne respecte vos filtres Terminal (New <=1m, Soon <=45m, Migrated) pour le moment.',
+        'Aucun nouveau token live ne respecte vos filtres Terminal (New <=1m, Soon <=45m, Migrated) pour le moment.',
     });
     return;
   }
@@ -1988,6 +2143,10 @@ app.post('/webhook', (req: Request, res: Response) => {
         if (!list.some((s) => s.wallet === feePayer)) {
           list.push({ wallet: feePayer, name: knownKol.name, solSpent: 1.0, fromJ7Tracker: true });
           webhookSignalsByMint.set(tm, list);
+          if (webhookSignalsByMint.size > 400) {
+            const oldestKey = webhookSignalsByMint.keys().next().value;
+            if (oldestKey) webhookSignalsByMint.delete(oldestKey);
+          }
         }
         const existing = trenchFeed.find((x) => x.mint === tm);
         if (existing) {
@@ -2115,37 +2274,52 @@ async function startServer() {
     });
 
     // 2. Immediately fetch live Solana launches & on-chain pool trades on boot
-    void syncLiveMarketData(true).then(async () => {
-      if (squadCycles.length === 0 && trenchFeed.length > 0) {
-        const first = trenchFeed.find((t) => isCandidateAllowedByTerminal(t));
-        if (first) await evaluateAndRecordSquadCycle(first);
+    void (async () => {
+      try {
+        await syncLiveMarketData(true);
+        if (squadCycles.length === 0 && trenchFeed.length > 0) {
+          const first = trenchFeed.find(
+            (t) => !hasBoughtMintInSession(t.mint) && isCandidateAllowedByTerminal(t)
+          );
+          if (first) await evaluateAndRecordSquadCycle(first);
+        }
+        if (replaySamples.length >= 2) {
+          await executeSelfLearningTraining(true);
+        }
+      } catch (err) {
+        console.error('[BootSync]', err);
       }
-      if (replaySamples.length >= 2) {
-        void executeSelfLearningTraining(true);
-      }
-    });
+    })();
 
     // 3. Fast 10s exit polling on open positions (minimizes dump slippage vs 24s)
     setInterval(() => {
       if (activePositions.size > 0) {
-        void syncLivePositionPrices();
+        void syncLivePositionPrices().catch((err) => console.error('[PriceSyncLoop]', err));
       }
     }, 10_000);
 
     // 4. Background live market scan & 5-Agent Squad Auto-Pilot every 24s
     setInterval(() => {
       void (async () => {
-        await syncLiveMarketData(false);
-        if (squadAutopilot && !traderConfig.botPaused && trenchFeed.length > 0) {
-          const fresh = trenchFeed.find(
-            (t) =>
-              !activePositions.has(t.mint) &&
-              !hasRecentlyEvaluatedMint(t.mint) &&
-              isCandidateAllowedByTerminal(t)
-          );
-          if (fresh) {
-            await evaluateAndRecordSquadCycle(fresh);
+        try {
+          await syncLiveMarketData(false);
+          if (squadAutopilot && !traderConfig.botPaused && trenchFeed.length > 0) {
+            const fresh = trenchFeed.find(
+              (t) =>
+                !activePositions.has(t.mint) &&
+                !hasBoughtMintInSession(t.mint) &&
+                !hasRecentlyEvaluatedMint(
+                  t.mint,
+                  classifyTerminalToken(t, traderConfig.terminalFilters).stage
+                ) &&
+                isCandidateAllowedByTerminal(t)
+            );
+            if (fresh) {
+              await evaluateAndRecordSquadCycle(fresh);
+            }
           }
+        } catch (err) {
+          console.error('[SquadAutopilotLoop]', err);
         }
       })();
     }, 24_000);
@@ -2153,10 +2327,16 @@ async function startServer() {
     // 5. Continuous Autonomous Self-Learning Replay & FreeLLMAPI hypothesis loop every 3 minutes
     setInterval(() => {
       if (replaySamples.length >= 2) {
-        void executeSelfLearningTraining(true);
+        void executeSelfLearningTraining(true).catch((err) =>
+          console.error('[SelfLearningLoop]', err)
+        );
       }
     }, 180_000);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[UnhandledRejection]', reason);
+});
 
 startServer();
