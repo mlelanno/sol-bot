@@ -243,6 +243,8 @@ export interface TrenchToken {
   discoveredAt: number; // epoch ms
   isLive?: boolean;
   rugChecked?: boolean;
+  rugDangerRisks?: string[];
+  topHolderOwners?: string[];
 }
 
 export interface TerminalStageClassification {
@@ -526,14 +528,18 @@ export interface PriceTickValidation {
  * while Market Cap drops or remains flat).
  */
 export function validatePositionPriceTick(
-  pos: Pick<ActivePosition, 'entryPriceUsd' | 'entryMcUsd' | 'poolAddress'>,
-  live: LivePriceQuote
+  pos: Pick<ActivePosition, 'entryPriceUsd' | 'entryMcUsd' | 'poolAddress'> & { openedAt?: number },
+  live: LivePriceQuote,
+  nowMs = Date.now()
 ): PriceTickValidation {
   if (!Number.isFinite(live.priceUsd) || live.priceUsd <= 0) {
     return { valid: false, reason: 'Invalid zero/non-finite live price' };
   }
 
   const priceRatio = pos.entryPriceUsd > 0 ? live.priceUsd / pos.entryPriceUsd : 1;
+  const heldSeconds = typeof pos.openedAt === 'number' && pos.openedAt > 0
+    ? Math.max(0, (nowMs - pos.openedAt) / 1000)
+    : null;
 
   if (pos.entryPriceUsd > 0 && pos.entryMcUsd > 0 && live.marketCapUsd > 0) {
     const mcRatio = live.marketCapUsd / pos.entryMcUsd;
@@ -561,6 +567,19 @@ export function validatePositionPriceTick(
         reason: `Unverified pool switch spike (${priceRatio.toFixed(2)}x without MarketCap anchor)`,
       };
     }
+    if (heldSeconds !== null && heldSeconds < 60 && priceRatio > 3.5) {
+      return {
+        valid: false,
+        reason: `Anomalous early pool-switch spike (${priceRatio.toFixed(2)}x in ${Math.round(heldSeconds)}s)`,
+      };
+    }
+  }
+
+  if (heldSeconds !== null && heldSeconds < 25 && priceRatio > 5.0) {
+    return {
+      valid: false,
+      reason: `Unrealistic instant price spike (${priceRatio.toFixed(2)}x in ${Math.round(heldSeconds)}s)`,
+    };
   }
 
   return { valid: true };
@@ -871,11 +890,23 @@ export function evaluateRiskGuard(
   const liqMcRatioPct = token.marketCapUsd > 0 ? (token.liquidityUsd / token.marketCapUsd) * 100 : 0;
   const bsRatio = token.sells5m > 0 ? token.buys5m / token.sells5m : token.buys5m;
 
+  if (token.rugDangerRisks && token.rugDangerRisks.length > 0) {
+    reasons.push(`RugCheck alerte critique (${token.rugDangerRisks.slice(0, 2).join(', ')})`);
+  }
   if (token.top10HoldersPct > maxTop10) {
     reasons.push(`Top 10 concentration too high (${token.top10HoldersPct.toFixed(1)}% > ${maxTop10}%)`);
   }
   if (token.bundledWallets >= 4) {
     reasons.push(`Bundling detected (${token.bundledWallets} split wallets)`);
+  }
+  if ((token.bundlesHoldingPct ?? 0) > Math.min(25, filters.soon.maxBundlesHoldingPct)) {
+    reasons.push(`Bundles/Insiders too high (${(token.bundlesHoldingPct ?? 0).toFixed(1)}% > ${Math.min(25, filters.soon.maxBundlesHoldingPct)}%)`);
+  }
+  if ((token.snipersHoldingPct ?? 0) > filters.soon.maxSnipersHoldingPct) {
+    reasons.push(`Snipers holding too high (${(token.snipersHoldingPct ?? 0).toFixed(1)}% > ${filters.soon.maxSnipersHoldingPct}%)`);
+  }
+  if ((token.devHoldingPct ?? 0) > filters.soon.maxDevHoldingPct) {
+    reasons.push(`Dev holding too high (${(token.devHoldingPct ?? 0).toFixed(1)}% > ${filters.soon.maxDevHoldingPct}%)`);
   }
   if (token.liquidityUsd < minLiq) {
     reasons.push(`Liquidity too thin ($${Math.round(token.liquidityUsd).toLocaleString()} < $${minLiq.toLocaleString()})`);
@@ -1411,6 +1442,7 @@ export function evaluateFiveAgentSquad(
   const chainPass =
     token.rugChecked === true &&
     !token.rugged &&
+    !(token.rugDangerRisks && token.rugDangerRisks.length > 0) &&
     !hasUnlockedLp &&
     !abnormalWashRatio &&
     !token.mintAuthorityActive &&

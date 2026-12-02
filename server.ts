@@ -34,6 +34,7 @@ import {
 } from './src/lib/tradingEngine';
 import {
   IGNORED_MINTS,
+  checkCommonFunderCluster,
   fetchLiveMarketSnapshot,
   fetchLiveTokenPrices,
   fetchLiveWalletSwapsFromRpc,
@@ -890,7 +891,7 @@ async function syncLivePositionPrices(): Promise<string[]> {
         if (!live || live.priceUsd <= 0) {
           pos.stalePriceMisses = (pos.stalePriceMisses ?? 0) + 1;
         } else {
-          const tickCheck = validatePositionPriceTick(pos, live);
+          const tickCheck = validatePositionPriceTick(pos, live, nowMs);
           if (!tickCheck.valid) {
             pos.stalePriceMisses = (pos.stalePriceMisses ?? 0) + 1;
           } else {
@@ -1216,6 +1217,58 @@ function findNextCandidateForBot(
   );
 }
 
+async function verifyCandidateLiveAndAntiSybil(
+  bot: ArenaBotRuntime,
+  candidate: TrenchToken
+): Promise<{ ok: boolean; token: TrenchToken; reason?: string }> {
+  const fresh = await fetchSingleLiveToken(
+    candidate.mint,
+    candidate.kolSignals,
+    bot.config.terminalFilters
+  );
+  if (!fresh || fresh.priceUsd <= 0 || fresh.liquidityUsd < 1500) {
+    return {
+      ok: false,
+      token: candidate,
+      reason: 'Cotation live indisponible ou liquidité asséchée (< $1,500) au moment de l’achat',
+    };
+  }
+
+  // Update shared trenchFeed snapshot so other bots in the round don't evaluate stale prices
+  const idx = trenchFeed.findIndex((t) => t.mint === fresh.mint);
+  if (idx !== -1) {
+    trenchFeed[idx] = fresh;
+  }
+
+  if (
+    candidate.poolAddress &&
+    fresh.poolAddress &&
+    candidate.poolAddress !== fresh.poolAddress &&
+    candidate.marketCapUsd > 0 &&
+    fresh.marketCapUsd > candidate.marketCapUsd * 2.0
+  ) {
+    return {
+      ok: false,
+      token: fresh,
+      reason: `Migration/changement de pool détecté ($${Math.round(candidate.marketCapUsd / 1000)}k -> $${Math.round(fresh.marketCapUsd / 1000)}k) — entrée bloquée`,
+    };
+  }
+
+  const cluster = await checkCommonFunderCluster(
+    fresh.mint,
+    fresh.topHolderOwners || candidate.topHolderOwners || []
+  );
+  if (cluster.suspicious) {
+    return {
+      ok: false,
+      token: fresh,
+      reason: cluster.reason || 'Cluster Sybil / Funder commun détecté sur les top holders',
+    };
+  }
+
+  return { ok: true, token: fresh };
+}
+
 async function evaluateBaselineBotCycle(
   bot: ArenaBotRuntime,
   candidate: TrenchToken
@@ -1226,66 +1279,112 @@ async function evaluateBaselineBotCycle(
   pruneBotEvaluatedMints(bot);
 
   const { metrics } = getBotPortfolioState(bot);
-  const verdict = evaluateFiveAgentSquad(
-    candidate,
+  let effectiveCandidate = candidate;
+  let effectiveStageInfo = stageInfo;
+  let verdict = evaluateFiveAgentSquad(
+    effectiveCandidate,
     bot.config,
     metrics,
-    bot.activePositions.has(candidate.mint),
+    bot.activePositions.has(effectiveCandidate.mint),
     undefined
   );
 
+  let liveGuardVeto: string | null = null;
+  if (verdict.approved) {
+    const liveCheck = await verifyCandidateLiveAndAntiSybil(bot, effectiveCandidate);
+    effectiveCandidate = liveCheck.token;
+    effectiveStageInfo = classifyTerminalToken(effectiveCandidate, bot.config.terminalFilters);
+    if (!liveCheck.ok) {
+      liveGuardVeto = liveCheck.reason || 'Rejet vérification live/Sybil';
+    } else {
+      verdict = evaluateFiveAgentSquad(
+        effectiveCandidate,
+        bot.config,
+        metrics,
+        bot.activePositions.has(effectiveCandidate.mint),
+        undefined
+      );
+      if (!verdict.approved) {
+        liveGuardVeto =
+          verdict.steps.find((s) => s.verdict === 'VETO')?.summary ||
+          'Rejeté après rafraîchissement live';
+      }
+    }
+  }
+
   let outcome: SquadCycleReport['outcome'] = 'VETOED';
 
-  if (verdict.approved) {
+  if (verdict.approved && !liveGuardVeto) {
     const buyCost = computeRealisticExecutionCost({
       solAmount: verdict.allocatedSol,
-      liquidityUsd: candidate.liquidityUsd,
+      liquidityUsd: effectiveCandidate.liquidityUsd,
       side: 'BUY',
       solPriceUsd: Number(process.env.SOL_PRICE_USD || 185),
     });
-    const execPrice = candidate.priceUsd * buyCost.effectivePriceMult;
+    const execPrice = effectiveCandidate.priceUsd * buyCost.effectivePriceMult;
     const netInvested = Number(Math.max(0.01, verdict.allocatedSol - buyCost.totalFeeSol).toFixed(4));
     const buyFeeRounded = Number(buyCost.totalFeeSol.toFixed(4));
-    bot.activePositions.set(candidate.mint, {
-      mint: candidate.mint,
-      ticker: candidate.ticker,
-      name: candidate.name,
-      poolAddress: candidate.poolAddress,
+    bot.activePositions.set(effectiveCandidate.mint, {
+      mint: effectiveCandidate.mint,
+      ticker: effectiveCandidate.ticker,
+      name: effectiveCandidate.name,
+      poolAddress: effectiveCandidate.poolAddress,
       entryPriceUsd: execPrice,
       currentPriceUsd: execPrice,
-      entryMcUsd: candidate.marketCapUsd,
-      currentMcUsd: candidate.marketCapUsd,
+      entryMcUsd: effectiveCandidate.marketCapUsd,
+      currentMcUsd: effectiveCandidate.marketCapUsd,
       investedSol: netInvested,
       remainingSol: netInvested,
-      liquidityUsd: candidate.liquidityUsd,
+      liquidityUsd: effectiveCandidate.liquidityUsd,
       pnlPct: 0,
       tp1Hit: false,
       botStopLossPct: verdict.botStopLossPct,
-      score: candidate.agentScore,
-      kols: candidate.kolSignals.map((k) => k.name),
+      score: effectiveCandidate.agentScore,
+      kols: effectiveCandidate.kolSignals.map((k) => k.name),
       openedAt: Date.now(),
       exitPlan: `TP1 ${bot.config.tp1Multiple}x (${bot.config.tp1SellPct}%) -> TP2 $${Math.round(bot.config.tp2TargetMcUsd / 1000)}k MC`,
-      terminalStage: stageInfo.stage,
+      terminalStage: effectiveStageInfo.stage,
     });
     appendBotTradeRecord(bot, {
       id: `sq-buy-${bot.botId}-${Date.now()}`,
       timestamp: new Date().toISOString(),
       action: 'BUY',
-      mint: candidate.mint,
-      ticker: candidate.ticker,
+      mint: effectiveCandidate.mint,
+      ticker: effectiveCandidate.ticker,
       priceUsd: execPrice,
-      mcUsd: candidate.marketCapUsd,
+      mcUsd: effectiveCandidate.marketCapUsd,
       amountSol: netInvested,
       pnlSol: 0,
       pnlPct: 0,
       feesSol: buyFeeRounded,
-      reason: `[${stageInfo.stage}] SQUAD_${verdict.convictionTier} (${verdict.allocationPct}% · Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${verdict.botStopLossPct}%)`,
-      kols: candidate.kolSignals.map((k) => k.name),
-      terminalStage: stageInfo.stage,
+      reason: `[${effectiveStageInfo.stage}] SQUAD_${verdict.convictionTier} (${verdict.allocationPct}% · Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${verdict.botStopLossPct}%)`,
+      kols: effectiveCandidate.kolSignals.map((k) => k.name),
+      terminalStage: effectiveStageInfo.stage,
     });
-    bot.lastDecisionNote = `BUY $${candidate.ticker} (${verdict.allocationPct}% · ${netInvested.toFixed(4)} SOL)`;
+    bot.lastDecisionNote = `BUY $${effectiveCandidate.ticker} (${verdict.allocationPct}% · ${netInvested.toFixed(4)} SOL)`;
     outcome = 'PAPER_BUY';
   } else {
+    if (liveGuardVeto) {
+      verdict = {
+        ...verdict,
+        approved: false,
+        allocatedSol: 0,
+        allocationPct: 0,
+        convictionTier: 'REJECTED',
+        steps: [
+          ...verdict.steps.filter((s) => s.agentId !== 'risk'),
+          {
+            agentId: 'risk',
+            agentName: '04. Live Quote & Anti-Sybil Guard',
+            roleTitle: 'Cotation Live & Funder Cluster',
+            verdict: 'VETO',
+            metric: 'VETO Live',
+            summary: liveGuardVeto,
+            checks: [{ label: 'Live & Anti-Sybil', actual: 'VETO', target: 'Clean', passed: false }],
+          },
+        ],
+      };
+    }
     const scoutOk = verdict.steps.find((s) => s.agentId === 'scout')?.verdict === 'PASS';
     const prevRetries = bot.evaluatedRugRetryCounts.get(candidate.mint) ?? 0;
     if (
@@ -1424,12 +1523,76 @@ async function evaluateAiBotCycle(
     return cycle;
   }
 
+  // Live market verification + Helius Sybil funder-cluster check BEFORE calling FreeLLMAPI
+  const liveVerify = await verifyCandidateLiveAndAntiSybil(bot, candidate);
+  const liveCandidate = liveVerify.token;
+  let postLiveVeto: string | null = liveVerify.ok ? null : (liveVerify.reason || 'Rejet live/Sybil');
+  let finalStage = preGate.stage;
+  if (!postLiveVeto) {
+    const refreshedGate = evaluateAiBotPreSafetyGate({
+      botId: bot.botId,
+      token: liveCandidate,
+      config: bot.config,
+      metrics: {
+        solBalance: metrics.solBalance,
+        availableSol: metrics.availableSol,
+        dailyDrawdownPct: metrics.dailyDrawdownPct,
+        activePositionsCount: positionsArr.length,
+        lockedSol: metrics.lockedSol,
+      },
+      alreadyOpen: bot.activePositions.has(liveCandidate.mint),
+      respectsTerminalFilters: BOT_COMPETITORS[bot.botId].respectsTerminalFilters,
+    });
+    finalStage = refreshedGate.stage;
+    if (!refreshedGate.passed) {
+      postLiveVeto = refreshedGate.reasons.join(' · ');
+    }
+  }
+  if (postLiveVeto) {
+    if (!bot.rejectedTokens.some((r) => r.mint === liveCandidate.mint && r.reason === postLiveVeto)) {
+      bot.rejectedTokens.unshift({
+        timestamp: new Date().toISOString(),
+        mint: liveCandidate.mint,
+        ticker: liveCandidate.ticker,
+        score: liveCandidate.agentScore,
+        mcUsd: liveCandidate.marketCapUsd,
+        reason: postLiveVeto,
+      });
+      if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
+    }
+    bot.lastDecisionNote = `Live Guard VETO $${liveCandidate.ticker}: ${postLiveVeto}`;
+    const cycle = buildArenaSquadReport({
+      token: liveCandidate,
+      stage: finalStage,
+      provider: `${BOT_COMPETITORS[bot.botId].shortName} (Live & Anti-Sybil Guard)`,
+      approved: false,
+      allocatedSol: 0,
+      allocationPct: 0,
+      convictionTier: 'REJECTED',
+      steps: [
+        {
+          agentId: 'risk',
+          agentName: 'Live Quote & Anti-Sybil Guard',
+          roleTitle: 'Cotation Live & Funder Cluster',
+          verdict: 'VETO',
+          metric: 'VETO Live',
+          summary: postLiveVeto,
+          checks: [{ label: 'Live & Anti-Sybil', actual: 'VETO', target: 'Clean', passed: false }],
+        },
+      ],
+    });
+    bot.squadCycles.unshift(cycle);
+    if (bot.squadCycles.length > 250) bot.squadCycles.pop();
+    persistPaperLedger();
+    return cycle;
+  }
+
   // Strict fairness rule: if FreeLLMAPI is unavailable or rate-limited, pause AI BUYs cleanly (zero local fallback buys)
   const canCall = freeLlmTracker.canAttempt() && (await checkFreeLlmCached());
   if (!canCall) {
     bot.lastAiStatus = 'PAUSED_API_LIMIT';
     bot.apiPausedCycles += 1;
-    bot.evaluatedLiveMints.delete(candidate.mint);
+    bot.evaluatedLiveMints.delete(liveCandidate.mint);
     bot.lastDecisionNote = 'Achats IA en pause (FreeLLMAPI indisponible/limité — aucune bascule locale).';
     persistPaperLedger();
     return null;
@@ -1438,8 +1601,8 @@ async function evaluateAiBotCycle(
   const cfg = getFreeLlmConfig();
   const promptMessages = buildArenaBotPrompt({
     botId: bot.botId,
-    token: candidate,
-    stage: preGate.stage,
+    token: liveCandidate,
+    stage: finalStage,
     lessons: bot.postMortemLessons,
     recentTrades: bot.tradeHistory,
     metrics,
@@ -1456,7 +1619,7 @@ async function evaluateAiBotCycle(
     cachedFreeLlmStatus = { ok: false, checkedAt: Date.now() };
     bot.lastAiStatus = 'PAUSED_API_LIMIT';
     bot.apiPausedCycles += 1;
-    bot.evaluatedLiveMints.delete(candidate.mint);
+    bot.evaluatedLiveMints.delete(liveCandidate.mint);
     bot.lastDecisionNote = `Pause API FreeLLMAPI (${chatRes.error || 'timeout/429'})`;
     persistPaperLedger();
     return null;
@@ -1473,16 +1636,16 @@ async function evaluateAiBotCycle(
   const steps: AgentStepReport[] = [
     {
       agentId: 'risk',
-      agentName: 'Anti-Rug Pre-Gate',
-      roleTitle: 'Sécurité On-Chain & LP',
+      agentName: 'Anti-Rug & Anti-Sybil Guard',
+      roleTitle: 'Sécurité On-Chain, LP & Live Quote',
       verdict: 'PASS',
-      metric: `${preGate.stage} · Clean`,
-      summary: `RugCheck & sécurité validés (${preGate.stage})`,
+      metric: `${finalStage} · Clean`,
+      summary: `RugCheck, Helius Cluster & Cotation live validés (${finalStage})`,
       checks: [
-        { label: 'RugCheck', actual: 'Clean', target: 'Clean', passed: true },
+        { label: 'RugCheck & Sybil', actual: 'Clean', target: 'Clean', passed: true },
         {
           label: 'Liquidité',
-          actual: `$${Math.round(candidate.liquidityUsd).toLocaleString()}`,
+          actual: `$${Math.round(liveCandidate.liquidityUsd).toLocaleString()}`,
           target: '>= $1,500',
           passed: true,
         },
@@ -1533,28 +1696,66 @@ async function evaluateAiBotCycle(
       checks: [{ label: 'Décision IA', actual: 'VETO', target: 'BUY', passed: false }],
     });
   } else {
-    const sizing = resolveAiDecisionSizing({
-      decision: parsed,
-      token: candidate,
-      config: bot.config,
-      metrics: {
-        solBalance: metrics.solBalance,
-        availableSol: metrics.availableSol,
-        lockedSol: metrics.lockedSol,
-      },
-    });
+    // Re-check live price right after FreeLLMAPI latency so sudden migration/pumps during the LLM call cannot create phantom fills
+    const postLlmQuotes = await fetchLiveTokenPrices(
+      [liveCandidate.mint],
+      liveCandidate.poolAddress ? new Map([[liveCandidate.mint, liveCandidate.poolAddress]]) : undefined
+    );
+    const postLlmLive = postLlmQuotes.get(liveCandidate.mint);
+    const postLlmDrained = Boolean(
+      postLlmLive && postLlmLive.liquidityUsd > 0 && postLlmLive.liquidityUsd < 1500
+    );
+    const postLlmMigratedSpike = Boolean(
+      postLlmLive &&
+      liveCandidate.poolAddress &&
+      postLlmLive.pairAddress &&
+      postLlmLive.pairAddress !== liveCandidate.poolAddress &&
+      liveCandidate.marketCapUsd > 0 &&
+      postLlmLive.marketCapUsd > liveCandidate.marketCapUsd * 1.8
+    );
+    const execCandidate: TrenchToken =
+      postLlmLive && postLlmLive.priceUsd > 0
+        ? {
+            ...liveCandidate,
+            priceUsd: postLlmLive.priceUsd,
+            marketCapUsd: postLlmLive.marketCapUsd > 0 ? postLlmLive.marketCapUsd : liveCandidate.marketCapUsd,
+            liquidityUsd: postLlmLive.liquidityUsd > 0 ? postLlmLive.liquidityUsd : liveCandidate.liquidityUsd,
+            poolAddress: postLlmLive.pairAddress || liveCandidate.poolAddress,
+          }
+        : liveCandidate;
+
+    const sizing = postLlmDrained || postLlmMigratedSpike
+      ? {
+          canExecute: false as const,
+          allocatedSol: 0,
+          allocationPct: 0,
+          convictionTier: 'REJECTED' as const,
+          reason: postLlmDrained
+            ? 'Liquidité tombée < $1,500 pendant la décision IA'
+            : 'Migration/changement de pool pendant la décision IA — entrée bloquée',
+        }
+      : resolveAiDecisionSizing({
+          decision: parsed,
+          token: execCandidate,
+          config: bot.config,
+          metrics: {
+            solBalance: metrics.solBalance,
+            availableSol: metrics.availableSol,
+            lockedSol: metrics.lockedSol,
+          },
+        });
     if (!sizing.canExecute) {
       const vetoReason = sizing.reason || 'Sizing IA refusé par Reserve Floor';
       bot.rejectedTokens.unshift({
         timestamp: new Date().toISOString(),
-        mint: candidate.mint,
-        ticker: candidate.ticker,
-        score: candidate.agentScore,
-        mcUsd: candidate.marketCapUsd,
+        mint: execCandidate.mint,
+        ticker: execCandidate.ticker,
+        score: execCandidate.agentScore,
+        mcUsd: execCandidate.marketCapUsd,
         reason: vetoReason,
       });
       if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
-      bot.lastDecisionNote = `VETO $${candidate.ticker}: ${vetoReason}`;
+      bot.lastDecisionNote = `VETO $${execCandidate.ticker}: ${vetoReason}`;
       steps.push({
         agentId: 'executor',
         agentName: 'Reserve Floor & AMM Friction',
@@ -1572,56 +1773,56 @@ async function evaluateAiBotCycle(
 
       const buyCost = computeRealisticExecutionCost({
         solAmount: allocatedSol,
-        liquidityUsd: candidate.liquidityUsd,
+        liquidityUsd: execCandidate.liquidityUsd,
         side: 'BUY',
         solPriceUsd: Number(process.env.SOL_PRICE_USD || 185),
       });
-      const execPrice = candidate.priceUsd * buyCost.effectivePriceMult;
+      const execPrice = execCandidate.priceUsd * buyCost.effectivePriceMult;
       const netInvested = Number(Math.max(0.01, allocatedSol - buyCost.totalFeeSol).toFixed(4));
       const buyFeeRounded = Number(buyCost.totalFeeSol.toFixed(4));
 
-      bot.entryReasoningByMint.set(candidate.mint, parsed.reasoning);
-      bot.activePositions.set(candidate.mint, {
-        mint: candidate.mint,
-        ticker: candidate.ticker,
-        name: candidate.name,
-        poolAddress: candidate.poolAddress,
+      bot.entryReasoningByMint.set(execCandidate.mint, parsed.reasoning);
+      bot.activePositions.set(execCandidate.mint, {
+        mint: execCandidate.mint,
+        ticker: execCandidate.ticker,
+        name: execCandidate.name,
+        poolAddress: execCandidate.poolAddress,
         entryPriceUsd: execPrice,
         currentPriceUsd: execPrice,
-        entryMcUsd: candidate.marketCapUsd,
-        currentMcUsd: candidate.marketCapUsd,
+        entryMcUsd: execCandidate.marketCapUsd,
+        currentMcUsd: execCandidate.marketCapUsd,
         investedSol: netInvested,
         remainingSol: netInvested,
-        liquidityUsd: candidate.liquidityUsd,
+        liquidityUsd: execCandidate.liquidityUsd,
         pnlPct: 0,
         tp1Hit: false,
         botStopLossPct: parsed.stopLossPct,
         tp1Multiple: parsed.tp1Multiple,
         tp2TargetMcUsd: parsed.tp2TargetMcUsd,
         timeStopMinutes: parsed.timeStopMinutes,
-        score: candidate.agentScore,
-        kols: candidate.kolSignals.map((k) => k.name),
+        score: execCandidate.agentScore,
+        kols: execCandidate.kolSignals.map((k) => k.name),
         openedAt: Date.now(),
         exitPlan: `IA TP1 ${parsed.tp1Multiple}x · TP2 $${Math.round(parsed.tp2TargetMcUsd / 1000)}k · SL ${parsed.stopLossPct}% · TS ${parsed.timeStopMinutes}m`,
-        terminalStage: preGate.stage,
+        terminalStage: finalStage,
       });
       appendBotTradeRecord(bot, {
         id: `sq-buy-${bot.botId}-${Date.now()}`,
         timestamp: new Date().toISOString(),
         action: 'BUY',
-        mint: candidate.mint,
-        ticker: candidate.ticker,
+        mint: execCandidate.mint,
+        ticker: execCandidate.ticker,
         priceUsd: execPrice,
-        mcUsd: candidate.marketCapUsd,
+        mcUsd: execCandidate.marketCapUsd,
         amountSol: netInvested,
         pnlSol: 0,
         pnlPct: 0,
         feesSol: buyFeeRounded,
-        reason: `[${preGate.stage}] IA_${convictionTier} (${allocationPct}% · Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${parsed.stopLossPct}%) · ${parsed.reasoning.slice(0, 90)}`,
-        kols: candidate.kolSignals.map((k) => k.name),
-        terminalStage: preGate.stage,
+        reason: `[${finalStage}] IA_${convictionTier} (${allocationPct}% · Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${parsed.stopLossPct}%) · ${parsed.reasoning.slice(0, 90)}`,
+        kols: execCandidate.kolSignals.map((k) => k.name),
+        terminalStage: finalStage,
       });
-      bot.lastDecisionNote = `BUY $${candidate.ticker} (${allocationPct}% · ${netInvested.toFixed(4)} SOL): ${parsed.reasoning}`;
+      bot.lastDecisionNote = `BUY $${execCandidate.ticker} (${allocationPct}% · ${netInvested.toFixed(4)} SOL): ${parsed.reasoning}`;
       steps.push({
         agentId: 'executor',
         agentName: `Décideur ${BOT_COMPETITORS[bot.botId].shortName}`,
@@ -1648,8 +1849,8 @@ async function evaluateAiBotCycle(
   }
 
   const cycle = buildArenaSquadReport({
-    token: candidate,
-    stage: preGate.stage,
+    token: liveCandidate,
+    stage: finalStage,
     provider: providerLabel,
     approved,
     allocatedSol,
@@ -2159,6 +2360,24 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
   }
   if (!token) {
     res.status(404).json({ error: 'Token introuvable sur DexScreener pour le moment.' });
+    return;
+  }
+
+  const liveCheck = await verifyCandidateLiveAndAntiSybil(bot, token);
+  token = liveCheck.token;
+  if (!liveCheck.ok) {
+    const vetoReason = liveCheck.reason || 'Rejet vérification live/Sybil';
+    bot.rejectedTokens.unshift({
+      timestamp: new Date().toISOString(),
+      mint: token.mint,
+      ticker: token.ticker,
+      score: token.agentScore,
+      mcUsd: token.marketCapUsd,
+      reason: vetoReason,
+    });
+    if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
+    persistPaperLedger();
+    res.status(400).json({ approved: false, reasons: [vetoReason] });
     return;
   }
 

@@ -378,8 +378,26 @@ export function evaluateAiBotPreSafetyGate(params: {
       `LP non verrouillée (${typeof token.lpLockedPct === 'number' ? `${token.lpLockedPct}%` : 'unlocked'})`
     );
   }
+  if (token.rugDangerRisks && token.rugDangerRisks.length > 0) {
+    reasons.push(`RugCheck danger (${token.rugDangerRisks.slice(0, 2).join(', ')})`);
+  }
   if (token.bundledWallets >= 4) {
     reasons.push(`Bundling détecté (${token.bundledWallets} wallets)`);
+  }
+  if ((token.bundlesHoldingPct ?? 0) > Math.min(25, filters.soon.maxBundlesHoldingPct)) {
+    reasons.push(
+      `Bundles/Insiders trop élevés (${(token.bundlesHoldingPct ?? 0).toFixed(1)}% > ${Math.min(25, filters.soon.maxBundlesHoldingPct)}%)`
+    );
+  }
+  if ((token.snipersHoldingPct ?? 0) > filters.soon.maxSnipersHoldingPct) {
+    reasons.push(
+      `Snipers trop élevés (${(token.snipersHoldingPct ?? 0).toFixed(1)}% > ${filters.soon.maxSnipersHoldingPct}%)`
+    );
+  }
+  if ((token.devHoldingPct ?? 0) > filters.soon.maxDevHoldingPct) {
+    reasons.push(
+      `Dev holding trop élevé (${(token.devHoldingPct ?? 0).toFixed(1)}% > ${filters.soon.maxDevHoldingPct}%)`
+    );
   }
   const maxTop10 = config.maxTop10Pct ?? 25;
   if (token.top10HoldersPct > maxTop10) {

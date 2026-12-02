@@ -69,6 +69,8 @@ export interface RugCheckSummary {
   lpLockedPct?: number;
   lpUnlocked?: boolean;
   risks: string[];
+  dangerRisks?: string[];
+  topHolderOwners?: string[];
   fetchedAt: number;
 }
 
@@ -150,19 +152,29 @@ export function analyzeRugCheckHolders(topHolders: RugCheckTopHolder[]): {
 
   // Exclude index 0 (Bonding Curve / Raydium / PumpSwap LP holding 20-85% of supply)
   const nonLpTop10 = valid.slice(1, 11);
+  const nonLpTop15 = valid.slice(1, 16);
   const top10HoldersPct = Number(
     nonLpTop10.reduce((sum, p) => sum + p, 0).toFixed(1)
   );
 
   let bundledWallets = 0;
-  for (let i = 0; i < nonLpTop10.length; i++) {
-    const basePct = nonLpTop10[i];
+  for (let i = 0; i < nonLpTop15.length; i++) {
+    const basePct = nonLpTop15[i];
     if (basePct < 0.4) continue;
-    const similar = nonLpTop10.filter(
+    const similarExact = nonLpTop15.filter(
       (x) => Math.abs(x - basePct) / basePct <= 0.015
     ).length;
-    if (similar >= 4 && similar > bundledWallets) {
-      bundledWallets = similar;
+    if (similarExact >= 4 && similarExact > bundledWallets) {
+      bundledWallets = similarExact;
+    }
+    // Catch Sybil farms using slight randomized buy sizes (e.g. 2.8%..3.2% each, ±12%)
+    if (basePct >= 1.2) {
+      const similarSybil = nonLpTop15.filter(
+        (x) => x >= 1.2 && Math.abs(x - basePct) / basePct <= 0.12
+      ).length;
+      if (similarSybil >= 4 && similarSybil > bundledWallets) {
+        bundledWallets = similarSybil;
+      }
     }
   }
 
@@ -179,6 +191,7 @@ export function analyzeRugCheckTerminalMetrics(
   devHoldingPct: number;
   snipersHoldingPct: number;
   bundlesHoldingPct: number;
+  topHolderOwners: string[];
 } {
   const base = analyzeRugCheckHolders(topHolders);
   const sortedHolders = [...(topHolders || [])]
@@ -191,12 +204,21 @@ export function analyzeRugCheckTerminalMetrics(
       devHoldingPct: 0,
       snipersHoldingPct: 0,
       bundlesHoldingPct: 0,
+      topHolderOwners: [],
     };
   }
 
   // Exclude index 0 (Bonding Curve / Raydium / PumpSwap LP)
   const nonLp = sortedHolders.slice(1);
   const cleanCreator = (creator || '').trim();
+  const topHolderOwners: string[] = [];
+  for (const h of nonLp.slice(0, 10)) {
+    const owner = (h.owner || h.address || '').trim();
+    if (owner && !topHolderOwners.includes(owner)) {
+      topHolderOwners.push(owner);
+      if (topHolderOwners.length >= 8) break;
+    }
+  }
 
   let devHoldingPct = 0;
   let snipersHoldingPct = 0;
@@ -218,7 +240,8 @@ export function analyzeRugCheckTerminalMetrics(
       const clusterMatches: number[] = [];
       for (let j = 0; j < Math.min(15, nonLp.length); j++) {
         const otherPct = Number(nonLp[j].pct ?? 0);
-        if (Math.abs(otherPct - pct) / pct <= 0.015) {
+        const tol = pct >= 1.2 && otherPct >= 1.2 ? 0.12 : 0.015;
+        if (Math.abs(otherPct - pct) / pct <= tol) {
           clusterMatches.push(j);
         }
       }
@@ -249,6 +272,7 @@ export function analyzeRugCheckTerminalMetrics(
     devHoldingPct: Math.min(100, Number(devHoldingPct.toFixed(1))),
     snipersHoldingPct: Math.min(100, Number(snipersHoldingPct.toFixed(1))),
     bundlesHoldingPct,
+    topHolderOwners,
   };
 }
 
@@ -526,6 +550,8 @@ export function mapDexAndGeckoToTrenchToken(params: {
     discoveredAt: createdMs,
     isLive: true,
     rugChecked: Boolean(rug),
+    rugDangerRisks: rug?.dangerRisks?.length ? rug.dangerRisks : undefined,
+    topHolderOwners: rug?.topHolderOwners?.length ? rug.topHolderOwners : undefined,
   };
 
   baseToken.terminalStage = classifyTerminalToken(baseToken, params.terminalFilters).stage;
@@ -613,6 +639,18 @@ export async function fetchRugCheckReport(mint: string): Promise<RugCheckSummary
     .filter((v) => Number.isFinite(v) && v >= 0);
   const lpLockedPct = lpPcts.length > 0 ? Number(Math.min(...lpPcts).toFixed(1)) : undefined;
   const risksList = (data.risks || []).map((r) => String(r.name || '')).filter(Boolean);
+  const dangerRisks = (data.risks || [])
+    .filter((r) => {
+      const lvl = String(r.level || '').toLowerCase();
+      const nm = String(r.name || '');
+      return (
+        lvl === 'danger' ||
+        /insider|bundle|sniper|single holder|high holder concentration|copycat|mintable|mutable metadata/i.test(nm)
+      );
+    })
+    .map((r) => String(r.name || ''))
+    .filter(Boolean)
+    .slice(0, 6);
   const lpUnlocked = risksList.some((r) => /lp\s*unlocked|unlocked\s*lp/i.test(r));
 
   const summary: RugCheckSummary = {
@@ -627,6 +665,8 @@ export async function fetchRugCheckReport(mint: string): Promise<RugCheckSummary
     lpLockedPct,
     lpUnlocked,
     risks: risksList.slice(0, 6),
+    dangerRisks,
+    topHolderOwners: holderStats.topHolderOwners,
     fetchedAt: Date.now(),
   };
 
@@ -727,7 +767,8 @@ export async function fetchPoolOhlcvCandles(poolAddress: string): Promise<OhlcvC
 
 export async function fetchSingleLiveToken(
   mint: string,
-  kolSignals: KolSignal[] = []
+  kolSignals: KolSignal[] = [],
+  terminalFilters?: Partial<TerminalFiltersConfig>
 ): Promise<TrenchToken | null> {
   if (!mint || IGNORED_MINTS.has(mint)) return null;
   const [pairs, rug] = await Promise.all([
@@ -738,17 +779,146 @@ export async function fetchSingleLiveToken(
     fetchRugCheckReport(mint),
   ]);
   if (!Array.isArray(pairs) || pairs.length === 0) return null;
-  const bestPair = [...pairs].sort(
-    (a, b) => Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0)
-  )[0];
+  const bestPair = [...pairs].sort((a, b) => {
+    const aPumpSwap = /pumpswap/i.test(a.dexId || '') && Number(a.liquidity?.usd || 0) >= 1000 ? 1 : 0;
+    const bPumpSwap = /pumpswap/i.test(b.dexId || '') && Number(b.liquidity?.usd || 0) >= 1000 ? 1 : 0;
+    if (aPumpSwap !== bPumpSwap) return bPumpSwap - aPumpSwap;
+    return Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0);
+  })[0];
   if (!bestPair) return null;
   const mapped = mapDexAndGeckoToTrenchToken({
     mint,
     pair: bestPair,
     rug,
     kolSignals,
+    terminalFilters,
   });
   return mapped.priceUsd > 0 ? mapped : null;
+}
+
+const KNOWN_CEX_AND_ROUTER_WALLETS = new Set([
+  '11111111111111111111111111111111',
+  '5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9', // Binance 2
+  '2ojv9BAiHUrvsm9gxDe7fJSzbNZSJcxZvf8dqmWGHG8S', // Binance 3
+  '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM', // Binance Hot
+  'H8sMJSCQxfKiFTCfDR3DUMLPwcRbM61LGFJ8N4dK3WjS', // Coinbase 1
+  '2AQdpHJ2JpcEgPiATUXjQxA8QmafFegfQwSLWSprPicm', // Coinbase 2
+  'GJRs4FwHtemZ5ZE9x3FNvJ8TMwitKTh21yxdRPqn7npE', // Coinbase Hot
+  '5VCwKtCXgCJ6kit5FybXjvriW3xELsFDhYrPSqtJNmcD', // OKX
+  'AC5RDfQFmDS1deWZos921JfqscXdByf8BKHs5ACWjtW2', // Bybit
+  'BmFdpraQhkiDQE6SnfG5omcA1VwzqfXrwtNYBwWTymy6', // KuCoin
+  'FWznbcNXWQuHTawe9RxvQ2LdCENssh12dsznf4RiouN5', // Kraken
+  'u6PJ8DtQuPFnfmwHbGFULQ4u4EgjDiyYKjVEsynXq2w',  // Gate.io
+  'ASTyfSima4LLAdDgoFGkgqoKowG1LZFDr9fAQrg7iaJZ', // MEXC
+  '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P',  // Pump.fun Program
+  'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',  // Jupiter v6
+]);
+
+const funderClusterCache = new Map<
+  string,
+  { checkedAt: number; result: { suspicious: boolean; sharedFunderCount: number; topFunder?: string; reason?: string } }
+>();
+
+function resolveHeliusApiKey(): string | null {
+  const direct = (process.env.HELIUS_API_KEY || '').trim();
+  if (direct) return direct;
+  const rpc = (process.env.HELIUS_RPC_URL || '').trim();
+  const match = rpc.match(/[?&]api-key=([^&]+)/i);
+  return match?.[1] ? match[1].trim() : null;
+}
+
+export async function checkCommonFunderCluster(
+  mint: string,
+  topHolderOwners: string[]
+): Promise<{ suspicious: boolean; sharedFunderCount: number; topFunder?: string; reason?: string }> {
+  if (!mint || !Array.isArray(topHolderOwners) || topHolderOwners.length < 3) {
+    return { suspicious: false, sharedFunderCount: 0 };
+  }
+
+  const cached = funderClusterCache.get(mint);
+  if (cached && Date.now() - cached.checkedAt < 10 * 60_000) {
+    return cached.result;
+  }
+
+  const apiKey = resolveHeliusApiKey();
+  if (!apiKey) {
+    return { suspicious: false, sharedFunderCount: 0 };
+  }
+
+  const owners = Array.from(new Set(topHolderOwners.map((o) => o.trim()).filter(Boolean))).slice(0, 7);
+  if (owners.length < 3) {
+    return { suspicious: false, sharedFunderCount: 0 };
+  }
+  const ownerSet = new Set(owners);
+  const funderHits = new Map<string, Set<string>>();
+
+  await Promise.all(
+    owners.map(async (owner) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      try {
+        const res = await fetch(
+          `https://api-mainnet.helius-rpc.com/v0/addresses/${encodeURIComponent(owner)}/transactions?api-key=${encodeURIComponent(apiKey)}&type=TRANSFER&limit=15`,
+          { signal: controller.signal, headers: { Accept: 'application/json' } }
+        );
+        if (!res.ok) return;
+        const txs = (await res.json()) as Array<{
+          feePayer?: string;
+          nativeTransfers?: Array<{ fromUserAccount?: string; toUserAccount?: string; amount?: number }>;
+        }>;
+        if (!Array.isArray(txs)) return;
+        for (const tx of txs) {
+          for (const nt of tx.nativeTransfers || []) {
+            const from = (nt.fromUserAccount || '').trim();
+            const to = (nt.toUserAccount || '').trim();
+            const lamports = Number(nt.amount || 0);
+            if (
+              to === owner &&
+              from &&
+              from !== owner &&
+              !ownerSet.has(from) &&
+              !KNOWN_CEX_AND_ROUTER_WALLETS.has(from) &&
+              lamports >= 20_000_000
+            ) {
+              const set = funderHits.get(from) || new Set<string>();
+              set.add(owner);
+              funderHits.set(from, set);
+            }
+          }
+        }
+      } catch {
+        // Ignore single-holder timeout
+      } finally {
+        clearTimeout(timer);
+      }
+    })
+  );
+
+  let topFunder = '';
+  let maxShared = 0;
+  for (const [funder, recipients] of funderHits.entries()) {
+    if (recipients.size > maxShared) {
+      maxShared = recipients.size;
+      topFunder = funder;
+    }
+  }
+
+  const result =
+    maxShared >= 3
+      ? {
+          suspicious: true,
+          sharedFunderCount: maxShared,
+          topFunder,
+          reason: `Cluster Sybil Helius : ${maxShared}/${owners.length} top holders financés par ${topFunder.slice(0, 5)}...${topFunder.slice(-4)}`,
+        }
+      : { suspicious: false, sharedFunderCount: maxShared, topFunder: topFunder || undefined };
+
+  funderClusterCache.set(mint, { checkedAt: Date.now(), result });
+  if (funderClusterCache.size > 200) {
+    const oldest = funderClusterCache.keys().next().value;
+    if (oldest) funderClusterCache.delete(oldest);
+  }
+  return result;
 }
 
 let geckoPollIndex = 0;
@@ -902,7 +1072,9 @@ export async function fetchLiveMarketSnapshot(params: {
           const prev = dexPairsByMint.get(m);
           const prevLiq = Number(prev?.liquidity?.usd || 0);
           const curLiq = Number(pair.liquidity?.usd || 0);
-          if (!prev || curLiq > prevLiq) {
+          const prevIsPumpFun = /pumpfun|pump\.fun/i.test(prev?.dexId || '');
+          const curIsPumpSwap = /pumpswap/i.test(pair.dexId || '') && curLiq >= 1000;
+          if (!prev || (curIsPumpSwap && prevIsPumpFun) || (!( /pumpswap/i.test(prev?.dexId || '') && prevLiq >= 1000 && /pumpfun|pump\.fun/i.test(pair.dexId || '') ) && curLiq > prevLiq)) {
             dexPairsByMint.set(m, pair);
           }
         }

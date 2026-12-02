@@ -395,6 +395,106 @@ test('fetchRugCheckReport & mapDexAndGeckoToTrenchToken detect rugged and unlock
   }
 });
 
+test('analyzeRugCheckTerminalMetrics catches SI-style +-12% Sybil holder farms and parses dangerRisks', async () => {
+  const holders = [
+    { owner: 'PumpSwapLP111', pct: 5.6 },
+    { owner: 'HolderA', pct: 3.18 },
+    { owner: 'HolderB', pct: 2.95 },
+    { owner: 'HolderC', pct: 3.04 },
+    { owner: 'HolderD', pct: 2.86 },
+    { owner: 'HolderE', pct: 1.9 },
+  ];
+  const stats = analyzeRugCheckTerminalMetrics(holders);
+  assert.ok(stats.bundledWallets >= 4, `expected >= 4 Sybil wallets, got ${stats.bundledWallets}`);
+  assert.ok(stats.bundlesHoldingPct >= 11, `expected >= 11% bundles, got ${stats.bundlesHoldingPct}`);
+  assert.equal(stats.topHolderOwners[0], 'HolderA');
+
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          mintAuthority: null,
+          freezeAuthority: null,
+          topHolders: holders,
+          risks: [{ name: 'High holder concentration', level: 'danger' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const rug = await fetchRugCheckReport('SybilMintTest11111111111111111111111111pump');
+    assert.ok(rug);
+    assert.ok(rug.dangerRisks?.includes('High holder concentration'));
+    assert.ok(rug.bundledWallets >= 4);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('checkCommonFunderCluster flags 3+ top holders funded by the same non-CEX wallet and ignores Binance hot wallet', async () => {
+  const { checkCommonFunderCluster } = await import('./liveSolanaFeed');
+  const originalFetch = globalThis.fetch;
+  const prevKey = process.env.HELIUS_API_KEY;
+  process.env.HELIUS_API_KEY = 'test-helius-key';
+
+  try {
+    const sybilFunder = 'Gqc7LsybilFunder11111111111111111111111JbkZ';
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const u = String(url);
+      const owner = u.split('/addresses/')[1]?.split('/')[0] || '';
+      return new Response(
+        JSON.stringify([
+          {
+            nativeTransfers: [
+              { fromUserAccount: sybilFunder, toUserAccount: owner, amount: 150_000_000 },
+            ],
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const flagged = await checkCommonFunderCluster('SybilClusterMint11111111111111111111pump', [
+      'W111111111111111111111111111111111111111111',
+      'W222222222222222222222222222222222222222222',
+      'W333333333333333333333333333333333333333333',
+      'W444444444444444444444444444444444444444444',
+    ]);
+    assert.equal(flagged.suspicious, true);
+    assert.equal(flagged.sharedFunderCount, 4);
+    assert.match(flagged.reason || '', /Cluster Sybil Helius/);
+
+    // CEX hot wallet (Binance 2) must NOT trigger Sybil cluster alert
+    const binanceHot = '5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9';
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const u = String(url);
+      const owner = u.split('/addresses/')[1]?.split('/')[0] || '';
+      return new Response(
+        JSON.stringify([
+          {
+            nativeTransfers: [
+              { fromUserAccount: binanceHot, toUserAccount: owner, amount: 500_000_000 },
+            ],
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const cleanCex = await checkCommonFunderCluster('CleanCexMint111111111111111111111111pump', [
+      'C111111111111111111111111111111111111111111',
+      'C222222222222222222222222222222222222222222',
+      'C333333333333333333333333333333333333333333',
+    ]);
+    assert.equal(cleanCex.suspicious, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevKey === undefined) delete process.env.HELIUS_API_KEY;
+    else process.env.HELIUS_API_KEY = prevKey;
+  }
+});
+
+
 
 
 

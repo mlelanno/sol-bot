@@ -10,7 +10,12 @@ import {
   type ArenaBotSummary,
   type PostMortemLesson,
 } from './arenaEngine';
-import { DEFAULT_TRADER_CONFIG, type PortfolioMetrics, type TrenchToken } from './tradingEngine';
+import {
+  DEFAULT_TRADER_CONFIG,
+  validatePositionPriceTick,
+  type PortfolioMetrics,
+  type TrenchToken,
+} from './tradingEngine';
 import { buildFullSessionExportMarkdown, runSelfLearningCycle } from './selfLearningEngine';
 
 const validPumpToken: TrenchToken = {
@@ -304,3 +309,44 @@ test('buildArenaComparativeMarkdown and buildFullSessionExportMarkdown generate 
   assert.match(singleBotMd, /Journal Post-Mortem IA/);
   assert.match(singleBotMd, /Cassure nette avec fort B\/S/);
 });
+
+test('Bot 4 AI Libre rejects dangerRisks, high bundles/snipers/dev %, and validatePositionPriceTick rejects 6s 10x pool-switch spike', () => {
+  const blockedVariants: Array<[string, Partial<TrenchToken>]> = [
+    ['rugDangerRisks', { rugDangerRisks: ['High holder concentration'] }],
+    ['bundlesHoldingPct', { bundlesHoldingPct: 28 }],
+    ['snipersHoldingPct', { snipersHoldingPct: 38 }],
+    ['devHoldingPct', { devHoldingPct: 18 }],
+  ];
+
+  for (const [label, patch] of blockedVariants) {
+    const res = evaluateAiBotPreSafetyGate({
+      botId: 'ai_pump_free',
+      token: { ...validPumpToken, ...patch },
+      config: DEFAULT_TRADER_CONFIG,
+      metrics: baseMetrics,
+      alreadyOpen: false,
+      respectsTerminalFilters: false,
+    });
+    assert.equal(res.passed, false, `Expected Bot 4 to reject ${label}`);
+  }
+
+  const now = Date.now();
+  const sixSecondSpike = validatePositionPriceTick(
+    {
+      entryPriceUsd: 0.00003,
+      entryMcUsd: 30_000,
+      poolAddress: 'OldPumpFunCurve111',
+      openedAt: now - 6_000,
+    },
+    {
+      priceUsd: 0.000318,
+      marketCapUsd: 318_000,
+      liquidityUsd: 46_400,
+      pairAddress: 'NewPumpSwapPool222',
+    },
+    now
+  );
+  assert.equal(sixSecondSpike.valid, false);
+  assert.match(sixSecondSpike.reason || '', /pool-switch spike/i);
+});
+
