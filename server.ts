@@ -260,12 +260,14 @@ const EVALUATED_MINT_TTL_MS = 3_600_000;
 const EVALUATED_RUG_RETRY_MS = 45_000;
 const evaluatedLiveMints = new Map<string, number>();
 const evaluatedLiveStages = new Map<string, string>();
+const evaluatedRugRetryCounts = new Map<string, number>();
 
 function pruneEvaluatedMints(nowMs = Date.now()): void {
   for (const [mint, at] of evaluatedLiveMints.entries()) {
     if (nowMs - at >= EVALUATED_MINT_TTL_MS) {
       evaluatedLiveMints.delete(mint);
       evaluatedLiveStages.delete(mint);
+      evaluatedRugRetryCounts.delete(mint);
     }
   }
 }
@@ -280,6 +282,7 @@ function hasRecentlyEvaluatedMint(
   if (nowMs - at >= EVALUATED_MINT_TTL_MS) {
     evaluatedLiveMints.delete(mint);
     evaluatedLiveStages.delete(mint);
+    evaluatedRugRetryCounts.delete(mint);
     return false;
   }
   const prevStage = evaluatedLiveStages.get(mint);
@@ -378,6 +381,17 @@ if (hydratedLedger) {
   replaySamples = hydratedLedger.replaySamples || [];
   autoEvolveEnabled = hydratedLedger.autoEvolveEnabled ?? true;
   evolutionLog = hydratedLedger.evolutionLog || [];
+  if (
+    traderConfig.terminalFilters?.strictOnly !== false &&
+    evolutionLog.length > 0 &&
+    (traderConfig.minLiquidityUsd ?? 4000) > 4000
+  ) {
+    // Heal pre-fix Auto-Evolve liquidity overrides that blocked NEW/SOON bonding curves
+    traderConfig.minLiquidityUsd = 4000;
+    traderConfig.maxTop10Pct = Math.max(20, traderConfig.maxTop10Pct ?? 25);
+    traderConfig.minBuySellRatio = Math.min(1.25, traderConfig.minBuySellRatio ?? 1.0);
+    traderConfig.minLiqMcRatioPct = Math.min(12, traderConfig.minLiqMcRatioPct ?? 8);
+  }
   const hasOosFields =
     hydratedLedger.learningState &&
     hydratedLedger.learningState.dailyReport &&
@@ -848,8 +862,16 @@ async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<Squa
     outcome = 'PAPER_BUY';
   } else {
     const scoutOk = verdict.steps.find((s) => s.agentId === 'scout')?.verdict === 'PASS';
-    if (scoutOk && candidate.rugChecked !== true && candidate.ageMinutes <= 20) {
-      // Allow fast 45s retry only when RugCheck is still indexing a fresh (<20m) token
+    const prevRetries = evaluatedRugRetryCounts.get(candidate.mint) ?? 0;
+    if (
+      scoutOk &&
+      candidate.rugChecked !== true &&
+      candidate.ageMinutes <= 20 &&
+      candidate.marketCapUsd <= 500_000 &&
+      prevRetries < 2
+    ) {
+      // Allow up to 2 fast 45s retries only when RugCheck is still indexing a fresh (<20m) trench token
+      evaluatedRugRetryCounts.set(candidate.mint, prevRetries + 1);
       evaluatedLiveMints.set(
         candidate.mint,
         Date.now() - (EVALUATED_MINT_TTL_MS - EVALUATED_RUG_RETRY_MS)
@@ -982,14 +1004,20 @@ function applyBoundedStrategyParams(params: StrategyParams, respectStrictTermina
     ? Math.max(45, traderConfig.maxTokenAgeMinutes)
     : Math.min(45, Math.max(2, Math.round(params.maxTokenAgeMinutes)));
   traderConfig.minScore = strictTerminal
-    ? Math.min(72, Math.max(55, Math.round(params.minScore)))
+    ? Math.min(70, Math.max(55, Math.round(params.minScore)))
     : Math.min(90, Math.max(50, Math.round(params.minScore)));
   traderConfig.minLiquidityUsd = strictTerminal
     ? 4000
     : Math.min(35000, Math.max(4000, Math.round(params.minLiquidityUsd)));
-  traderConfig.minBuySellRatio = Number(Math.min(3.0, Math.max(1.0, params.minBuySellRatio)).toFixed(2));
-  traderConfig.maxTop10Pct = Math.min(25, Math.max(12, Math.round(params.maxTop10Pct)));
-  traderConfig.minLiqMcRatioPct = Math.min(30, Math.max(8, Math.round(params.minLiqMcRatioPct)));
+  traderConfig.minBuySellRatio = strictTerminal
+    ? Number(Math.min(1.25, Math.max(1.0, params.minBuySellRatio)).toFixed(2))
+    : Number(Math.min(3.0, Math.max(1.0, params.minBuySellRatio)).toFixed(2));
+  traderConfig.maxTop10Pct = strictTerminal
+    ? Math.min(25, Math.max(20, Math.round(params.maxTop10Pct)))
+    : Math.min(25, Math.max(12, Math.round(params.maxTop10Pct)));
+  traderConfig.minLiqMcRatioPct = strictTerminal
+    ? Math.min(12, Math.max(8, Math.round(params.minLiqMcRatioPct)))
+    : Math.min(30, Math.max(8, Math.round(params.minLiqMcRatioPct)));
   traderConfig.tp1Multiple = Number(Math.min(4.0, Math.max(1.4, params.tp1Multiple)).toFixed(2));
   traderConfig.tp1SellPct = Math.min(85, Math.max(25, Math.round(params.tp1SellPct)));
   traderConfig.tp2TargetMcUsd = Math.min(200_000, Math.max(30_000, Math.round(params.tp2TargetMcUsd)));
@@ -1244,6 +1272,18 @@ app.post('/api/config', (req: Request, res: Response) => {
   }
   if (typeof body.timeStopMinutes === 'number' && !Number.isNaN(body.timeStopMinutes)) {
     traderConfig.timeStopMinutes = Math.min(45, Math.max(2, body.timeStopMinutes));
+  }
+  if (typeof body.minLiquidityUsd === 'number' && !Number.isNaN(body.minLiquidityUsd)) {
+    traderConfig.minLiquidityUsd = Math.min(50000, Math.max(1000, Math.round(body.minLiquidityUsd)));
+  }
+  if (typeof body.minBuySellRatio === 'number' && !Number.isNaN(body.minBuySellRatio)) {
+    traderConfig.minBuySellRatio = Number(Math.min(5.0, Math.max(0.5, body.minBuySellRatio)).toFixed(2));
+  }
+  if (typeof body.maxTop10Pct === 'number' && !Number.isNaN(body.maxTop10Pct)) {
+    traderConfig.maxTop10Pct = Math.min(60, Math.max(5, Math.round(body.maxTop10Pct)));
+  }
+  if (typeof body.minLiqMcRatioPct === 'number' && !Number.isNaN(body.minLiqMcRatioPct)) {
+    traderConfig.minLiqMcRatioPct = Math.min(40, Math.max(2, Math.round(body.minLiqMcRatioPct)));
   }
   if (typeof body.ollamaUrl === 'string' && body.ollamaUrl.trim()) {
     traderConfig.ollamaUrl = body.ollamaUrl.trim();
@@ -1679,8 +1719,18 @@ app.post('/api/freellm/test', async (_req: Request, res: Response) => {
   });
 });
 
-app.post('/api/ledger/reset', (_req: Request, res: Response) => {
+app.post('/api/ledger/reset', (req: Request, res: Response) => {
+  const resetConfig = (req.body as { resetConfig?: boolean } | undefined)?.resetConfig !== false;
   serverStartedAt = Date.now();
+  traderConfig.botPaused = false;
+  if (resetConfig) {
+    traderConfig = {
+      ...DEFAULT_TRADER_CONFIG,
+      terminalFilters: cloneTerminalFilters(traderConfig.terminalFilters),
+      ollamaUrl: traderConfig.ollamaUrl,
+      ollamaModel: traderConfig.ollamaModel,
+    };
+  }
   activePositions.clear();
   tradeHistory.length = 0;
   squadCycles.length = 0;
@@ -1689,6 +1739,7 @@ app.post('/api/ledger/reset', (_req: Request, res: Response) => {
   evolutionLog.length = 0;
   evaluatedLiveMints.clear();
   evaluatedLiveStages.clear();
+  evaluatedRugRetryCounts.clear();
   equityHistory.length = 0;
   equityHistory.push({
     time: new Date().toISOString(),
@@ -1706,7 +1757,12 @@ app.post('/api/ledger/reset', (_req: Request, res: Response) => {
     serverStartedAt,
   });
   persistPaperLedger();
-  res.json({ status: 'ok', balanceSol: traderConfig.initialCapitalSol, serverStartedAt });
+  res.json({
+    status: 'ok',
+    balanceSol: traderConfig.initialCapitalSol,
+    serverStartedAt,
+    config: traderConfig,
+  });
 });
 
 app.get('/api/session/export', (req: Request, res: Response) => {

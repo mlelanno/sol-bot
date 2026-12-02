@@ -11,6 +11,7 @@ import {
   evaluatePositionExits,
   evaluateRiskGuard,
   evaluateFiveAgentSquad,
+  isPumpEcosystemPool,
   parseTrackedWalletsImport,
   validatePositionPriceTick,
   type ActivePosition,
@@ -691,6 +692,170 @@ test('evaluateFiveAgentSquad preserves non-shill on-chain narrative floor while 
   assert.equal(shillVeto.approved, false);
   assert.equal(shillVeto.steps.find((s) => s.agentId === 'narrative')?.verdict, 'VETO');
 });
+
+test('isPumpEcosystemPool and classifyTerminalToken reject Meteora DYN2 & >$500k mega-caps while keeping PumpSwap', () => {
+  const meteoraToken: TrenchToken = {
+    ...sampleToken,
+    mint: '3TVW44V8N2kP9xM1aBcDeFgHiJkLmNoPqRsTuVwXyZ11', // non-pump mint
+    ticker: 'FLOKIMAS',
+    launchpad: 'other',
+    dexId: 'meteora',
+    isMigrated: true,
+    ageMinutes: 190,
+    marketCapUsd: 18_900,
+    liquidityUsd: 33_000,
+    totalFeesSol: 8.5,
+  };
+  assert.equal(isPumpEcosystemPool(meteoraToken), false);
+  assert.equal(classifyTerminalToken(meteoraToken, DEFAULT_TERMINAL_FILTERS).stage, 'OUT_OF_SCOPE');
+
+  const megaCapToken: TrenchToken = {
+    ...sampleToken,
+    mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
+    ticker: 'BONK',
+    launchpad: 'pump.fun',
+    dexId: 'pumpswap',
+    isMigrated: true,
+    ageMinutes: 12000,
+    marketCapUsd: 191_000_000,
+    liquidityUsd: 2_500_000,
+    totalFeesSol: 450,
+  };
+  assert.equal(classifyTerminalToken(megaCapToken, DEFAULT_TERMINAL_FILTERS).stage, 'OUT_OF_SCOPE');
+
+  const validPumpSwap: TrenchToken = {
+    ...sampleToken,
+    mint: 'ValidPumpSwap11111111111111111111111111pump',
+    dexId: 'pumpswap',
+    isMigrated: true,
+    ageMinutes: 120,
+    marketCapUsd: 28_000,
+    liquidityUsd: 14_000,
+    totalFeesSol: 4.2,
+  };
+  assert.equal(isPumpEcosystemPool(validPumpSwap), true);
+  assert.equal(classifyTerminalToken(validPumpSwap, DEFAULT_TERMINAL_FILTERS).stage, 'MIGRATED');
+});
+
+test('RiskGuard & Squad veto rugged, unlocked-LP, and skewed Liq/MC (>115%) migrated traps, while allowing 0.025+ SOL Tier B tickets', () => {
+  const migBase: TrenchToken = {
+    ...sampleToken,
+    mint: 'CleanPumpSwap11111111111111111111111111pump',
+    dexId: 'pumpswap',
+    isMigrated: true,
+    ageMinutes: 95,
+    marketCapUsd: 22_000,
+    liquidityUsd: 12_000,
+    totalFeesSol: 5.0,
+    lpLockedPct: 98,
+    lpUnlocked: false,
+    rugged: false,
+  };
+
+  // 1. Rugged on RugCheck
+  const ruggedRes = evaluateRiskGuard(
+    { ...migBase, rugged: true },
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(ruggedRes.approved, false);
+  assert.ok(ruggedRes.reasons.some((r) => r.includes('RUGGED')));
+
+  // 2. Explicit unlocked LP flag from RugCheck
+  const unlockedFlagRes = evaluateFiveAgentSquad(
+    { ...migBase, lpUnlocked: true, lpLockedPct: 0 },
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(unlockedFlagRes.approved, false);
+  assert.equal(unlockedFlagRes.steps.find((s) => s.agentId === 'chain')?.verdict, 'VETO');
+
+  // 3. Migrated pool with < 80% LP locked
+  const lowLpLockRes = evaluateRiskGuard(
+    { ...migBase, lpLockedPct: 0 },
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(lowLpLockRes.approved, false);
+  assert.ok(lowLpLockRes.reasons.some((r) => r.includes('LP non verrouillée')));
+
+  // 4. Skewed Liq/MC > 115% migrated wash trap ($18.9k MC / $33k Liq = 175%)
+  const skewedRes = evaluateFiveAgentSquad(
+    { ...migBase, marketCapUsd: 18_900, liquidityUsd: 33_000 },
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(skewedRes.approved, false);
+  assert.equal(skewedRes.steps.find((s) => s.agentId === 'chain')?.verdict, 'VETO');
+
+  // 5. Tier B (3% of 1.2 SOL = 0.036 SOL >= 0.025 SOL min ticket) still executes after modest drawdown
+  const tierBLowBalToken: TrenchToken = {
+    ...sampleToken,
+    mint: 'LowBalTierBMint111111111111111111111111pump',
+    agentScore: 64,
+    narrativeScore: 20,
+    top10HoldersPct: 22,
+    liquidityUsd: 4_500,
+    marketCapUsd: 11_000,
+    kolSignals: [],
+    twitterPulse: { mentions5m: 14, smartFollowers: 1, caPosted: false, catalystSummary: 'Scout' },
+  };
+  const tierBRes = evaluateRiskGuard(
+    tierBLowBalToken,
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 1.2, availableSol: 1.2, dailyDrawdownPct: -10 },
+    false
+  );
+  assert.equal(tierBRes.approved, true);
+  assert.equal(tierBRes.convictionTier, 'TIER_B');
+  assert.equal(tierBRes.allocatedSol, 0.036);
+});
+
+test('evaluatePositionExits never fires instant TP2 loss on high-MC entries (e.g. $92k entry vs $60k TP2)', () => {
+  const now = Date.now();
+  const mqxPos: ActivePosition = {
+    mint: 'MqxMint11111111111111111111111111111111pump',
+    ticker: 'MQX',
+    name: 'MQX Token',
+    entryPriceUsd: 0.00009217,
+    currentPriceUsd: 0.00009032,
+    entryMcUsd: 92_177,
+    currentMcUsd: 90_330,
+    investedSol: 0.1,
+    remainingSol: 0.1,
+    pnlPct: -2.0,
+    tp1Hit: false,
+    botStopLossPct: -28,
+    score: 74,
+    kols: [],
+    openedAt: now - 1000,
+    exitPlan: 'TP1 2.0x -> TP2',
+  };
+
+  // Must hold at 0.98x ($90.3k MC), even though $90.3k > config.tp2TargetMcUsd ($60k)
+  const holdAction = evaluatePositionExits(mqxPos, 0.00009032, 90_330, now, DEFAULT_TRADER_CONFIG);
+  assert.equal(holdAction.type, 'NONE');
+
+  // At 2.05x ($189k MC) -> TP1 partial first
+  const tp1Action = evaluatePositionExits(mqxPos, 0.000189, 189_000, now, DEFAULT_TRADER_CONFIG);
+  assert.equal(tp1Action.type, 'TP1_PARTIAL');
+
+  // After TP1 hit, reaches 2.5x ($230.5k MC) -> TP2 runner fires cleanly in profit
+  const tp2Action = evaluatePositionExits(
+    { ...mqxPos, tp1Hit: true, remainingSol: 0.05 },
+    0.0002305,
+    230_500,
+    now + 60_000,
+    DEFAULT_TRADER_CONFIG
+  );
+  assert.equal(tp2Action.type, 'TP2_RUNNER');
+  assert.equal(tp2Action.sellFraction, 1.0);
+});
+
 
 
 

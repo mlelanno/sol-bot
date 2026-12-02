@@ -165,6 +165,17 @@ export const AgentsConfigView: React.FC<AgentsConfigViewProps> = ({
               <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300">
                 <input
                   type="checkbox"
+                  checked={tf.pumpOnly}
+                  onChange={(e) =>
+                    updateTerminalFilters((prev) => ({ ...prev, pumpOnly: e.target.checked }))
+                  }
+                  className="rounded border-slate-300 dark:border-slate-600"
+                />
+                Pump.fun / PumpSwap uniquement
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
                   checked={tf.hideMayhemMode}
                   onChange={(e) =>
                     updateTerminalFilters((prev) => ({ ...prev, hideMayhemMode: e.target.checked }))
@@ -397,23 +408,43 @@ export const AgentsConfigView: React.FC<AgentsConfigViewProps> = ({
                   }
                 />
               </label>
-              <div>
-                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
-                  Market Cap Min ($)
-                </span>
-                <input
-                  type="number"
-                  step="500"
-                  min={0}
-                  value={tf.migrated.minMarketCapUsd}
-                  onChange={(e) =>
-                    updateTerminalFilters((prev) => ({
-                      ...prev,
-                      migrated: { ...prev.migrated, minMarketCapUsd: Number(e.target.value) },
-                    }))
-                  }
-                  className={inputClass}
-                />
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                    MC Min ($)
+                  </span>
+                  <input
+                    type="number"
+                    step="500"
+                    min={0}
+                    value={tf.migrated.minMarketCapUsd}
+                    onChange={(e) =>
+                      updateTerminalFilters((prev) => ({
+                        ...prev,
+                        migrated: { ...prev.migrated, minMarketCapUsd: Number(e.target.value) },
+                      }))
+                    }
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                    MC Max ($)
+                  </span>
+                  <input
+                    type="number"
+                    step="25000"
+                    min={0}
+                    value={tf.migrated.maxMarketCapUsd}
+                    onChange={(e) =>
+                      updateTerminalFilters((prev) => ({
+                        ...prev,
+                        migrated: { ...prev.migrated, maxMarketCapUsd: Number(e.target.value) },
+                      }))
+                    }
+                    className={inputClass}
+                  />
+                </div>
               </div>
               <div>
                 <span className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">

@@ -686,5 +686,69 @@ test('computeMainnetReadiness and buildDailyDebriefReport compute drawdown relat
   assert.equal(report5.maxDrawdownPct, 10);
 });
 
+test('generateChallengerStrategies keeps strictOnly bonding-curve entries viable and replay skips unlocked-LP & skewed Meteora traps', () => {
+  const strictChallengers = generateChallengerStrategies(DEFAULT_TRADER_CONFIG, 2);
+  const sniper = strictChallengers.find((c) => c.id === 'sniper_fresh');
+  const fastDerisk = strictChallengers.find((c) => c.id === 'fast_derisk');
+  const mutant = strictChallengers.find((c) => c.id === 'mutant_gen');
+  assert.ok(sniper && fastDerisk && mutant);
+  assert.ok(sniper.params.minLiquidityUsd <= 4000);
+  assert.ok(fastDerisk.params.minLiquidityUsd <= 4000);
+  assert.ok(mutant.params.minLiquidityUsd <= 4000);
+
+  const t0 = 1_700_000_000_000;
+  const baseline = strictChallengers.find((c) => c.id === 'baseline')!;
+
+  const unlockedPumpSwap = buildReplaySample({
+    mint: 'UnlockedPumpSwap11111111111111111111111pump',
+    ticker: 'UNLOCK',
+    dexId: 'pumpswap',
+    isMigrated: true,
+    ageMinutesAtDiscovery: 90,
+    initialMcUsd: 20_000,
+    liquidityUsd: 12_000,
+    lpUnlocked: true,
+    lpLockedPct: 0,
+  });
+  const meteoraTrap = buildReplaySample({
+    mint: '3TVW44V8N2kP9xM1aBcDeFgHiJkLmNoPqRsTuVwXyZ11',
+    ticker: 'METTRAP',
+    launchpad: 'other',
+    dexId: 'meteora',
+    isMigrated: true,
+    ageMinutesAtDiscovery: 120,
+    initialMcUsd: 18_900,
+    liquidityUsd: 33_000,
+  });
+  const cleanNew = buildReplaySample({
+    mint: 'CleanNewReplay1111111111111111111111111pump',
+    ticker: 'NEWOK',
+    launchpad: 'pump.fun',
+    dexId: 'pumpfun',
+    isMigrated: false,
+    ageMinutesAtDiscovery: 0.7,
+    initialMcUsd: 5_000,
+    liquidityUsd: 2_000,
+    volume5mUsd: 2_800,
+    buys5m: 25,
+    sells5m: 8,
+    priceSamples: [
+      { t: t0, priceUsd: 0.000005, mcUsd: 5_000 },
+      { t: t0 + 60_000, priceUsd: 0.000011, mcUsd: 11_000 },
+    ],
+  });
+
+  // Low balance 1.0 SOL: Tier B 4% = 0.04 SOL (>= 0.025 SOL floor) should still execute NEW trade
+  const report = simulateStrategyOnReplaySamples(
+    baseline,
+    [unlockedPumpSwap, meteoraTrap, cleanNew],
+    1.0,
+    DEFAULT_TRADER_CONFIG.terminalFilters
+  );
+  assert.equal(report.tradesCount, 1);
+  assert.deepEqual(report.sampleTickers, ['NEWOK']);
+});
+
+
 
 

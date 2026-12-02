@@ -1,6 +1,7 @@
 import {
   classifyTerminalToken,
   cloneTerminalFilters,
+  isPumpEcosystemPool,
   type KolSignal,
   type TerminalFiltersConfig,
   type TrenchToken,
@@ -64,6 +65,9 @@ export interface RugCheckSummary {
   devHoldingPct?: number;
   snipersHoldingPct?: number;
   bundlesHoldingPct?: number;
+  rugged?: boolean;
+  lpLockedPct?: number;
+  lpUnlocked?: boolean;
   risks: string[];
   fetchedAt: number;
 }
@@ -443,6 +447,11 @@ export function mapDexAndGeckoToTrenchToken(params: {
   const bundlesHoldingPct = rug?.bundlesHoldingPct ?? (bundledWallets >= 4 ? 40 : 0);
   const mintAuthorityActive = rug ? rug.mintAuthorityActive : true;
   const freezeAuthorityActive = rug ? rug.freezeAuthorityActive : true;
+  const rugged = Boolean(rug?.rugged);
+  const lpLockedPct = rug?.lpLockedPct;
+  const lpUnlocked = Boolean(
+    rug?.lpUnlocked || (isMigrated && typeof lpLockedPct === 'number' && lpLockedPct < 80)
+  );
   const mayhemMode = Boolean(
     rug?.risks?.some((r) => /mayhem/i.test(r)) || /mayhem/i.test(dexLower)
   );
@@ -498,6 +507,9 @@ export function mapDexAndGeckoToTrenchToken(params: {
     mayhemMode,
     mintAuthorityActive,
     freezeAuthorityActive,
+    rugged,
+    lpLockedPct,
+    lpUnlocked,
     narrativeScore,
     kolSignals,
     twitterPulse: {
@@ -572,11 +584,13 @@ export async function fetchRugCheckReport(mint: string): Promise<RugCheckSummary
 
   const data = await fetchJsonWithTimeout<{
     error?: unknown;
+    rugged?: boolean;
     creator?: string | null;
     mintAuthority?: string | null;
     freezeAuthority?: string | null;
     topHolders?: RugCheckTopHolder[];
     insiderNetworks?: RugCheckInsiderNetwork[];
+    markets?: Array<{ marketType?: string; lp?: { lpLockedPct?: number } }>;
     risks?: Array<{ name?: string; level?: string }>;
   }>(`https://api.rugcheck.xyz/v1/tokens/${encodeURIComponent(mint)}/report`, 4500);
 
@@ -594,6 +608,13 @@ export async function fetchRugCheckReport(mint: string): Promise<RugCheckSummary
     data.creator,
     data.insiderNetworks
   );
+  const lpPcts = (data.markets || [])
+    .map((m) => Number(m?.lp?.lpLockedPct))
+    .filter((v) => Number.isFinite(v) && v >= 0);
+  const lpLockedPct = lpPcts.length > 0 ? Number(Math.min(...lpPcts).toFixed(1)) : undefined;
+  const risksList = (data.risks || []).map((r) => String(r.name || '')).filter(Boolean);
+  const lpUnlocked = risksList.some((r) => /lp\s*unlocked|unlocked\s*lp/i.test(r));
+
   const summary: RugCheckSummary = {
     mintAuthorityActive: Boolean(data.mintAuthority),
     freezeAuthorityActive: Boolean(data.freezeAuthority),
@@ -602,7 +623,10 @@ export async function fetchRugCheckReport(mint: string): Promise<RugCheckSummary
     devHoldingPct: holderStats.devHoldingPct,
     snipersHoldingPct: holderStats.snipersHoldingPct,
     bundlesHoldingPct: holderStats.bundlesHoldingPct,
-    risks: (data.risks || []).map((r) => String(r.name || '')).filter(Boolean).slice(0, 4),
+    rugged: Boolean(data.rugged),
+    lpLockedPct,
+    lpUnlocked,
+    risks: risksList.slice(0, 6),
     fetchedAt: Date.now(),
   };
 
@@ -905,42 +929,60 @@ export async function fetchLiveMarketSnapshot(params: {
         pair?.pairCreatedAt ||
         (gecko?.attributes?.pool_created_at ? Date.parse(gecko.attributes.pool_created_at) : now);
       const ageMin = Math.max(0.1, (now - created) / 60_000);
-      const dexLower = (pair?.dexId || gecko?.relationships?.dex?.data?.id || '').toLowerCase();
+      const dexId = pair?.dexId || gecko?.relationships?.dex?.data?.id || '';
+      const dexLower = dexId.toLowerCase();
       const isMigrated =
         migratedSet.has(mint) ||
         (/pumpswap|raydium|meteora|orca/.test(dexLower) && !/pumpfun|pump\.fun/.test(dexLower));
+      const pumpProtocolOk =
+        !activeFilters.pumpOnly ||
+        isPumpEcosystemPool({ mint, dexId, launchpad: normalizeLaunchpad(dexId, mint) });
+      const withinMigratedMcCap =
+        !isMigrated ||
+        activeFilters.migrated.maxMarketCapUsd <= 0 ||
+        mc <= activeFilters.migrated.maxMarketCapUsd;
       const inNewWindow =
+        pumpProtocolOk &&
         activeFilters.enabledStages.newPairs &&
         !isMigrated &&
         ageMin <= activeFilters.newPairs.maxAgeMinutes &&
         vol >= activeFilters.newPairs.minVolumeUsd &&
         mc >= activeFilters.newPairs.minMarketCapUsd;
       const inSoonWindow =
+        pumpProtocolOk &&
         activeFilters.enabledStages.soon &&
         !isMigrated &&
         ageMin <= activeFilters.soon.maxAgeMinutes &&
         vol >= activeFilters.soon.minVolumeUsd &&
         mc >= activeFilters.soon.minMarketCapUsd;
       const inMigratedWindow =
+        pumpProtocolOk &&
+        withinMigratedMcCap &&
         activeFilters.enabledStages.migrated &&
         isMigrated &&
         mc >= activeFilters.migrated.minMarketCapUsd;
-      const isTrenchCap = mc <= 500_000;
+      const isTrenchCap = mc <= (activeFilters.migrated.maxMarketCapUsd || 500_000);
       const scoreHint =
         (inNewWindow
-          ? 125
+          ? 145
           : inSoonWindow
-            ? 110
+            ? 125
             : inMigratedWindow
-              ? isTrenchCap
-                ? 95
-                : 30
-              : 15) +
+              ? ageMin <= 120 && isTrenchCap
+                ? 100
+                : 75
+              : pumpProtocolOk && isTrenchCap
+                ? 25
+                : 5) +
         Math.min(35, Math.floor(vol / 1000)) +
         (mc >= activeFilters.soon.minMarketCapUsd && isTrenchCap ? 15 : 0);
-      return { mint, scoreHint, ageMin, liq, mc };
+      return { mint, scoreHint, ageMin, liq, mc, pumpProtocolOk, withinMigratedMcCap };
     })
-    .filter((x) => x.mc >= 1000)
+    .filter(
+      (x) =>
+        x.mc >= 1000 &&
+        (!activeFilters.strictOnly || (x.pumpProtocolOk && x.withinMigratedMcCap))
+    )
     .sort((a, b) => b.scoreHint - a.scoreHint)
     .slice(0, 20);
 
@@ -1258,7 +1300,7 @@ export function startPumpPortalStream(options: {
   const scheduleReconnect = () => {
     clearWatchdog();
     if (closedByCaller || reconnectTimer) return;
-    const delayMs = Math.min(300_000, 10_000 * Math.pow(2, reconnectAttempts));
+    const delayMs = Math.min(60_000, 10_000 * Math.pow(2, reconnectAttempts));
     reconnectAttempts += 1;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
@@ -1292,14 +1334,25 @@ export function startPumpPortalStream(options: {
         }
         clearWatchdog();
         watchdogTimer = setInterval(() => {
-          if (ws && Date.now() - lastMessageAt > 180_000) {
+          if (ws && Date.now() - lastMessageAt > 45_000) {
+            const staleWs = ws as WebSocket & { terminate?: () => void };
+            ws = null;
+            options.onStatusChange(false);
             try {
-              ws.close();
+              staleWs.onclose = null;
+              staleWs.onerror = null;
+              staleWs.onmessage = null;
+              if (typeof staleWs.terminate === 'function') {
+                staleWs.terminate();
+              } else {
+                staleWs.close();
+              }
             } catch {
-              scheduleReconnect();
+              // Ignore socket teardown errors
             }
+            scheduleReconnect();
           }
-        }, 30_000);
+        }, 15_000);
       };
 
       ws.onmessage = (event) => {

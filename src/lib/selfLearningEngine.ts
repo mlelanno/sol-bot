@@ -50,6 +50,9 @@ export interface TokenReplaySample {
   mayhemMode?: boolean;
   mintAuthorityActive: boolean;
   freezeAuthorityActive: boolean;
+  rugged?: boolean;
+  lpLockedPct?: number;
+  lpUnlocked?: boolean;
   rugChecked: boolean;
   narrativeScore: number;
   agentScore: number;
@@ -242,6 +245,9 @@ export function updateReplaySamples(
         mayhemMode: tok.mayhemMode,
         mintAuthorityActive: tok.mintAuthorityActive,
         freezeAuthorityActive: tok.freezeAuthorityActive,
+        rugged: tok.rugged,
+        lpLockedPct: tok.lpLockedPct,
+        lpUnlocked: tok.lpUnlocked,
         rugChecked: tok.rugChecked === true,
         narrativeScore: tok.narrativeScore,
         agentScore: tok.agentScore,
@@ -336,11 +342,15 @@ export function simulateStrategyOnReplaySamples(
   for (const tok of ordered) {
     if (tok.priceSamples.length < 2) continue;
     if (!tok.rugChecked || tok.mintAuthorityActive || tok.freezeAuthorityActive) continue;
+    if (tok.rugged || tok.lpUnlocked) continue;
+    if (tok.isMigrated && typeof tok.lpLockedPct === 'number' && tok.lpLockedPct < 80) continue;
     if (tok.bundledWallets >= 4 || tok.top10HoldersPct > p.maxTop10Pct) continue;
 
     const effectiveVol5m = tok.volume5mUsd ?? tok.buys5m * 50;
     const stageRes = classifyTerminalToken(
       {
+        mint: tok.mint,
+        launchpad: tok.launchpad,
         ageMinutes: tok.ageMinutesAtDiscovery,
         marketCapUsd: tok.initialMcUsd,
         volume5mUsd: effectiveVol5m,
@@ -379,6 +389,7 @@ export function simulateStrategyOnReplaySamples(
 
     const liqMcRatioPct = tok.initialMcUsd > 0 ? (tok.liquidityUsd / tok.initialMcUsd) * 100 : 0;
     if (liqMcRatioPct < p.minLiqMcRatioPct) continue;
+    if (tok.isMigrated && tok.initialMcUsd > 0 && liqMcRatioPct > 115) continue;
 
     const buySellRatio = tok.sells5m > 0 ? tok.buys5m / tok.sells5m : tok.buys5m;
     if (tok.buys5m < 4 && tok.kolCount === 0) continue;
@@ -386,7 +397,7 @@ export function simulateStrategyOnReplaySamples(
 
     const allocPct = tok.agentScore >= 80 && tok.kolCount >= 1 ? 0.1 : tok.agentScore >= 68 ? 0.06 : 0.04;
     const rawAllocSol = Number((equity * allocPct).toFixed(4));
-    if (rawAllocSol < 0.05) continue;
+    if (rawAllocSol < 0.025) continue;
 
     const buyCost = computeRealisticExecutionCost({
       solAmount: rawAllocSol,
@@ -545,12 +556,14 @@ export function generateChallengerStrategies(
   trainingCycleSeed = 0
 ): StrategyCandidate[] {
   const base = extractStrategyParams(activeConfig);
+  const strictTerminal = activeConfig.terminalFilters?.strictOnly !== false;
 
   // Continuous bounded evolutionary mutations rotating every cycle
   const ageStep = (trainingCycleSeed % 3) - 1; // -1, 0, +1
   const scoreStep = ((trainingCycleSeed % 4) - 1) * 3; // -3, 0, +3, +6
   const liqStep = (trainingCycleSeed % 4) * 2000; // 0, 2000, 4000, 6000
-  const bsStep = Number((((trainingCycleSeed % 3) * 0.25) + 1.15).toFixed(2));
+  const terminalLiqMut = 2000 + (trainingCycleSeed % 4) * 600; // 2000, 2600, 3200, 3800
+  const bsStep = Number((((trainingCycleSeed % 3) * 0.15) + 1.05).toFixed(2));
   const tp1Step = Number((1.65 + (trainingCycleSeed % 4) * 0.15).toFixed(2));
 
   return [
@@ -564,13 +577,14 @@ export function generateChallengerStrategies(
     {
       id: 'sniper_fresh',
       name: 'Sniper Ultra-Frais (<4m)',
-      description: 'N’entre que sous 4 minutes avec pression acheteuse >= 1.8x et Score >= 65.',
+      description: 'N’entre que sous 4 minutes avec pression acheteuse >= 1.5x et Score >= 65.',
       source: 'quant-evolution',
       params: {
         ...base,
         maxTokenAgeMinutes: 4,
         minScore: Math.max(65, base.minScore),
-        minBuySellRatio: 1.8,
+        minLiquidityUsd: strictTerminal ? 2000 : base.minLiquidityUsd,
+        minBuySellRatio: strictTerminal ? 1.35 : 1.8,
         minLiqMcRatioPct: 12,
         timeStopMinutes: 6,
       },
@@ -615,6 +629,7 @@ export function generateChallengerStrategies(
       source: 'quant-evolution',
       params: {
         ...base,
+        minLiquidityUsd: strictTerminal ? 2500 : base.minLiquidityUsd,
         tp1Multiple: 1.75,
         tp1SellPct: 65,
         tp2TargetMcUsd: 55000,
@@ -624,12 +639,12 @@ export function generateChallengerStrategies(
     {
       id: 'runner_breath',
       name: 'Respiration Anti-Wick (SL -38%)',
-      description: 'Filtre strict Score >= 70 + SL élargi contre les mèches d’ouverture, TP2 $75k MC.',
+      description: 'Filtre strict Score >= 68 + SL élargi contre les mèches d’ouverture, TP2 $75k MC.',
       source: 'quant-evolution',
       params: {
         ...base,
-        minScore: 70,
-        minLiquidityUsd: 8000,
+        minScore: strictTerminal ? 68 : 70,
+        minLiquidityUsd: strictTerminal ? 4000 : 8000,
         minLiqMcRatioPct: 12,
         botSlMinPct: -22,
         botSlMaxPct: -38,
@@ -645,8 +660,10 @@ export function generateChallengerStrategies(
       params: {
         ...base,
         maxTokenAgeMinutes: Math.min(12, Math.max(3, base.maxTokenAgeMinutes + ageStep)),
-        minScore: Math.min(82, Math.max(58, base.minScore + scoreStep)),
-        minLiquidityUsd: Math.min(20000, Math.max(5000, 6000 + liqStep)),
+        minScore: Math.min(72, Math.max(58, base.minScore + scoreStep)),
+        minLiquidityUsd: strictTerminal
+          ? terminalLiqMut
+          : Math.min(20000, Math.max(5000, 6000 + liqStep)),
         minBuySellRatio: bsStep,
         minLiqMcRatioPct: 12,
         tp1Multiple: tp1Step,
@@ -1373,10 +1390,10 @@ export function buildFullSessionExportMarkdown(input: FullSessionExportInput): s
     }),
     '',
     '## 4. Paramètres Terminal & Risk Guard Actifs',
-    `- **Mode Terminal Strict** : ${tf.strictOnly ? 'ACTIVÉ (New / Soon / Migrated uniquement)' : 'DÉSACTIVÉ'} | **Mayhem Mode** : ${tf.hideMayhemMode ? 'Masqué (Hide)' : 'Visible'}`,
+    `- **Mode Terminal Strict** : ${tf.strictOnly ? 'ACTIVÉ (New / Soon / Migrated uniquement)' : 'DÉSACTIVÉ'} | **Protocoles** : ${tf.pumpOnly ? 'Pump.fun / PumpSwap uniquement' : 'Tous DEX'} | **Mayhem Mode** : ${tf.hideMayhemMode ? 'Masqué (Hide)' : 'Visible'}`,
     `- **New Pairs** (${tf.enabledStages.newPairs ? 'ON' : 'OFF'}) : Âge <= ${tf.newPairs.maxAgeMinutes}m · Vol >= $${tf.newPairs.minVolumeUsd.toLocaleString()} · MC >= $${tf.newPairs.minMarketCapUsd.toLocaleString()}`,
     `- **Soon** (${tf.enabledStages.soon ? 'ON' : 'OFF'}) : Âge <= ${tf.soon.maxAgeMinutes}m · Dev <= ${tf.soon.maxDevHoldingPct}% · Snipers <= ${tf.soon.maxSnipersHoldingPct}% · Bundles <= ${tf.soon.maxBundlesHoldingPct}% · Vol >= $${tf.soon.minVolumeUsd.toLocaleString()} · MC >= $${tf.soon.minMarketCapUsd.toLocaleString()}`,
-    `- **Migrated** (${tf.enabledStages.migrated ? 'ON' : 'OFF'}) : Pools DEX migrés (pas de limite d'âge) · MC >= $${tf.migrated.minMarketCapUsd.toLocaleString()} · Total Fees >= ${tf.migrated.minTotalFeesSol} SOL`,
+    `- **Migrated** (${tf.enabledStages.migrated ? 'ON' : 'OFF'}) : Pools DEX migrés · MC [$${tf.migrated.minMarketCapUsd.toLocaleString()} - $${(tf.migrated.maxMarketCapUsd || 500000).toLocaleString()}] · Total Fees >= ${tf.migrated.minTotalFeesSol} SOL`,
     `- **Risk & Sorties** : Score >= ${input.config.minScore} · Max Pos ${input.config.maxOpenPositions} · Max Size ${input.config.maxPositionPct}% · TP1 ${input.config.tp1Multiple}x (${input.config.tp1SellPct}%) · TP2 $${input.config.tp2TargetMcUsd.toLocaleString()} MC · SL [${input.config.botSlMinPct}%, ${input.config.botSlMaxPct}%] · TimeStop ${input.config.timeStopMinutes}m · Kill Switch ${input.config.dailyKillSwitchPct}%`,
     '',
     `## 5. Positions Encore Ouvertes (${input.positions.length})`,

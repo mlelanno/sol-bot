@@ -445,7 +445,11 @@ export default function App() {
   async function handleResetLedger() {
     setBusyAction('reset-ledger');
     try {
-      const res = await fetch('/api/ledger/reset', { method: 'POST' });
+      const res = await fetch('/api/ledger/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resetConfig: true }),
+      });
       if (!res.ok) throw new Error('Reset failed');
       await fetchState();
       setNotice({

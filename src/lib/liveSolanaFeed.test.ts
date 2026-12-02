@@ -343,5 +343,58 @@ test('mapDexAndGeckoToTrenchToken derives Pump.fun bonding curve depth when DexS
   assert.equal(migratedEmpty.liquidityUsd, 0);
 });
 
+test('fetchRugCheckReport & mapDexAndGeckoToTrenchToken detect rugged and unlocked-LP pools', async () => {
+  const originalFetch = globalThis.fetch;
+  const now = Date.now();
+  const mint = '3TVW44V8N2kP9xM1aBcDeFgHiJkLmNoPqRsTuVwXyZ11';
+
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          rugged: true,
+          mintAuthority: null,
+          freezeAuthority: null,
+          topHolders: [{ pct: 55 }, { pct: 3.1 }, { pct: 2.9 }, { pct: 2.5 }, { pct: 2.1 }, { pct: 1.8 }],
+          markets: [{ marketType: 'meteora_damm_v2', lp: { lpLockedPct: 0 } }],
+          risks: [{ name: 'Large Amount of LP Unlocked', level: 'danger' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const rug = await fetchRugCheckReport(mint);
+    assert.ok(rug);
+    assert.equal(rug.rugged, true);
+    assert.equal(rug.lpLockedPct, 0);
+    assert.equal(rug.lpUnlocked, true);
+
+    const tok = mapDexAndGeckoToTrenchToken({
+      mint,
+      nowMs: now,
+      pair: {
+        dexId: 'meteora',
+        pairAddress: 'MeteoraDyn2Pool111',
+        baseToken: { address: mint, name: 'Flokimas', symbol: 'FLOKIMAS' },
+        priceUsd: '0.0000189',
+        marketCap: 18_900,
+        liquidity: { usd: 33_000 },
+        volume: { m5: 5_000, h1: 22_000 },
+        txns: { m5: { buys: 20, sells: 10 } },
+        pairCreatedAt: now - 150 * 60_000,
+      },
+      rug,
+    });
+
+    assert.equal(tok.rugged, true);
+    assert.equal(tok.lpLockedPct, 0);
+    assert.equal(tok.lpUnlocked, true);
+    assert.equal(tok.isMigrated, true);
+    assert.equal(tok.terminalStage, 'OUT_OF_SCOPE');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
 
 
