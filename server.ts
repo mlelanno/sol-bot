@@ -17,9 +17,12 @@ import {
   evaluateFiveAgentSquad,
   evaluatePositionExits,
   evaluateRiskGuard,
+  isPumpEcosystemPool,
   parseTrackedWalletsImport,
   validatePositionPriceTick,
   type ActivePosition,
+  type AgentStepReport,
+  type ConvictionTier,
   type KolSignal,
   type SquadCycleReport,
   type TerminalFiltersConfig,
@@ -49,6 +52,7 @@ import {
 import {
   loadPaperLedgerFromDisk,
   savePaperLedgerToDisk,
+  type BotSlotSnapshot,
 } from './src/lib/ledgerPersistence';
 import {
   buildFullSessionExportMarkdown,
@@ -60,6 +64,22 @@ import {
   type StrategyParams,
   type TokenReplaySample,
 } from './src/lib/selfLearningEngine';
+import {
+  BOT_COMPETITORS,
+  BOT_COMPETITOR_IDS,
+  buildArenaBotPrompt,
+  buildArenaComparativeMarkdown,
+  buildArenaSquadReport,
+  buildPostMortemPrompt,
+  evaluateAiBotPreSafetyGate,
+  isBotCompetitorId,
+  parseAiArenaDecision,
+  parseAiPostMortemLesson,
+  resolveAiDecisionSizing,
+  type ArenaBotSummary,
+  type BotSlotId,
+  type PostMortemLesson,
+} from './src/lib/arenaEngine';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -137,8 +157,6 @@ function writeJsonSafe(filePath: string, data: unknown): void {
 }
 
 // ── Load Real GitHub Repo Datasets ────────────────────────────────────────────
-
-let traderConfig: TraderConfig = { ...DEFAULT_TRADER_CONFIG };
 
 const rawWallets = readJsonSafe<RawWallet[]>(SMART_WALLETS_PATH, []);
 const walletDirectory = new Map<string, { address: string; name: string }>();
@@ -236,115 +254,228 @@ const githubAudit = {
   legacyMaxDrawdownPct: Number((perfBaseline as { max_drawdown_pct?: number }).max_drawdown_pct ?? 97.44),
 };
 
-// ── Live Real-Time State (Zero Fake Coins, Zero Fake Positions) ───────────────
+// ── Live Real-Time State & 4-Bot Parallel Arena ──────────────────────────────
 
-let trenchFeed: TrenchToken[] = [];
-const walletTapeFeed: WalletTradeEvent[] = [];
-const webhookTapeEvents: WalletTradeEvent[] = [];
-const webhookSignalsByMint = new Map<string, KolSignal[]>();
-const activePositions = new Map<string, ActivePosition>();
-const tradeHistory: TradeRecord[] = [];
-const rejectedTokens: Array<{
+type RejectedEntry = {
   timestamp: string;
   mint: string;
   ticker: string;
   score: number;
   mcUsd: number;
   reason: string;
-}> = [];
+};
 
+interface ArenaBotRuntime {
+  botId: BotSlotId;
+  config: TraderConfig;
+  activePositions: Map<string, ActivePosition>;
+  tradeHistory: TradeRecord[];
+  equityHistory: Array<{ time: string; balanceSol: number; pnlPct: number }>;
+  squadCycles: SquadCycleReport[];
+  rejectedTokens: RejectedEntry[];
+  postMortemLessons: PostMortemLesson[];
+  evaluatedLiveMints: Map<string, number>;
+  evaluatedLiveStages: Map<string, string>;
+  evaluatedRugRetryCounts: Map<string, number>;
+  entryReasoningByMint: Map<string, string>;
+  apiPausedCycles: number;
+  lastDecisionNote: string | null;
+  lastAiStatus: 'ACTIVE' | 'PAUSED_API_LIMIT';
+  learningState: LearningState;
+}
+
+let trenchFeed: TrenchToken[] = [];
+const walletTapeFeed: WalletTradeEvent[] = [];
+const webhookTapeEvents: WalletTradeEvent[] = [];
+const webhookSignalsByMint = new Map<string, KolSignal[]>();
 const narrativeAudits: NarrativeAuditEntry[] = [];
 let squadAutopilot = true;
-const squadCycles: SquadCycleReport[] = [];
 const EVALUATED_MINT_TTL_MS = 3_600_000;
 const EVALUATED_RUG_RETRY_MS = 45_000;
-const evaluatedLiveMints = new Map<string, number>();
-const evaluatedLiveStages = new Map<string, string>();
-const evaluatedRugRetryCounts = new Map<string, number>();
 
-function pruneEvaluatedMints(nowMs = Date.now()): void {
-  for (const [mint, at] of evaluatedLiveMints.entries()) {
+let serverStartedAt = Date.now();
+let lastLedgerSavedAt: string | null = null;
+let replaySamples: TokenReplaySample[] = [];
+let autoEvolveEnabled = true;
+let evolutionLog: EvolutionEvent[] = [];
+let inFlightTraining = false;
+
+function cloneBotConfig(src?: Partial<TraderConfig> | null): TraderConfig {
+  return {
+    ...DEFAULT_TRADER_CONFIG,
+    ...(src || {}),
+    initialCapitalSol: 2.0,
+    terminalFilters: cloneTerminalFilters(src?.terminalFilters ?? DEFAULT_TRADER_CONFIG.terminalFilters),
+  };
+}
+
+function createEmptyBotRuntime(botId: BotSlotId, cfg?: Partial<TraderConfig> | null): ArenaBotRuntime {
+  const config = cloneBotConfig(cfg);
+  return {
+    botId,
+    config,
+    activePositions: new Map<string, ActivePosition>(),
+    tradeHistory: [],
+    equityHistory: [
+      { time: new Date(serverStartedAt).toISOString(), balanceSol: config.initialCapitalSol, pnlPct: 0 },
+    ],
+    squadCycles: [],
+    rejectedTokens: [],
+    postMortemLessons: [],
+    evaluatedLiveMints: new Map<string, number>(),
+    evaluatedLiveStages: new Map<string, string>(),
+    evaluatedRugRetryCounts: new Map<string, number>(),
+    entryReasoningByMint: new Map<string, string>(),
+    apiPausedCycles: 0,
+    lastDecisionNote: null,
+    lastAiStatus: 'ACTIVE',
+    learningState: runSelfLearningCycle({
+      activeConfig: config,
+      trades: [],
+      replaySamples: [],
+      trainingCyclesPrev: 0,
+      autoEvolveEnabled,
+      evolutionLog,
+      rejected: [],
+      serverStartedAt,
+    }),
+  };
+}
+
+const arenaBots: Record<BotSlotId, ArenaBotRuntime> = {
+  baseline: createEmptyBotRuntime('baseline'),
+  ai_postmortem: createEmptyBotRuntime('ai_postmortem'),
+  ai_terminal_veto: createEmptyBotRuntime('ai_terminal_veto'),
+  ai_pump_free: createEmptyBotRuntime('ai_pump_free'),
+};
+
+function getArenaBot(botId?: string | null): ArenaBotRuntime {
+  return isBotCompetitorId(botId) ? arenaBots[botId] : arenaBots.baseline;
+}
+
+function pruneBotEvaluatedMints(bot: ArenaBotRuntime, nowMs = Date.now()): void {
+  for (const [mint, at] of bot.evaluatedLiveMints.entries()) {
     if (nowMs - at >= EVALUATED_MINT_TTL_MS) {
-      evaluatedLiveMints.delete(mint);
-      evaluatedLiveStages.delete(mint);
-      evaluatedRugRetryCounts.delete(mint);
+      bot.evaluatedLiveMints.delete(mint);
+      bot.evaluatedLiveStages.delete(mint);
+      bot.evaluatedRugRetryCounts.delete(mint);
     }
   }
 }
 
-function hasRecentlyEvaluatedMint(
+function hasBotRecentlyEvaluatedMint(
+  bot: ArenaBotRuntime,
   mint: string,
   currentStage?: string,
   nowMs = Date.now()
 ): boolean {
-  const at = evaluatedLiveMints.get(mint);
+  const at = bot.evaluatedLiveMints.get(mint);
   if (at === undefined) return false;
   if (nowMs - at >= EVALUATED_MINT_TTL_MS) {
-    evaluatedLiveMints.delete(mint);
-    evaluatedLiveStages.delete(mint);
-    evaluatedRugRetryCounts.delete(mint);
+    bot.evaluatedLiveMints.delete(mint);
+    bot.evaluatedLiveStages.delete(mint);
+    bot.evaluatedRugRetryCounts.delete(mint);
     return false;
   }
-  const prevStage = evaluatedLiveStages.get(mint);
+  const prevStage = bot.evaluatedLiveStages.get(mint);
   if (currentStage && prevStage && prevStage !== currentStage && currentStage !== 'OUT_OF_SCOPE') {
     return false;
   }
   return true;
 }
 
-function hasBoughtMintInSession(mint: string): boolean {
-  return tradeHistory.some((t) => t.action === 'BUY' && t.mint === mint);
+function hasBotBoughtMintInSession(bot: ArenaBotRuntime, mint: string): boolean {
+  return bot.tradeHistory.some((t) => t.action === 'BUY' && t.mint === mint);
 }
 
-function appendTradeRecord(record: TradeRecord): void {
-  tradeHistory.push(record);
-  if (tradeHistory.length > 2000) {
-    tradeHistory.shift();
+function appendBotTradeRecord(bot: ArenaBotRuntime, record: TradeRecord): void {
+  bot.tradeHistory.push(record);
+  if (bot.tradeHistory.length > 2000) {
+    bot.tradeHistory.shift();
   }
 }
 
-let serverStartedAt = Date.now();
-const equityHistory: Array<{ time: string; balanceSol: number; pnlPct: number }> = [
-  { time: new Date().toISOString(), balanceSol: DEFAULT_TRADER_CONFIG.initialCapitalSol, pnlPct: 0 },
-];
+function buildBotSlotSnapshot(bot: ArenaBotRuntime): BotSlotSnapshot {
+  pruneBotEvaluatedMints(bot);
+  return {
+    botId: bot.botId,
+    config: bot.config,
+    activePositions: Array.from(bot.activePositions.values()),
+    tradeHistory: bot.tradeHistory.slice(-2000),
+    equityHistory: bot.equityHistory.slice(-1440),
+    squadCycles: bot.squadCycles.slice(0, 250),
+    rejectedTokens: bot.rejectedTokens.slice(0, 500),
+    postMortemLessons: bot.postMortemLessons.slice(0, 120),
+    evaluatedMints: Array.from(bot.evaluatedLiveMints.entries()).map(([mint, at]) => ({ mint, at })),
+    apiPausedCycles: bot.apiPausedCycles,
+    lastDecisionNote: bot.lastDecisionNote,
+  };
+}
 
-let lastLedgerSavedAt: string | null = null;
-let replaySamples: TokenReplaySample[] = [];
-let autoEvolveEnabled = true;
-let evolutionLog: EvolutionEvent[] = [];
-let inFlightTraining = false;
-let learningState: LearningState = runSelfLearningCycle({
-  activeConfig: traderConfig,
-  trades: [],
-  replaySamples: [],
-  trainingCyclesPrev: 0,
-  autoEvolveEnabled,
-  evolutionLog,
-  rejected: rejectedTokens,
-  serverStartedAt,
-});
+function hydrateBotFromSnapshot(bot: ArenaBotRuntime, snap: BotSlotSnapshot): void {
+  bot.config = cloneBotConfig(snap.config);
+  bot.activePositions.clear();
+  for (const pos of snap.activePositions) {
+    bot.activePositions.set(pos.mint, pos);
+  }
+  bot.tradeHistory.length = 0;
+  bot.tradeHistory.push(...snap.tradeHistory);
+  if (snap.equityHistory.length > 0) {
+    bot.equityHistory.length = 0;
+    bot.equityHistory.push(...snap.equityHistory);
+  }
+  bot.squadCycles.length = 0;
+  bot.squadCycles.push(...snap.squadCycles);
+  bot.rejectedTokens.length = 0;
+  bot.rejectedTokens.push(...snap.rejectedTokens);
+  bot.postMortemLessons.length = 0;
+  bot.postMortemLessons.push(...(snap.postMortemLessons || []));
+  bot.evaluatedLiveMints.clear();
+  for (const entry of snap.evaluatedMints || []) {
+    bot.evaluatedLiveMints.set(entry.mint, entry.at);
+  }
+  pruneBotEvaluatedMints(bot);
+  bot.apiPausedCycles = snap.apiPausedCycles || 0;
+  bot.lastDecisionNote = snap.lastDecisionNote ?? null;
+  bot.learningState = runSelfLearningCycle({
+    activeConfig: bot.config,
+    trades: bot.tradeHistory,
+    replaySamples,
+    trainingCyclesPrev: 0,
+    autoEvolveEnabled,
+    evolutionLog,
+    rejected: bot.rejectedTokens,
+    serverStartedAt,
+  });
+}
 
 function persistPaperLedger(): void {
-  pruneEvaluatedMints();
+  const base = arenaBots.baseline;
+  pruneBotEvaluatedMints(base);
+  const arenaSnapshot: Partial<Record<BotSlotId, BotSlotSnapshot>> = {};
+  for (const id of BOT_COMPETITOR_IDS) {
+    arenaSnapshot[id] = buildBotSlotSnapshot(arenaBots[id]);
+  }
   const savedAt = new Date().toISOString();
   const ok = savePaperLedgerToDisk(PAPER_LEDGER_PATH, {
     version: 1,
     savedAt,
     sessionStartedAt: serverStartedAt,
-    config: traderConfig,
+    config: base.config,
     squadAutopilot,
-    activePositions: Array.from(activePositions.values()),
-    tradeHistory: tradeHistory.slice(-2000),
-    equityHistory: equityHistory.slice(-1440),
-    squadCycles: squadCycles.slice(0, 250),
-    rejectedTokens: rejectedTokens.slice(0, 500),
+    activePositions: Array.from(base.activePositions.values()),
+    tradeHistory: base.tradeHistory.slice(-2000),
+    equityHistory: base.equityHistory.slice(-1440),
+    squadCycles: base.squadCycles.slice(0, 250),
+    rejectedTokens: base.rejectedTokens.slice(0, 500),
     narrativeAudits: narrativeAudits.slice(0, 60),
     j7Watchlist,
     replaySamples: replaySamples.slice(0, 400),
     autoEvolveEnabled,
     evolutionLog: evolutionLog.slice(0, 50),
-    evaluatedMints: Array.from(evaluatedLiveMints.entries()).map(([mint, at]) => ({ mint, at })),
-    learningState,
+    evaluatedMints: Array.from(base.evaluatedLiveMints.entries()).map(([mint, at]) => ({ mint, at })),
+    learningState: base.learningState,
+    arenaBots: arenaSnapshot,
   });
   if (ok) {
     lastLedgerSavedAt = savedAt;
@@ -357,56 +488,74 @@ if (hydratedLedger) {
   if (hydratedLedger.sessionStartedAt) {
     serverStartedAt = hydratedLedger.sessionStartedAt;
   }
-  traderConfig = { ...DEFAULT_TRADER_CONFIG, ...hydratedLedger.config };
   squadAutopilot = hydratedLedger.squadAutopilot;
-  for (const pos of hydratedLedger.activePositions) {
-    activePositions.set(pos.mint, pos);
-  }
-  tradeHistory.push(...hydratedLedger.tradeHistory);
-  if (hydratedLedger.equityHistory.length > 0) {
-    equityHistory.length = 0;
-    equityHistory.push(...hydratedLedger.equityHistory);
-  }
-  squadCycles.push(...hydratedLedger.squadCycles);
-  rejectedTokens.push(...hydratedLedger.rejectedTokens);
   narrativeAudits.push(...hydratedLedger.narrativeAudits);
   if (hydratedLedger.j7Watchlist.length > 0) {
     j7Watchlist.length = 0;
     j7Watchlist.push(...hydratedLedger.j7Watchlist);
   }
-  for (const entry of hydratedLedger.evaluatedMints || []) {
-    evaluatedLiveMints.set(entry.mint, entry.at);
-  }
-  pruneEvaluatedMints();
   replaySamples = hydratedLedger.replaySamples || [];
   autoEvolveEnabled = hydratedLedger.autoEvolveEnabled ?? true;
   evolutionLog = hydratedLedger.evolutionLog || [];
+
+  if (hydratedLedger.arenaBots) {
+    for (const id of BOT_COMPETITOR_IDS) {
+      const slot = hydratedLedger.arenaBots[id];
+      if (slot) {
+        hydrateBotFromSnapshot(arenaBots[id], slot);
+      } else {
+        arenaBots[id] = createEmptyBotRuntime(id, hydratedLedger.config);
+      }
+    }
+  } else {
+    // Migrate legacy single-bot ledger cleanly into baseline while isolating the 3 AI competitors at 2.0 SOL
+    hydrateBotFromSnapshot(arenaBots.baseline, {
+      botId: 'baseline',
+      config: hydratedLedger.config,
+      activePositions: hydratedLedger.activePositions,
+      tradeHistory: hydratedLedger.tradeHistory,
+      equityHistory: hydratedLedger.equityHistory,
+      squadCycles: hydratedLedger.squadCycles,
+      rejectedTokens: hydratedLedger.rejectedTokens,
+      postMortemLessons: [],
+      evaluatedMints: hydratedLedger.evaluatedMints || [],
+      apiPausedCycles: 0,
+      lastDecisionNote: null,
+    });
+    for (const id of ['ai_postmortem', 'ai_terminal_veto', 'ai_pump_free'] as const) {
+      arenaBots[id] = createEmptyBotRuntime(id, {
+        ...hydratedLedger.config,
+        botPaused: false,
+      });
+    }
+  }
+
+  const base = arenaBots.baseline;
   if (
-    traderConfig.terminalFilters?.strictOnly !== false &&
+    base.config.terminalFilters?.strictOnly !== false &&
     evolutionLog.length > 0 &&
-    (traderConfig.minLiquidityUsd ?? 4000) > 4000
+    (base.config.minLiquidityUsd ?? 4000) > 4000
   ) {
-    // Heal pre-fix Auto-Evolve liquidity overrides that blocked NEW/SOON bonding curves
-    traderConfig.minLiquidityUsd = 4000;
-    traderConfig.maxTop10Pct = Math.max(20, traderConfig.maxTop10Pct ?? 25);
-    traderConfig.minBuySellRatio = Math.min(1.25, traderConfig.minBuySellRatio ?? 1.0);
-    traderConfig.minLiqMcRatioPct = Math.min(12, traderConfig.minLiqMcRatioPct ?? 8);
+    base.config.minLiquidityUsd = 4000;
+    base.config.maxTop10Pct = Math.max(20, base.config.maxTop10Pct ?? 25);
+    base.config.minBuySellRatio = Math.min(1.25, base.config.minBuySellRatio ?? 1.0);
+    base.config.minLiqMcRatioPct = Math.min(12, base.config.minLiqMcRatioPct ?? 8);
   }
   const hasOosFields =
     hydratedLedger.learningState &&
     hydratedLedger.learningState.dailyReport &&
     (hydratedLedger.learningState.validationMode === 'OOS_SPLIT' ||
       hydratedLedger.learningState.validationMode === 'INSUFFICIENT_FOR_OOS');
-  learningState = hasOosFields
+  base.learningState = hasOosFields
     ? hydratedLedger.learningState!
     : runSelfLearningCycle({
-        activeConfig: traderConfig,
-        trades: tradeHistory,
+        activeConfig: base.config,
+        trades: base.tradeHistory,
         replaySamples,
         trainingCyclesPrev: hydratedLedger.learningState?.trainingCycles ?? 0,
         autoEvolveEnabled,
         evolutionLog,
-        rejected: rejectedTokens,
+        rejected: base.rejectedTokens,
         serverStartedAt,
       });
   lastLedgerSavedAt = hydratedLedger.savedAt;
@@ -469,459 +618,119 @@ function updateMlBracketCalibration(mcUsd: number, netPnlSol: number): void {
   writeJsonSafe(ML_WEIGHTS_PATH, mlWeights);
 }
 
-async function syncLivePositionPrices(): Promise<string[]> {
-  if (inFlightPriceSync) return inFlightPriceSync;
-  inFlightPriceSync = (async () => {
-    const mints = Array.from(activePositions.keys());
-    if (mints.length === 0) return [];
+function getBotPortfolioState(bot: ArenaBotRuntime) {
+  const todayPrefix = new Date().toISOString().slice(0, 10);
+  const positionsArr = Array.from(bot.activePositions.values());
+  const metrics = computePortfolioMetrics(bot.tradeHistory, positionsArr, bot.config, todayPrefix);
 
-    const preferredPools = new Map<string, string>();
-    for (const [mint, pos] of activePositions.entries()) {
-      if (pos.poolAddress) preferredPools.set(mint, pos.poolAddress);
-    }
-
-    const livePrices = await fetchLiveTokenPrices(mints, preferredPools);
-    const nowMs = Date.now();
-    const solPriceUsd = Number(process.env.SOL_PRICE_USD || 185);
-    const events: string[] = [];
-
-    for (const [mint, pos] of Array.from(activePositions.entries())) {
-      const live = livePrices.get(mint);
-      let tickValid = false;
-      if (!live || live.priceUsd <= 0) {
-        pos.stalePriceMisses = (pos.stalePriceMisses ?? 0) + 1;
-      } else {
-        const tickCheck = validatePositionPriceTick(pos, live);
-        if (!tickCheck.valid) {
-          // Reject anomalous multi-pair spike, track consecutive invalid misses so dead pools still unwind
-          pos.stalePriceMisses = (pos.stalePriceMisses ?? 0) + 1;
-        } else {
-          tickValid = true;
-          pos.stalePriceMisses = 0;
-          if (live.liquidityUsd > 0) {
-            pos.liquidityUsd = live.liquidityUsd;
-          }
-          if (live.pairAddress && live.pairAddress !== pos.poolAddress && live.liquidityUsd >= 1000) {
-            pos.poolAddress = live.pairAddress;
-          }
-        }
-      }
-
-      const deadRug = evaluateDeadPoolRugExit(pos, tickValid ? live : undefined, nowMs);
-      if (deadRug.triggered) {
-        const soldSol = Number(pos.remainingSol.toFixed(4));
-        const sellCost = computeRealisticExecutionCost({
-          solAmount: soldSol,
-          liquidityUsd: Math.max(1500, (tickValid ? live?.liquidityUsd : pos.liquidityUsd) || 1500),
-          side: 'SELL',
-          isStopLossExit: true,
-          solPriceUsd,
-        });
-        const realizedExitPrice = deadRug.forcedPriceUsd * sellCost.effectivePriceMult;
-        const netPct = ((realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100;
-        const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
-
-        appendTradeRecord({
-          id: `sell-${Date.now()}-${mint.slice(0, 4)}`,
-          timestamp: new Date().toISOString(),
-          action: 'SELL',
-          mint,
-          ticker: pos.ticker,
-          priceUsd: realizedExitPrice,
-          mcUsd: (tickValid ? live?.marketCapUsd : pos.currentMcUsd) ?? 0,
-          amountSol: soldSol,
-          pnlSol,
-          pnlPct: Number(netPct.toFixed(2)),
-          feesSol: Number(sellCost.totalFeeSol.toFixed(4)),
-          reason: deadRug.reason,
-          kols: pos.kols,
-          terminalStage: pos.terminalStage,
-        });
-        updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
-        activePositions.delete(mint);
-        events.push(`${pos.ticker}: ${deadRug.reason}`);
-        continue;
-      }
-
-      if (!live || live.priceUsd <= 0 || !tickValid) continue;
-
-      const newPrice = live.priceUsd;
-      const newMc = live.marketCapUsd > 0 ? live.marketCapUsd : Math.round(pos.entryMcUsd * (newPrice / pos.entryPriceUsd));
-      const mult = pos.entryPriceUsd > 0 ? newPrice / pos.entryPriceUsd : 1;
-
-      pos.currentPriceUsd = newPrice;
-      pos.currentMcUsd = newMc;
-      pos.pnlPct = Number(((mult - 1) * 100).toFixed(2));
-      pos.peakPnlPct = Math.max(pos.peakPnlPct ?? pos.pnlPct, pos.pnlPct);
-
-      const existingSample = replaySamples.find((s) => s.mint === mint);
-      if (existingSample) {
-        const lastPt = existingSample.priceSamples[existingSample.priceSamples.length - 1];
-        if (!lastPt || nowMs - lastPt.t >= 8_000) {
-          existingSample.priceSamples.push({ t: nowMs, priceUsd: newPrice, mcUsd: newMc });
-          if (existingSample.priceSamples.length > 60) existingSample.priceSamples.shift();
-        }
-        existingSample.peakMcUsd = Math.max(existingSample.peakMcUsd, newMc);
-        existingSample.minMcUsd = Math.min(existingSample.minMcUsd, newMc);
-        existingSample.finalMcUsd = newMc;
-      }
-
-      const exit = evaluatePositionExits(pos, newPrice, newMc, nowMs, traderConfig);
-      if (exit.type !== 'NONE') {
-        const soldSol = Number((pos.remainingSol * exit.sellFraction).toFixed(4));
-        const sellCost = computeRealisticExecutionCost({
-          solAmount: soldSol,
-          liquidityUsd: pos.liquidityUsd || 4500,
-          side: 'SELL',
-          isStopLossExit: exit.type === 'BOT_STOP_LOSS',
-          solPriceUsd,
-        });
-        const realizedExitPrice = newPrice * sellCost.effectivePriceMult;
-        const netPct = ((realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100;
-        const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
-        const totalFeesRounded = Number(sellCost.totalFeeSol.toFixed(4));
-
-        appendTradeRecord({
-          id: `sell-${Date.now()}-${mint.slice(0, 4)}`,
-          timestamp: new Date().toISOString(),
-          action: 'SELL',
-          mint,
-          ticker: pos.ticker,
-          priceUsd: realizedExitPrice,
-          mcUsd: newMc,
-          amountSol: soldSol,
-          pnlSol,
-          pnlPct: Number(netPct.toFixed(2)),
-          feesSol: totalFeesRounded,
-          reason: `${exit.reason} · Slip ${(sellCost.slippagePct * 100).toFixed(1)}% + 1% DEX`,
-          kols: pos.kols,
-          terminalStage: pos.terminalStage,
-        });
-        updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
-
-        if (exit.sellFraction >= 0.99) {
-          activePositions.delete(mint);
-        } else {
-          pos.remainingSol = Number((pos.remainingSol - soldSol).toFixed(4));
-          pos.tp1Hit = true;
-        }
-        events.push(`${pos.ticker}: ${exit.reason}`);
-      }
-    }
-
-    getPortfolioState();
-    if (events.length > 0) {
-      learningState = runSelfLearningCycle({
-        activeConfig: traderConfig,
-        trades: tradeHistory,
-        replaySamples,
-        trainingCyclesPrev: Math.max(0, learningState.trainingCycles - 1),
-        autoEvolveEnabled,
-        aiProviderUsed: learningState.aiProviderUsed,
-        evolutionLog,
-        rejected: rejectedTokens,
-        serverStartedAt,
-      });
-      persistPaperLedger();
-      if (replaySamples.length >= 3) {
-        void executeSelfLearningTraining(true);
-      }
-    }
-    return events;
-  })();
-
-  try {
-    return await inFlightPriceSync;
-  } finally {
-    inFlightPriceSync = null;
-  }
-}
-
-async function syncLiveMarketData(force = false): Promise<void> {
-  const now = Date.now();
-  if (!force && trenchFeed.length > 0 && now - lastMarketSyncMs < 20_000) {
-    return;
-  }
-  if (inFlightMarketSync) {
-    return inFlightMarketSync;
+  if (metrics.dailyKillSwitchTriggered && !bot.config.botPaused) {
+    bot.config.botPaused = true;
   }
 
-  inFlightMarketSync = (async () => {
-    try {
-      const tier1Set = new Set(tier1Wallets.map((w) => w.address));
-      const snapshot = await fetchLiveMarketSnapshot({
-        walletDirectory,
-        tier1Addresses: tier1Set,
-        existingSignalsByMint: webhookSignalsByMint,
-        terminalFilters: traderConfig.terminalFilters,
-      });
-
-      if (snapshot.tokens.length > 0) {
-        trenchFeed = snapshot.tokens.map((t) => ({
-          ...t,
-          terminalStage: classifyTerminalToken(t, traderConfig.terminalFilters).stage,
-        }));
-        replaySamples = updateReplaySamples(replaySamples, trenchFeed, Date.now());
-      }
-
-      // Merge live pool swaps + Helius/PumpPortal webhook events + existing recent tape (never wipe on transient 429)
-      const previousTape = [...walletTapeFeed];
-      const merged = [...webhookTapeEvents, ...snapshot.trades, ...previousTape];
-      const seen = new Set<string>();
-      const deduped: WalletTradeEvent[] = [];
-      for (const ev of merged) {
-        if (seen.has(ev.id)) continue;
-        seen.add(ev.id);
-        deduped.push(ev);
-      }
-      deduped.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
-      walletTapeFeed.length = 0;
-      walletTapeFeed.push(...deduped.slice(0, 45));
-
-      liveStatus = {
-        ...snapshot.status,
-        realTokensCount: trenchFeed.length,
-        realTradesCount: walletTapeFeed.length,
-        pumpPortalConnected,
-        heliusConfigured,
-      };
-      lastMarketSyncMs = Date.now();
-      learningState = {
-        ...learningState,
-        totalReplayTokens: replaySamples.length,
-        totalPricePoints: replaySamples.reduce((s, r) => s + r.priceSamples.length, 0),
-      };
-      if (snapshot.tokens.length > 0) {
-        persistPaperLedger();
-      }
-    } finally {
-      inFlightMarketSync = null;
-    }
-  })();
-
-  return inFlightMarketSync;
-}
-
-async function evaluateAndRecordSquadCycle(candidate: TrenchToken): Promise<SquadCycleReport> {
-  const stageInfo = classifyTerminalToken(candidate, traderConfig.terminalFilters);
-  evaluatedLiveStages.set(candidate.mint, stageInfo.stage);
-  evaluatedLiveMints.set(candidate.mint, Date.now());
-  pruneEvaluatedMints();
-
-  let narrativeOverride:
-    | { provider: string; strength: number; shill: boolean; summary: string }
-    | undefined;
-
-  const freeLlmCfg = getFreeLlmConfig();
-  const freeLlmOnline = await checkFreeLlmCached();
-  if (freeLlmOnline) {
-    const freeResult = await queryFreeLlmNarrativeJudge(
-      freeLlmCfg,
-      'You are a Solana ultra-early memecoin quantitative Judge for NEW/SOON/MIGRATED trenches. Return strict JSON {"externalCatalyst":boolean,"shillPatternDetected":boolean,"narrativeStrength":0-45,"keywords":["..."],"summary":"1 short French sentence"}. Do NOT penalize a missing X link when buy/sell flow and volume are organic; set narrativeStrength >= 20 for healthy organic momentum and shillPatternDetected:true only for clear bot spam/copycat scam.',
-      `Live Solana token ${candidate.ticker} (stage ${stageInfo.stage}, age ${candidate.ageMinutes}m, MC $${candidate.marketCapUsd}, liq $${candidate.liquidityUsd}, buys/sells 5m ${candidate.buys5m}/${candidate.sells5m}, X link ${candidate.twitterPulse?.xUrl || 'none'}).`,
-      candidate.ticker,
-      freeLlmTracker
-    );
-    if (freeResult) {
-      narrativeOverride = {
-        provider: `FreeLLMAPI (${freeResult.modelUsed})`,
-        strength: freeResult.verdict.narrativeStrength,
-        shill: freeResult.verdict.shillPatternDetected,
-        summary: freeResult.verdict.summary,
-      };
-    } else {
-      cachedFreeLlmStatus = { ok: false, checkedAt: Date.now() };
-    }
+  const unrealizedSol = positionsArr.reduce(
+    (sum, p) => sum + p.remainingSol * (p.pnlPct / 100),
+    0
+  );
+  const effectiveBalance = Number((metrics.solBalance + unrealizedSol).toFixed(4));
+  const lastPt = bot.equityHistory[bot.equityHistory.length - 1];
+  const elapsedMs = lastPt ? Date.now() - Date.parse(lastPt.time) : 999_999;
+  if (!lastPt || Math.abs(lastPt.balanceSol - effectiveBalance) >= 0.0005 || elapsedMs >= 60_000) {
+    const base = bot.config.initialCapitalSol || 2.0;
+    bot.equityHistory.push({
+      time: new Date().toISOString(),
+      balanceSol: effectiveBalance,
+      pnlPct: Number((((effectiveBalance - base) / base) * 100).toFixed(2)),
+    });
+    if (bot.equityHistory.length > 1440) bot.equityHistory.shift();
   }
 
-  if (!narrativeOverride) {
-    const ollamaOnline = await checkOllamaCached();
-    if (ollamaOnline) {
-      try {
-        const r = await fetch(traderConfig.ollamaUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: traderConfig.ollamaModel,
-            prompt: `Analyze live Solana token ${candidate.ticker} (age ${candidate.ageMinutes}m, MC $${candidate.marketCapUsd}, liq $${candidate.liquidityUsd}, buys/sells 5m ${candidate.buys5m}/${candidate.sells5m}, X link ${candidate.twitterPulse?.hasOfficialX ? 'yes' : 'no'}). Reply in JSON {"narrativeStrength":0-45,"shill":bool,"summary":"1 short French sentence"}.`,
-            stream: false,
-            format: 'json',
-          }),
-        });
-        if (r.ok) {
-          const d = (await r.json()) as { response?: string };
-          const p = JSON.parse(d.response || '{}') as Record<string, unknown>;
-          narrativeOverride = {
-            provider: `Ollama ${traderConfig.ollamaModel}`,
-            strength: Math.min(45, Math.max(0, Math.round(Number(p.narrativeStrength ?? candidate.narrativeScore)))),
-            shill: Boolean(p.shill),
-            summary: String(p.summary || 'Catalyseur analysé sur Ollama LAN.'),
-          };
-        }
-      } catch {
-        // Fall back smoothly
-      }
-    } else if (process.env.XAI_API_KEY) {
-      try {
-        const r = await fetch('https://api.x.ai/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${process.env.XAI_API_KEY}`,
-          },
-          body: JSON.stringify({
-            model: 'grok-3-mini',
-            response_format: { type: 'json_object' },
-            messages: [
-              {
-                role: 'system',
-                content:
-                  'Return JSON {"narrativeStrength":0-45,"shill":boolean,"summary":"1 short French sentence"}.',
-              },
-              {
-                role: 'user',
-                content: `Live Solana token ${candidate.ticker}, age ${candidate.ageMinutes}m, MC $${candidate.marketCapUsd}, buys/sells ${candidate.buys5m}/${candidate.sells5m}, X link ${candidate.twitterPulse?.xUrl || 'none'}.`,
-              },
-            ],
-          }),
-        });
-        if (r.ok) {
-          const d = (await r.json()) as { choices?: Array<{ message?: { content?: string } }> };
-          const p = JSON.parse(d.choices?.[0]?.message?.content || '{}') as Record<string, unknown>;
-          narrativeOverride = {
-            provider: 'xAI Grok Agent',
-            strength: Math.min(45, Math.max(0, Math.round(Number(p.narrativeStrength ?? candidate.narrativeScore)))),
-            shill: Boolean(p.shill),
-            summary: String(p.summary || 'Évalué par Grok Agent.'),
-          };
-        }
-      } catch {
-        // Fall back smoothly
-      }
-    }
-  }
-
-  const { metrics } = getPortfolioState();
-  const verdict = evaluateFiveAgentSquad(
-    candidate,
-    traderConfig,
+  return {
     metrics,
-    activePositions.has(candidate.mint),
-    narrativeOverride
+    positionsArr,
+    unrealizedSol: Number(unrealizedSol.toFixed(4)),
+    effectiveBalance,
+  };
+}
+
+function buildArenaBotSummary(bot: ArenaBotRuntime): ArenaBotSummary {
+  const meta = BOT_COMPETITORS[bot.botId];
+  const { metrics, positionsArr, unrealizedSol, effectiveBalance } = getBotPortfolioState(bot);
+  const sells = bot.tradeHistory.filter((t) => t.action === 'SELL');
+  const buys = bot.tradeHistory.filter((t) => t.action === 'BUY');
+  const winsCount = sells.filter((t) => t.pnlSol > 0).length;
+  const lossesCount = sells.length - winsCount;
+  const totalFeesPaidSol = Number(
+    bot.tradeHistory.reduce((sum, t) => sum + (t.feesSol || 0), 0).toFixed(4)
   );
 
-  let outcome: SquadCycleReport['outcome'] = 'VETOED';
-
-  if (verdict.approved) {
-    const buyCost = computeRealisticExecutionCost({
-      solAmount: verdict.allocatedSol,
-      liquidityUsd: candidate.liquidityUsd,
-      side: 'BUY',
-      solPriceUsd: Number(process.env.SOL_PRICE_USD || 185),
-    });
-    const execPrice = candidate.priceUsd * buyCost.effectivePriceMult;
-    const netInvested = Number(Math.max(0.01, verdict.allocatedSol - buyCost.totalFeeSol).toFixed(4));
-    const buyFeeRounded = Number(buyCost.totalFeeSol.toFixed(4));
-    activePositions.set(candidate.mint, {
-      mint: candidate.mint,
-      ticker: candidate.ticker,
-      name: candidate.name,
-      poolAddress: candidate.poolAddress,
-      entryPriceUsd: execPrice,
-      currentPriceUsd: execPrice,
-      entryMcUsd: candidate.marketCapUsd,
-      currentMcUsd: candidate.marketCapUsd,
-      investedSol: netInvested,
-      remainingSol: netInvested,
-      liquidityUsd: candidate.liquidityUsd,
-      pnlPct: 0,
-      tp1Hit: false,
-      botStopLossPct: verdict.botStopLossPct,
-      score: candidate.agentScore,
-      kols: candidate.kolSignals.map((k) => k.name),
-      openedAt: Date.now(),
-      exitPlan: `TP1 ${traderConfig.tp1Multiple}x (${traderConfig.tp1SellPct}%) -> TP2 $${Math.round(traderConfig.tp2TargetMcUsd / 1000)}k MC`,
-      terminalStage: stageInfo.stage,
-    });
-    appendTradeRecord({
-      id: `sq-buy-${Date.now()}`,
-      timestamp: new Date().toISOString(),
-      action: 'BUY',
-      mint: candidate.mint,
-      ticker: candidate.ticker,
-      priceUsd: execPrice,
-      mcUsd: candidate.marketCapUsd,
-      amountSol: netInvested,
-      pnlSol: 0,
-      pnlPct: 0,
-      feesSol: buyFeeRounded,
-      reason: `[${stageInfo.stage}] SQUAD_${verdict.convictionTier} (${verdict.allocationPct}% · Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${verdict.botStopLossPct}%)`,
-      kols: candidate.kolSignals.map((k) => k.name),
-      terminalStage: stageInfo.stage,
-    });
-    outcome = 'PAPER_BUY';
-  } else {
-    const scoutOk = verdict.steps.find((s) => s.agentId === 'scout')?.verdict === 'PASS';
-    const prevRetries = evaluatedRugRetryCounts.get(candidate.mint) ?? 0;
-    if (
-      scoutOk &&
-      candidate.rugChecked !== true &&
-      candidate.ageMinutes <= 20 &&
-      candidate.marketCapUsd <= 500_000 &&
-      prevRetries < 2
-    ) {
-      // Allow up to 2 fast 45s retries only when RugCheck is still indexing a fresh (<20m) trench token
-      evaluatedRugRetryCounts.set(candidate.mint, prevRetries + 1);
-      evaluatedLiveMints.set(
-        candidate.mint,
-        Date.now() - (EVALUATED_MINT_TTL_MS - EVALUATED_RUG_RETRY_MS)
-      );
-    }
-    const vetoReason =
-      verdict.steps.find((s) => s.verdict === 'VETO')?.summary || 'Squad vetoed launch';
-    if (!rejectedTokens.some((r) => r.mint === candidate.mint && r.reason === vetoReason)) {
-      rejectedTokens.unshift({
-        timestamp: new Date().toISOString(),
-        mint: candidate.mint,
-        ticker: candidate.ticker,
-        score: candidate.agentScore,
-        mcUsd: candidate.marketCapUsd,
-        reason: vetoReason,
-      });
-      if (rejectedTokens.length > 500) rejectedTokens.pop();
-    }
+  let status: ArenaBotSummary['status'] = 'ACTIVE';
+  if (metrics.dailyKillSwitchTriggered) {
+    status = 'KILL_SWITCH';
+  } else if (bot.config.botPaused) {
+    status = 'PAUSED_USER';
+  } else if (meta.usesAi && bot.lastAiStatus === 'PAUSED_API_LIMIT') {
+    status = 'PAUSED_API_LIMIT';
   }
 
-  const cycle: SquadCycleReport = {
-    id: `cycle-${Date.now()}-${candidate.mint.slice(0, 4)}`,
-    timestamp: new Date().toISOString(),
-    mint: candidate.mint,
-    ticker: candidate.ticker,
-    mcUsd: candidate.marketCapUsd,
-    ageMinutes: candidate.ageMinutes,
-    provider: narrativeOverride?.provider || '5-Agent Squad (Live Quant)',
-    convictionTier: verdict.convictionTier,
-    allocationPct: verdict.allocationPct,
-    xMentions5m: candidate.twitterPulse?.mentions5m ?? candidate.buys5m,
-    xCaPosted: candidate.twitterPulse?.hasOfficialX ?? false,
-    outcome,
-    allocatedSol: verdict.allocatedSol,
-    steps: verdict.steps,
-  };
-  squadCycles.unshift(cycle);
-  if (squadCycles.length > 250) squadCycles.pop();
+  const startCap = bot.config.initialCapitalSol || 2.0;
+  const totalPnlPct = Number((((effectiveBalance - startCap) / startCap) * 100).toFixed(2));
 
-  getPortfolioState();
-  persistPaperLedger();
-  return cycle;
+  return {
+    botId: bot.botId,
+    meta,
+    status,
+    solBalance: metrics.solBalance,
+    unrealizedPnlSol: unrealizedSol,
+    effectiveEquitySol: effectiveBalance,
+    totalPnlSol: metrics.totalPnlSol,
+    totalPnlPct,
+    dailyDrawdownPct: metrics.dailyDrawdownPct,
+    winratePct: metrics.winratePct,
+    profitFactor: metrics.profitFactor,
+    maxDrawdownPct: metrics.maxDrawdownPct,
+    closedTradesCount: sells.length,
+    winsCount,
+    lossesCount,
+    totalBuysCount: buys.length,
+    activePositionsCount: positionsArr.length,
+    totalFeesPaidSol,
+    apiPausedCycles: bot.apiPausedCycles,
+    apiPausedMinutesApprox: Math.round((bot.apiPausedCycles * 24) / 60),
+    postMortemCount: bot.postMortemLessons.length,
+    lastDecisionNote: bot.lastDecisionNote,
+    equityHistory: bot.equityHistory.slice(-180),
+    recentLessons: bot.postMortemLessons.slice(0, 12),
+    metrics,
+    positions: positionsArr,
+    trades: [...bot.tradeHistory].reverse().slice(0, 60),
+    rejectedCount: bot.rejectedTokens.length,
+  };
 }
 
 let cachedOllamaStatus = { ok: false, checkedAt: 0 };
 let cachedFreeLlmStatus = { ok: false, checkedAt: 0 };
 const freeLlmTracker = new FreeLlmBackoffTracker();
+let freeLlmSerialQueue: Promise<unknown> = Promise.resolve();
+let lastFreeLlmCallAt = 0;
+
+function enqueueFreeLlmTask<T>(fn: () => Promise<T>): Promise<T> {
+  const next = freeLlmSerialQueue.then(async () => {
+    const gapMs = Date.now() - lastFreeLlmCallAt;
+    if (lastFreeLlmCallAt > 0 && gapMs < 1200) {
+      await new Promise((r) => setTimeout(r, 1200 - gapMs));
+    }
+    try {
+      return await fn();
+    } finally {
+      lastFreeLlmCallAt = Date.now();
+    }
+  });
+  freeLlmSerialQueue = next.catch(() => undefined);
+  return next;
+}
 
 async function pingLocalOllama(): Promise<boolean> {
-  const baseUrl = traderConfig.ollamaUrl.replace(/\/api\/generate$/, '');
+  const baseUrl = arenaBots.baseline.config.ollamaUrl.replace(/\/api\/generate$/, '');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 700);
   try {
@@ -955,83 +764,1026 @@ async function checkFreeLlmCached(force = false): Promise<boolean> {
   }
   const cfg = getFreeLlmConfig();
   const res = await pingFreeLlmApi(cfg);
-  if (res.reachable) {
+  const modelsRouteMissing = res.statusCode === 404 || res.statusCode === 405;
+  const isOnline = res.reachable || modelsRouteMissing;
+  if (isOnline) {
     freeLlmTracker.recordSuccess(now);
+    for (const id of BOT_COMPETITOR_IDS) {
+      if (BOT_COMPETITORS[id].usesAi && arenaBots[id].lastAiStatus === 'PAUSED_API_LIMIT') {
+        arenaBots[id].lastAiStatus = 'ACTIVE';
+      }
+    }
   } else {
     freeLlmTracker.recordFailure(res.error || 'FreeLLMAPI injoignable', res.statusCode ?? null, now);
   }
-  cachedFreeLlmStatus = { ok: res.reachable, checkedAt: now };
-  return res.reachable;
+  cachedFreeLlmStatus = { ok: isOnline, checkedAt: now };
+  return isOnline;
 }
 
-function getPortfolioState() {
-  const todayPrefix = new Date().toISOString().slice(0, 10);
-  const positionsArr = Array.from(activePositions.values());
-  const metrics = computePortfolioMetrics(tradeHistory, positionsArr, traderConfig, todayPrefix);
-
-  if (metrics.dailyKillSwitchTriggered && !traderConfig.botPaused) {
-    traderConfig.botPaused = true;
+async function recordPostMortemLesson(
+  bot: ArenaBotRuntime,
+  params: {
+    mint: string;
+    ticker: string;
+    terminalStage?: ActivePosition['terminalStage'];
+    dexId?: string;
+    entryMcUsd: number;
+    exitMcUsd: number;
+    holdSeconds: number;
+    pnlSol: number;
+    pnlPct: number;
+    exitReason: string;
   }
+): Promise<void> {
+  if (!BOT_COMPETITORS[bot.botId].hasPostMortem) return;
 
-  // Record equity curve point including unrealized open position PnL
-  const unrealizedSol = positionsArr.reduce(
-    (sum, p) => sum + p.remainingSol * (p.pnlPct / 100),
-    0
-  );
-  const effectiveBalance = Number((metrics.solBalance + unrealizedSol).toFixed(4));
-  const lastPt = equityHistory[equityHistory.length - 1];
-  const elapsedMs = lastPt ? Date.now() - Date.parse(lastPt.time) : 999_999;
-  if (!lastPt || Math.abs(lastPt.balanceSol - effectiveBalance) >= 0.0005 || elapsedMs >= 60_000) {
-    const base = traderConfig.initialCapitalSol || 2.0;
-    equityHistory.push({
-      time: new Date().toISOString(),
-      balanceSol: effectiveBalance,
-      pnlPct: Number((((effectiveBalance - base) / base) * 100).toFixed(2)),
+  const entryReasoning = bot.entryReasoningByMint.get(params.mint);
+  let rawText = '';
+  let provider = 'Post-Mortem Quant (Fallback hors-ligne API)';
+
+  if (freeLlmTracker.canAttempt() && (await checkFreeLlmCached())) {
+    const cfg = getFreeLlmConfig();
+    const promptMessages = buildPostMortemPrompt({
+      botId: bot.botId,
+      ticker: params.ticker,
+      stage: params.terminalStage,
+      dexId: params.dexId,
+      entryMcUsd: params.entryMcUsd,
+      exitMcUsd: params.exitMcUsd,
+      holdSeconds: params.holdSeconds,
+      pnlSol: params.pnlSol,
+      pnlPct: params.pnlPct,
+      exitReason: params.exitReason,
+      entryReasoning,
     });
-    if (equityHistory.length > 1440) equityHistory.shift();
+    const chatRes = await enqueueFreeLlmTask(() =>
+      requestFreeLlmChat(cfg, promptMessages, {
+        temperature: 0.2,
+        timeoutMs: 8500,
+        tracker: freeLlmTracker,
+      })
+    );
+    if (chatRes.ok) {
+      rawText = chatRes.content;
+      provider = `FreeLLMAPI (${chatRes.modelUsed})`;
+    } else {
+      cachedFreeLlmStatus = { ok: false, checkedAt: Date.now() };
+    }
   }
 
-  return {
-    metrics,
-    positionsArr,
-  };
+  const lesson = parseAiPostMortemLesson(rawText, {
+    botId: bot.botId,
+    mint: params.mint,
+    ticker: params.ticker,
+    terminalStage: params.terminalStage,
+    dexId: params.dexId,
+    entryMcUsd: params.entryMcUsd,
+    exitMcUsd: params.exitMcUsd,
+    holdSeconds: params.holdSeconds,
+    pnlSol: params.pnlSol,
+    pnlPct: params.pnlPct,
+    exitReason: params.exitReason,
+    provider,
+  });
+
+  bot.postMortemLessons.unshift(lesson);
+  if (bot.postMortemLessons.length > 80) {
+    bot.postMortemLessons.pop();
+  }
+  bot.lastDecisionNote = `Post-Mortem $${lesson.ticker} (${lesson.outcome}): ${lesson.nextRule}`;
+  persistPaperLedger();
 }
 
-function applyBoundedStrategyParams(params: StrategyParams, respectStrictTerminal = true): void {
+async function syncLivePositionPrices(): Promise<string[]> {
+  if (inFlightPriceSync) return inFlightPriceSync;
+  inFlightPriceSync = (async () => {
+    const allMintsSet = new Set<string>();
+    const preferredPools = new Map<string, string>();
+    for (const id of BOT_COMPETITOR_IDS) {
+      for (const [mint, pos] of arenaBots[id].activePositions.entries()) {
+        allMintsSet.add(mint);
+        if (pos.poolAddress && !preferredPools.has(mint)) {
+          preferredPools.set(mint, pos.poolAddress);
+        }
+      }
+    }
+
+    const mints = Array.from(allMintsSet);
+    if (mints.length === 0) return [];
+
+    const livePrices = await fetchLiveTokenPrices(mints, preferredPools);
+    const nowMs = Date.now();
+    const solPriceUsd = Number(process.env.SOL_PRICE_USD || 185);
+    const events: string[] = [];
+    const postMortemQueue: Array<{
+      bot: ArenaBotRuntime;
+      payload: Parameters<typeof recordPostMortemLesson>[1];
+    }> = [];
+
+    for (const id of BOT_COMPETITOR_IDS) {
+      const bot = arenaBots[id];
+      let botHadEvent = false;
+
+      for (const [mint, pos] of Array.from(bot.activePositions.entries())) {
+        const live = livePrices.get(mint);
+        let tickValid = false;
+        if (!live || live.priceUsd <= 0) {
+          pos.stalePriceMisses = (pos.stalePriceMisses ?? 0) + 1;
+        } else {
+          const tickCheck = validatePositionPriceTick(pos, live);
+          if (!tickCheck.valid) {
+            pos.stalePriceMisses = (pos.stalePriceMisses ?? 0) + 1;
+          } else {
+            tickValid = true;
+            pos.stalePriceMisses = 0;
+            if (live.liquidityUsd > 0) {
+              pos.liquidityUsd = live.liquidityUsd;
+            }
+            if (live.pairAddress && live.pairAddress !== pos.poolAddress && live.liquidityUsd >= 1000) {
+              pos.poolAddress = live.pairAddress;
+            }
+          }
+        }
+
+        const deadRug = evaluateDeadPoolRugExit(pos, tickValid ? live : undefined, nowMs);
+        if (deadRug.triggered) {
+          const soldSol = Number(pos.remainingSol.toFixed(4));
+          const sellCost = computeRealisticExecutionCost({
+            solAmount: soldSol,
+            liquidityUsd: Math.max(1500, (tickValid ? live?.liquidityUsd : pos.liquidityUsd) || 1500),
+            side: 'SELL',
+            isStopLossExit: true,
+            solPriceUsd,
+          });
+          const realizedExitPrice = deadRug.forcedPriceUsd * sellCost.effectivePriceMult;
+          const netPct = ((realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100;
+          const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
+          const exitMcUsd = (tickValid ? live?.marketCapUsd : pos.currentMcUsd) ?? 0;
+
+          appendBotTradeRecord(bot, {
+            id: `sell-${bot.botId}-${Date.now()}-${mint.slice(0, 4)}`,
+            timestamp: new Date().toISOString(),
+            action: 'SELL',
+            mint,
+            ticker: pos.ticker,
+            priceUsd: realizedExitPrice,
+            mcUsd: exitMcUsd,
+            amountSol: soldSol,
+            pnlSol,
+            pnlPct: Number(netPct.toFixed(2)),
+            feesSol: Number(sellCost.totalFeeSol.toFixed(4)),
+            reason: deadRug.reason,
+            kols: pos.kols,
+            terminalStage: pos.terminalStage,
+          });
+          if (bot.botId === 'baseline') {
+            updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
+          }
+          bot.activePositions.delete(mint);
+          botHadEvent = true;
+          events.push(`[${BOT_COMPETITORS[bot.botId].shortName}] ${pos.ticker}: ${deadRug.reason}`);
+
+          if (BOT_COMPETITORS[bot.botId].hasPostMortem) {
+            postMortemQueue.push({
+              bot,
+              payload: {
+                mint,
+                ticker: pos.ticker,
+                terminalStage: pos.terminalStage,
+                entryMcUsd: pos.entryMcUsd,
+                exitMcUsd,
+                holdSeconds: Math.max(1, (nowMs - pos.openedAt) / 1000),
+                pnlSol,
+                pnlPct: Number(netPct.toFixed(2)),
+                exitReason: deadRug.reason,
+              },
+            });
+          }
+          continue;
+        }
+
+        if (!live || live.priceUsd <= 0 || !tickValid) continue;
+
+        const newPrice = live.priceUsd;
+        const newMc =
+          live.marketCapUsd > 0
+            ? live.marketCapUsd
+            : Math.round(pos.entryMcUsd * (newPrice / pos.entryPriceUsd));
+        const mult = pos.entryPriceUsd > 0 ? newPrice / pos.entryPriceUsd : 1;
+
+        pos.currentPriceUsd = newPrice;
+        pos.currentMcUsd = newMc;
+        pos.pnlPct = Number(((mult - 1) * 100).toFixed(2));
+        pos.peakPnlPct = Math.max(pos.peakPnlPct ?? pos.pnlPct, pos.pnlPct);
+
+        if (bot.botId === 'baseline') {
+          const existingSample = replaySamples.find((s) => s.mint === mint);
+          if (existingSample) {
+            const lastPt = existingSample.priceSamples[existingSample.priceSamples.length - 1];
+            if (!lastPt || nowMs - lastPt.t >= 8_000) {
+              existingSample.priceSamples.push({ t: nowMs, priceUsd: newPrice, mcUsd: newMc });
+              if (existingSample.priceSamples.length > 60) existingSample.priceSamples.shift();
+            }
+            existingSample.peakMcUsd = Math.max(existingSample.peakMcUsd, newMc);
+            existingSample.minMcUsd = Math.min(existingSample.minMcUsd, newMc);
+            existingSample.finalMcUsd = newMc;
+          }
+        }
+
+        const exit = evaluatePositionExits(pos, newPrice, newMc, nowMs, bot.config);
+        if (exit.type !== 'NONE') {
+          const soldSol = Number((pos.remainingSol * exit.sellFraction).toFixed(4));
+          const sellCost = computeRealisticExecutionCost({
+            solAmount: soldSol,
+            liquidityUsd: pos.liquidityUsd || 4500,
+            side: 'SELL',
+            isStopLossExit: exit.type === 'BOT_STOP_LOSS',
+            solPriceUsd,
+          });
+          const realizedExitPrice = newPrice * sellCost.effectivePriceMult;
+          const netPct = ((realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100;
+          const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
+          const totalFeesRounded = Number(sellCost.totalFeeSol.toFixed(4));
+          const exitReason = `${exit.reason} · Slip ${(sellCost.slippagePct * 100).toFixed(1)}% + 1% DEX`;
+
+          appendBotTradeRecord(bot, {
+            id: `sell-${bot.botId}-${Date.now()}-${mint.slice(0, 4)}`,
+            timestamp: new Date().toISOString(),
+            action: 'SELL',
+            mint,
+            ticker: pos.ticker,
+            priceUsd: realizedExitPrice,
+            mcUsd: newMc,
+            amountSol: soldSol,
+            pnlSol,
+            pnlPct: Number(netPct.toFixed(2)),
+            feesSol: totalFeesRounded,
+            reason: exitReason,
+            kols: pos.kols,
+            terminalStage: pos.terminalStage,
+          });
+          if (bot.botId === 'baseline') {
+            updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
+          }
+
+          if (exit.sellFraction >= 0.99) {
+            bot.activePositions.delete(mint);
+            if (BOT_COMPETITORS[bot.botId].hasPostMortem) {
+              postMortemQueue.push({
+                bot,
+                payload: {
+                  mint,
+                  ticker: pos.ticker,
+                  terminalStage: pos.terminalStage,
+                  entryMcUsd: pos.entryMcUsd,
+                  exitMcUsd: newMc,
+                  holdSeconds: Math.max(1, (nowMs - pos.openedAt) / 1000),
+                  pnlSol,
+                  pnlPct: Number(netPct.toFixed(2)),
+                  exitReason,
+                },
+              });
+            }
+          } else {
+            pos.remainingSol = Number((pos.remainingSol - soldSol).toFixed(4));
+            pos.tp1Hit = true;
+          }
+          botHadEvent = true;
+          events.push(`[${BOT_COMPETITORS[bot.botId].shortName}] ${pos.ticker}: ${exit.reason}`);
+        }
+      }
+
+      getBotPortfolioState(bot);
+      if (botHadEvent && bot.botId !== 'baseline') {
+        bot.learningState = runSelfLearningCycle({
+          activeConfig: bot.config,
+          trades: bot.tradeHistory,
+          replaySamples,
+          trainingCyclesPrev: Math.max(0, bot.learningState.trainingCycles - 1),
+          autoEvolveEnabled: false,
+          evolutionLog,
+          rejected: bot.rejectedTokens,
+          serverStartedAt,
+        });
+      }
+    }
+
+    if (events.length > 0) {
+      const base = arenaBots.baseline;
+      base.learningState = runSelfLearningCycle({
+        activeConfig: base.config,
+        trades: base.tradeHistory,
+        replaySamples,
+        trainingCyclesPrev: Math.max(0, base.learningState.trainingCycles - 1),
+        autoEvolveEnabled,
+        aiProviderUsed: base.learningState.aiProviderUsed,
+        evolutionLog,
+        rejected: base.rejectedTokens,
+        serverStartedAt,
+      });
+      persistPaperLedger();
+      if (replaySamples.length >= 3) {
+        void executeSelfLearningTraining(false);
+      }
+    }
+
+    if (postMortemQueue.length > 0) {
+      void (async () => {
+        for (const item of postMortemQueue) {
+          await recordPostMortemLesson(item.bot, item.payload);
+          await new Promise((r) => setTimeout(r, 900));
+        }
+      })();
+    }
+
+    return events;
+  })();
+
+  try {
+    return await inFlightPriceSync;
+  } finally {
+    inFlightPriceSync = null;
+  }
+}
+
+async function syncLiveMarketData(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && trenchFeed.length > 0 && now - lastMarketSyncMs < 20_000) {
+    return;
+  }
+  if (inFlightMarketSync) {
+    return inFlightMarketSync;
+  }
+
+  inFlightMarketSync = (async () => {
+    try {
+      const baseCfg = arenaBots.baseline.config;
+      const tier1Set = new Set(tier1Wallets.map((w) => w.address));
+      const snapshot = await fetchLiveMarketSnapshot({
+        walletDirectory,
+        tier1Addresses: tier1Set,
+        existingSignalsByMint: webhookSignalsByMint,
+        terminalFilters: baseCfg.terminalFilters,
+      });
+
+      if (snapshot.tokens.length > 0) {
+        trenchFeed = snapshot.tokens.map((t) => ({
+          ...t,
+          terminalStage: classifyTerminalToken(t, baseCfg.terminalFilters).stage,
+        }));
+        replaySamples = updateReplaySamples(replaySamples, trenchFeed, Date.now());
+      }
+
+      const previousTape = [...walletTapeFeed];
+      const merged = [...webhookTapeEvents, ...snapshot.trades, ...previousTape];
+      const seen = new Set<string>();
+      const deduped: WalletTradeEvent[] = [];
+      for (const ev of merged) {
+        if (seen.has(ev.id)) continue;
+        seen.add(ev.id);
+        deduped.push(ev);
+      }
+      deduped.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+      walletTapeFeed.length = 0;
+      walletTapeFeed.push(...deduped.slice(0, 45));
+
+      liveStatus = {
+        ...snapshot.status,
+        realTokensCount: trenchFeed.length,
+        realTradesCount: walletTapeFeed.length,
+        pumpPortalConnected,
+        heliusConfigured,
+      };
+      lastMarketSyncMs = Date.now();
+      const base = arenaBots.baseline;
+      base.learningState = {
+        ...base.learningState,
+        totalReplayTokens: replaySamples.length,
+        totalPricePoints: replaySamples.reduce((s, r) => s + r.priceSamples.length, 0),
+      };
+      if (snapshot.tokens.length > 0) {
+        persistPaperLedger();
+      }
+    } finally {
+      inFlightMarketSync = null;
+    }
+  })();
+
+  return inFlightMarketSync;
+}
+
+function isCandidateAllowedForBot(
+  botId: BotSlotId,
+  token: TrenchToken,
+  config: TraderConfig
+): boolean {
+  const filters = cloneTerminalFilters(config.terminalFilters);
+  if (botId === 'ai_pump_free') {
+    if (!isPumpEcosystemPool(token)) return false;
+    if (filters.hideMayhemMode && token.mayhemMode) return false;
+    const maxCap = filters.migrated.maxMarketCapUsd > 0 ? filters.migrated.maxMarketCapUsd : 500_000;
+    if (token.marketCapUsd > maxCap) return false;
+    return true;
+  }
+  if (filters.strictOnly === false) {
+    return token.ageMinutes <= config.maxTokenAgeMinutes;
+  }
+  return classifyTerminalToken(token, filters).matched;
+}
+
+function findNextCandidateForBot(
+  bot: ArenaBotRuntime,
+  allowReevaluation = false
+): TrenchToken | undefined {
+  const unseen = trenchFeed.find(
+    (t) =>
+      !bot.activePositions.has(t.mint) &&
+      !hasBotBoughtMintInSession(bot, t.mint) &&
+      !hasBotRecentlyEvaluatedMint(
+        bot,
+        t.mint,
+        classifyTerminalToken(t, bot.config.terminalFilters).stage
+      ) &&
+      isCandidateAllowedForBot(bot.botId, t, bot.config)
+  );
+  if (unseen || !allowReevaluation) return unseen;
+
+  return trenchFeed.find(
+    (t) =>
+      !bot.activePositions.has(t.mint) &&
+      !hasBotBoughtMintInSession(bot, t.mint) &&
+      isCandidateAllowedForBot(bot.botId, t, bot.config)
+  );
+}
+
+async function evaluateBaselineBotCycle(
+  bot: ArenaBotRuntime,
+  candidate: TrenchToken
+): Promise<SquadCycleReport> {
+  const stageInfo = classifyTerminalToken(candidate, bot.config.terminalFilters);
+  bot.evaluatedLiveStages.set(candidate.mint, stageInfo.stage);
+  bot.evaluatedLiveMints.set(candidate.mint, Date.now());
+  pruneBotEvaluatedMints(bot);
+
+  const { metrics } = getBotPortfolioState(bot);
+  const verdict = evaluateFiveAgentSquad(
+    candidate,
+    bot.config,
+    metrics,
+    bot.activePositions.has(candidate.mint),
+    undefined
+  );
+
+  let outcome: SquadCycleReport['outcome'] = 'VETOED';
+
+  if (verdict.approved) {
+    const buyCost = computeRealisticExecutionCost({
+      solAmount: verdict.allocatedSol,
+      liquidityUsd: candidate.liquidityUsd,
+      side: 'BUY',
+      solPriceUsd: Number(process.env.SOL_PRICE_USD || 185),
+    });
+    const execPrice = candidate.priceUsd * buyCost.effectivePriceMult;
+    const netInvested = Number(Math.max(0.01, verdict.allocatedSol - buyCost.totalFeeSol).toFixed(4));
+    const buyFeeRounded = Number(buyCost.totalFeeSol.toFixed(4));
+    bot.activePositions.set(candidate.mint, {
+      mint: candidate.mint,
+      ticker: candidate.ticker,
+      name: candidate.name,
+      poolAddress: candidate.poolAddress,
+      entryPriceUsd: execPrice,
+      currentPriceUsd: execPrice,
+      entryMcUsd: candidate.marketCapUsd,
+      currentMcUsd: candidate.marketCapUsd,
+      investedSol: netInvested,
+      remainingSol: netInvested,
+      liquidityUsd: candidate.liquidityUsd,
+      pnlPct: 0,
+      tp1Hit: false,
+      botStopLossPct: verdict.botStopLossPct,
+      score: candidate.agentScore,
+      kols: candidate.kolSignals.map((k) => k.name),
+      openedAt: Date.now(),
+      exitPlan: `TP1 ${bot.config.tp1Multiple}x (${bot.config.tp1SellPct}%) -> TP2 $${Math.round(bot.config.tp2TargetMcUsd / 1000)}k MC`,
+      terminalStage: stageInfo.stage,
+    });
+    appendBotTradeRecord(bot, {
+      id: `sq-buy-${bot.botId}-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      action: 'BUY',
+      mint: candidate.mint,
+      ticker: candidate.ticker,
+      priceUsd: execPrice,
+      mcUsd: candidate.marketCapUsd,
+      amountSol: netInvested,
+      pnlSol: 0,
+      pnlPct: 0,
+      feesSol: buyFeeRounded,
+      reason: `[${stageInfo.stage}] SQUAD_${verdict.convictionTier} (${verdict.allocationPct}% · Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${verdict.botStopLossPct}%)`,
+      kols: candidate.kolSignals.map((k) => k.name),
+      terminalStage: stageInfo.stage,
+    });
+    bot.lastDecisionNote = `BUY $${candidate.ticker} (${verdict.allocationPct}% · ${netInvested.toFixed(4)} SOL)`;
+    outcome = 'PAPER_BUY';
+  } else {
+    const scoutOk = verdict.steps.find((s) => s.agentId === 'scout')?.verdict === 'PASS';
+    const prevRetries = bot.evaluatedRugRetryCounts.get(candidate.mint) ?? 0;
+    if (
+      scoutOk &&
+      candidate.rugChecked !== true &&
+      candidate.ageMinutes <= 20 &&
+      candidate.marketCapUsd <= 500_000 &&
+      prevRetries < 2
+    ) {
+      bot.evaluatedRugRetryCounts.set(candidate.mint, prevRetries + 1);
+      bot.evaluatedLiveMints.set(
+        candidate.mint,
+        Date.now() - (EVALUATED_MINT_TTL_MS - EVALUATED_RUG_RETRY_MS)
+      );
+    }
+    const vetoReason =
+      verdict.steps.find((s) => s.verdict === 'VETO')?.summary || 'Squad vetoed launch';
+    bot.lastDecisionNote = `VETO $${candidate.ticker}: ${vetoReason}`;
+    if (!bot.rejectedTokens.some((r) => r.mint === candidate.mint && r.reason === vetoReason)) {
+      bot.rejectedTokens.unshift({
+        timestamp: new Date().toISOString(),
+        mint: candidate.mint,
+        ticker: candidate.ticker,
+        score: candidate.agentScore,
+        mcUsd: candidate.marketCapUsd,
+        reason: vetoReason,
+      });
+      if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
+    }
+  }
+
+  const cycle: SquadCycleReport = {
+    id: `cycle-${bot.botId}-${Date.now()}-${candidate.mint.slice(0, 4)}`,
+    timestamp: new Date().toISOString(),
+    mint: candidate.mint,
+    ticker: candidate.ticker,
+    mcUsd: candidate.marketCapUsd,
+    ageMinutes: candidate.ageMinutes,
+    provider: '5-Agent Squad (Quant Actuel)',
+    convictionTier: verdict.convictionTier,
+    allocationPct: verdict.allocationPct,
+    xMentions5m: candidate.twitterPulse?.mentions5m ?? candidate.buys5m,
+    xCaPosted: candidate.twitterPulse?.hasOfficialX ?? false,
+    outcome,
+    allocatedSol: verdict.allocatedSol,
+    steps: verdict.steps,
+  };
+  bot.squadCycles.unshift(cycle);
+  if (bot.squadCycles.length > 250) bot.squadCycles.pop();
+
+  getBotPortfolioState(bot);
+  persistPaperLedger();
+  return cycle;
+}
+
+async function evaluateAiBotCycle(
+  bot: ArenaBotRuntime,
+  candidate: TrenchToken
+): Promise<SquadCycleReport | null> {
+  const { metrics, positionsArr } = getBotPortfolioState(bot);
+  const preGate = evaluateAiBotPreSafetyGate({
+    botId: bot.botId,
+    token: candidate,
+    config: bot.config,
+    metrics: {
+      solBalance: metrics.solBalance,
+      availableSol: metrics.availableSol,
+      dailyDrawdownPct: metrics.dailyDrawdownPct,
+      activePositionsCount: positionsArr.length,
+      lockedSol: metrics.lockedSol,
+    },
+    alreadyOpen: bot.activePositions.has(candidate.mint),
+    respectsTerminalFilters: BOT_COMPETITORS[bot.botId].respectsTerminalFilters,
+  });
+
+  bot.evaluatedLiveStages.set(candidate.mint, preGate.stage);
+  bot.evaluatedLiveMints.set(candidate.mint, Date.now());
+  pruneBotEvaluatedMints(bot);
+
+  if (!preGate.passed) {
+    const prevRetries = bot.evaluatedRugRetryCounts.get(candidate.mint) ?? 0;
+    if (
+      candidate.rugChecked !== true &&
+      candidate.ageMinutes <= 20 &&
+      candidate.marketCapUsd <= 500_000 &&
+      prevRetries < 2
+    ) {
+      bot.evaluatedRugRetryCounts.set(candidate.mint, prevRetries + 1);
+      bot.evaluatedLiveMints.set(
+        candidate.mint,
+        Date.now() - (EVALUATED_MINT_TTL_MS - EVALUATED_RUG_RETRY_MS)
+      );
+    }
+
+    const reason = preGate.reasons.join(' · ');
+    if (!bot.rejectedTokens.some((r) => r.mint === candidate.mint && r.reason === reason)) {
+      bot.rejectedTokens.unshift({
+        timestamp: new Date().toISOString(),
+        mint: candidate.mint,
+        ticker: candidate.ticker,
+        score: candidate.agentScore,
+        mcUsd: candidate.marketCapUsd,
+        reason,
+      });
+      if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
+    }
+    bot.lastDecisionNote = `Pre-Gate VETO $${candidate.ticker}: ${reason}`;
+    const cycle = buildArenaSquadReport({
+      token: candidate,
+      stage: preGate.stage,
+      provider: `${BOT_COMPETITORS[bot.botId].shortName} (Pre-Gate Sécurité)`,
+      approved: false,
+      allocatedSol: 0,
+      allocationPct: 0,
+      convictionTier: 'REJECTED',
+      steps: [
+        {
+          agentId: 'risk',
+          agentName: 'Anti-Rug & Terminal Pre-Gate',
+          roleTitle: 'Contrôle Sécurité & Terminal',
+          verdict: 'VETO',
+          metric: `${preGate.reasons.length} veto(s)`,
+          summary: reason,
+          checks: preGate.reasons.map((r) => ({
+            label: r,
+            actual: 'VETO',
+            target: 'PASS',
+            passed: false,
+          })),
+        },
+      ],
+    });
+    bot.squadCycles.unshift(cycle);
+    if (bot.squadCycles.length > 250) bot.squadCycles.pop();
+    persistPaperLedger();
+    return cycle;
+  }
+
+  // Strict fairness rule: if FreeLLMAPI is unavailable or rate-limited, pause AI BUYs cleanly (zero local fallback buys)
+  const canCall = freeLlmTracker.canAttempt() && (await checkFreeLlmCached());
+  if (!canCall) {
+    bot.lastAiStatus = 'PAUSED_API_LIMIT';
+    bot.apiPausedCycles += 1;
+    bot.evaluatedLiveMints.delete(candidate.mint);
+    bot.lastDecisionNote = 'Achats IA en pause (FreeLLMAPI indisponible/limité — aucune bascule locale).';
+    persistPaperLedger();
+    return null;
+  }
+
+  const cfg = getFreeLlmConfig();
+  const promptMessages = buildArenaBotPrompt({
+    botId: bot.botId,
+    token: candidate,
+    stage: preGate.stage,
+    lessons: bot.postMortemLessons,
+    recentTrades: bot.tradeHistory,
+    metrics,
+  });
+  const chatRes = await enqueueFreeLlmTask(() =>
+    requestFreeLlmChat(cfg, promptMessages, {
+      temperature: 0.2,
+      timeoutMs: 11_000,
+      tracker: freeLlmTracker,
+    })
+  );
+
+  if (!chatRes.ok) {
+    cachedFreeLlmStatus = { ok: false, checkedAt: Date.now() };
+    bot.lastAiStatus = 'PAUSED_API_LIMIT';
+    bot.apiPausedCycles += 1;
+    bot.evaluatedLiveMints.delete(candidate.mint);
+    bot.lastDecisionNote = `Pause API FreeLLMAPI (${chatRes.error || 'timeout/429'})`;
+    persistPaperLedger();
+    return null;
+  }
+
+  bot.lastAiStatus = 'ACTIVE';
+  const providerLabel = `FreeLLMAPI (${chatRes.modelUsed})`;
+  const parsed = parseAiArenaDecision(chatRes.content, bot.config);
+
+  let approved = false;
+  let allocatedSol = 0;
+  let allocationPct = 0;
+  let convictionTier: ConvictionTier = 'REJECTED';
+  const steps: AgentStepReport[] = [
+    {
+      agentId: 'risk',
+      agentName: 'Anti-Rug Pre-Gate',
+      roleTitle: 'Sécurité On-Chain & LP',
+      verdict: 'PASS',
+      metric: `${preGate.stage} · Clean`,
+      summary: `RugCheck & sécurité validés (${preGate.stage})`,
+      checks: [
+        { label: 'RugCheck', actual: 'Clean', target: 'Clean', passed: true },
+        {
+          label: 'Liquidité',
+          actual: `$${Math.round(candidate.liquidityUsd).toLocaleString()}`,
+          target: '>= $1,500',
+          passed: true,
+        },
+      ],
+    },
+  ];
+
+  if (!parsed) {
+    const vetoReason = 'Réponse FreeLLMAPI illisible (fail-closed)';
+    bot.rejectedTokens.unshift({
+      timestamp: new Date().toISOString(),
+      mint: candidate.mint,
+      ticker: candidate.ticker,
+      score: candidate.agentScore,
+      mcUsd: candidate.marketCapUsd,
+      reason: vetoReason,
+    });
+    if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
+    bot.lastDecisionNote = `VETO $${candidate.ticker}: ${vetoReason}`;
+    steps.push({
+      agentId: 'narrative',
+      agentName: `Juge ${BOT_COMPETITORS[bot.botId].shortName}`,
+      roleTitle: 'Arbitre FreeLLMAPI',
+      verdict: 'VETO',
+      metric: 'JSON invalide',
+      summary: vetoReason,
+      checks: [{ label: 'JSON FreeLLMAPI', actual: 'Invalide', target: 'JSON valide', passed: false }],
+    });
+  } else if (!parsed.approved) {
+    const vetoReason = `[IA] ${parsed.reasoning}`;
+    bot.rejectedTokens.unshift({
+      timestamp: new Date().toISOString(),
+      mint: candidate.mint,
+      ticker: candidate.ticker,
+      score: candidate.agentScore,
+      mcUsd: candidate.marketCapUsd,
+      reason: vetoReason,
+    });
+    if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
+    bot.lastDecisionNote = `VETO $${candidate.ticker}: ${parsed.reasoning}`;
+    steps.push({
+      agentId: 'narrative',
+      agentName: `Juge ${BOT_COMPETITORS[bot.botId].shortName}`,
+      roleTitle: 'Arbitre FreeLLMAPI',
+      verdict: 'VETO',
+      metric: 'VETO IA',
+      summary: parsed.reasoning,
+      checks: [{ label: 'Décision IA', actual: 'VETO', target: 'BUY', passed: false }],
+    });
+  } else {
+    const sizing = resolveAiDecisionSizing({
+      decision: parsed,
+      token: candidate,
+      config: bot.config,
+      metrics: {
+        solBalance: metrics.solBalance,
+        availableSol: metrics.availableSol,
+        lockedSol: metrics.lockedSol,
+      },
+    });
+    if (!sizing.canExecute) {
+      const vetoReason = sizing.reason || 'Sizing IA refusé par Reserve Floor';
+      bot.rejectedTokens.unshift({
+        timestamp: new Date().toISOString(),
+        mint: candidate.mint,
+        ticker: candidate.ticker,
+        score: candidate.agentScore,
+        mcUsd: candidate.marketCapUsd,
+        reason: vetoReason,
+      });
+      if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
+      bot.lastDecisionNote = `VETO $${candidate.ticker}: ${vetoReason}`;
+      steps.push({
+        agentId: 'executor',
+        agentName: 'Reserve Floor & AMM Friction',
+        roleTitle: 'Protection Capital & Coût AMM',
+        verdict: 'VETO',
+        metric: 'Rejet Taille',
+        summary: vetoReason,
+        checks: [{ label: 'Capital / Friction', actual: 'Rejeté', target: 'Valide', passed: false }],
+      });
+    } else {
+      approved = true;
+      allocatedSol = sizing.allocatedSol;
+      allocationPct = sizing.allocationPct;
+      convictionTier = sizing.convictionTier;
+
+      const buyCost = computeRealisticExecutionCost({
+        solAmount: allocatedSol,
+        liquidityUsd: candidate.liquidityUsd,
+        side: 'BUY',
+        solPriceUsd: Number(process.env.SOL_PRICE_USD || 185),
+      });
+      const execPrice = candidate.priceUsd * buyCost.effectivePriceMult;
+      const netInvested = Number(Math.max(0.01, allocatedSol - buyCost.totalFeeSol).toFixed(4));
+      const buyFeeRounded = Number(buyCost.totalFeeSol.toFixed(4));
+
+      bot.entryReasoningByMint.set(candidate.mint, parsed.reasoning);
+      bot.activePositions.set(candidate.mint, {
+        mint: candidate.mint,
+        ticker: candidate.ticker,
+        name: candidate.name,
+        poolAddress: candidate.poolAddress,
+        entryPriceUsd: execPrice,
+        currentPriceUsd: execPrice,
+        entryMcUsd: candidate.marketCapUsd,
+        currentMcUsd: candidate.marketCapUsd,
+        investedSol: netInvested,
+        remainingSol: netInvested,
+        liquidityUsd: candidate.liquidityUsd,
+        pnlPct: 0,
+        tp1Hit: false,
+        botStopLossPct: parsed.stopLossPct,
+        tp1Multiple: parsed.tp1Multiple,
+        tp2TargetMcUsd: parsed.tp2TargetMcUsd,
+        timeStopMinutes: parsed.timeStopMinutes,
+        score: candidate.agentScore,
+        kols: candidate.kolSignals.map((k) => k.name),
+        openedAt: Date.now(),
+        exitPlan: `IA TP1 ${parsed.tp1Multiple}x · TP2 $${Math.round(parsed.tp2TargetMcUsd / 1000)}k · SL ${parsed.stopLossPct}% · TS ${parsed.timeStopMinutes}m`,
+        terminalStage: preGate.stage,
+      });
+      appendBotTradeRecord(bot, {
+        id: `sq-buy-${bot.botId}-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        action: 'BUY',
+        mint: candidate.mint,
+        ticker: candidate.ticker,
+        priceUsd: execPrice,
+        mcUsd: candidate.marketCapUsd,
+        amountSol: netInvested,
+        pnlSol: 0,
+        pnlPct: 0,
+        feesSol: buyFeeRounded,
+        reason: `[${preGate.stage}] IA_${convictionTier} (${allocationPct}% · Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${parsed.stopLossPct}%) · ${parsed.reasoning.slice(0, 90)}`,
+        kols: candidate.kolSignals.map((k) => k.name),
+        terminalStage: preGate.stage,
+      });
+      bot.lastDecisionNote = `BUY $${candidate.ticker} (${allocationPct}% · ${netInvested.toFixed(4)} SOL): ${parsed.reasoning}`;
+      steps.push({
+        agentId: 'executor',
+        agentName: `Décideur ${BOT_COMPETITORS[bot.botId].shortName}`,
+        roleTitle: 'Exécution Paper & Sizing IA',
+        verdict: 'PASS',
+        metric: `${allocationPct}% (${allocatedSol.toFixed(3)} SOL)`,
+        summary: parsed.reasoning,
+        checks: [
+          {
+            label: 'Allocation',
+            actual: `${allocationPct}% (${allocatedSol.toFixed(4)} SOL)`,
+            target: '2–10%',
+            passed: true,
+          },
+          {
+            label: 'Paliers IA',
+            actual: `TP1 ${parsed.tp1Multiple}x / SL ${parsed.stopLossPct}%`,
+            target: 'Config IA',
+            passed: true,
+          },
+        ],
+      });
+    }
+  }
+
+  const cycle = buildArenaSquadReport({
+    token: candidate,
+    stage: preGate.stage,
+    provider: providerLabel,
+    approved,
+    allocatedSol,
+    allocationPct,
+    convictionTier,
+    steps,
+  });
+  bot.squadCycles.unshift(cycle);
+  if (bot.squadCycles.length > 250) bot.squadCycles.pop();
+
+  getBotPortfolioState(bot);
+  persistPaperLedger();
+  return cycle;
+}
+
+async function evaluateAndRecordBotCycle(
+  bot: ArenaBotRuntime,
+  candidate: TrenchToken
+): Promise<SquadCycleReport | null> {
+  if (!BOT_COMPETITORS[bot.botId].usesAi) {
+    return evaluateBaselineBotCycle(bot, candidate);
+  }
+  return evaluateAiBotCycle(bot, candidate);
+}
+
+let inFlightArenaRound = false;
+
+async function runArenaAutopilotRound(forceMarket = false): Promise<Record<string, SquadCycleReport | null>> {
+  if (inFlightArenaRound) return {};
+  inFlightArenaRound = true;
+  const results: Record<string, SquadCycleReport | null> = {};
+
+  try {
+    if (forceMarket || trenchFeed.length === 0) {
+      await syncLiveMarketData(true);
+    }
+    if (trenchFeed.length === 0) return results;
+
+    for (const id of BOT_COMPETITOR_IDS) {
+      const bot = arenaBots[id];
+      const { metrics } = getBotPortfolioState(bot);
+      const maxOpen = Math.max(1, bot.config.maxOpenPositions ?? 4);
+      if (bot.config.botPaused || metrics.dailyKillSwitchTriggered || bot.activePositions.size >= maxOpen) {
+        continue;
+      }
+
+      const maxLocalAttempts = 5;
+      for (let attempt = 0; attempt < maxLocalAttempts; attempt++) {
+        const candidate = findNextCandidateForBot(bot, false);
+        if (!candidate) break;
+
+        if (BOT_COMPETITORS[id].usesAi) {
+          const prePass = evaluateAiBotPreSafetyGate({
+            botId: bot.botId,
+            token: candidate,
+            config: bot.config,
+            metrics: {
+              solBalance: metrics.solBalance,
+              availableSol: metrics.availableSol,
+              dailyDrawdownPct: metrics.dailyDrawdownPct,
+              activePositionsCount: bot.activePositions.size,
+              lockedSol: metrics.lockedSol,
+            },
+            alreadyOpen: bot.activePositions.has(candidate.mint),
+            respectsTerminalFilters: BOT_COMPETITORS[bot.botId].respectsTerminalFilters,
+          }).passed;
+
+          const cycle = await evaluateAiBotCycle(bot, candidate);
+          results[id] = cycle;
+          // Stop this bot's round once it hits an LLM call (prePass) or API pause (cycle === null)
+          if (cycle === null || prePass) {
+            break;
+          }
+        } else {
+          const cycle = await evaluateBaselineBotCycle(bot, candidate);
+          results[id] = cycle;
+          if (cycle.outcome === 'PAPER_BUY') {
+            break;
+          }
+        }
+      }
+    }
+    return results;
+  } finally {
+    inFlightArenaRound = false;
+  }
+}
+
+function applyBoundedStrategyParams(
+  targetConfig: TraderConfig,
+  params: StrategyParams,
+  respectStrictTerminal = true
+): void {
   const strictTerminal =
-    respectStrictTerminal && traderConfig.terminalFilters?.strictOnly !== false;
-  traderConfig.maxTokenAgeMinutes = strictTerminal
-    ? Math.max(45, traderConfig.maxTokenAgeMinutes)
+    respectStrictTerminal && targetConfig.terminalFilters?.strictOnly !== false;
+  targetConfig.maxTokenAgeMinutes = strictTerminal
+    ? Math.max(45, targetConfig.maxTokenAgeMinutes)
     : Math.min(45, Math.max(2, Math.round(params.maxTokenAgeMinutes)));
-  traderConfig.minScore = strictTerminal
+  targetConfig.minScore = strictTerminal
     ? Math.min(70, Math.max(55, Math.round(params.minScore)))
     : Math.min(90, Math.max(50, Math.round(params.minScore)));
-  traderConfig.minLiquidityUsd = strictTerminal
+  targetConfig.minLiquidityUsd = strictTerminal
     ? 4000
     : Math.min(35000, Math.max(4000, Math.round(params.minLiquidityUsd)));
-  traderConfig.minBuySellRatio = strictTerminal
+  targetConfig.minBuySellRatio = strictTerminal
     ? Number(Math.min(1.25, Math.max(1.0, params.minBuySellRatio)).toFixed(2))
     : Number(Math.min(3.0, Math.max(1.0, params.minBuySellRatio)).toFixed(2));
-  traderConfig.maxTop10Pct = strictTerminal
+  targetConfig.maxTop10Pct = strictTerminal
     ? Math.min(25, Math.max(20, Math.round(params.maxTop10Pct)))
     : Math.min(25, Math.max(12, Math.round(params.maxTop10Pct)));
-  traderConfig.minLiqMcRatioPct = strictTerminal
+  targetConfig.minLiqMcRatioPct = strictTerminal
     ? Math.min(12, Math.max(8, Math.round(params.minLiqMcRatioPct)))
     : Math.min(30, Math.max(8, Math.round(params.minLiqMcRatioPct)));
-  traderConfig.tp1Multiple = Number(Math.min(4.0, Math.max(1.4, params.tp1Multiple)).toFixed(2));
-  traderConfig.tp1SellPct = Math.min(85, Math.max(25, Math.round(params.tp1SellPct)));
-  traderConfig.tp2TargetMcUsd = Math.min(200_000, Math.max(30_000, Math.round(params.tp2TargetMcUsd)));
-  traderConfig.botSlMinPct = Math.min(-10, Math.max(-30, Math.round(params.botSlMinPct)));
-  traderConfig.botSlMaxPct = Math.min(traderConfig.botSlMinPct, Math.max(-45, Math.round(params.botSlMaxPct)));
-  traderConfig.timeStopMinutes = Math.min(18, Math.max(3, Math.round(params.timeStopMinutes)));
+  targetConfig.tp1Multiple = Number(Math.min(4.0, Math.max(1.4, params.tp1Multiple)).toFixed(2));
+  targetConfig.tp1SellPct = Math.min(85, Math.max(25, Math.round(params.tp1SellPct)));
+  targetConfig.tp2TargetMcUsd = Math.min(200_000, Math.max(30_000, Math.round(params.tp2TargetMcUsd)));
+  targetConfig.botSlMinPct = Math.min(-10, Math.max(-30, Math.round(params.botSlMinPct)));
+  targetConfig.botSlMaxPct = Math.min(
+    targetConfig.botSlMinPct,
+    Math.max(-45, Math.round(params.botSlMaxPct))
+  );
+  targetConfig.timeStopMinutes = Math.min(18, Math.max(3, Math.round(params.timeStopMinutes)));
 }
 
-async function executeSelfLearningTraining(useAi = true): Promise<{
+async function executeSelfLearningTraining(
+  useAi = true,
+  botId: BotSlotId = 'baseline'
+): Promise<{
   learningState: LearningState;
   appliedStrategyName: string | null;
 }> {
+  const bot = getArenaBot(botId);
   if (inFlightTraining) {
-    return { learningState, appliedStrategyName: null };
+    return { learningState: bot.learningState, appliedStrategyName: null };
   }
   inFlightTraining = true;
 
@@ -1039,7 +1791,7 @@ async function executeSelfLearningTraining(useAi = true): Promise<{
     let aiCandidate: ReturnType<typeof parseAiProposedStrategy> = null;
     let aiProviderUsed = 'Moteur Quant Replay (Local)';
 
-    const closedSells = tradeHistory.filter((t) => t.action === 'SELL').slice(-15);
+    const closedSells = bot.tradeHistory.filter((t) => t.action === 'SELL').slice(-15);
     const freeLlmCfg = getFreeLlmConfig();
     const freeLlmOnline = useAi ? await checkFreeLlmCached() : false;
 
@@ -1056,7 +1808,10 @@ async function executeSelfLearningTraining(useAi = true): Promise<{
         .join('; ');
       const sampleSummary = replaySamples
         .slice(0, 12)
-        .map((s) => `${s.ticker}(liq $${Math.round(s.liquidityUsd)}, age ${s.ageMinutesAtDiscovery.toFixed(1)}m, peak $${Math.round(s.peakMcUsd)}, end $${Math.round(s.finalMcUsd)})`)
+        .map(
+          (s) =>
+            `${s.ticker}(liq $${Math.round(s.liquidityUsd)}, age ${s.ageMinutesAtDiscovery.toFixed(1)}m, peak $${Math.round(s.peakMcUsd)}, end $${Math.round(s.finalMcUsd)})`
+        )
         .join(', ');
 
       const chatRes = await requestFreeLlmChat(
@@ -1074,10 +1829,10 @@ async function executeSelfLearningTraining(useAi = true): Promise<{
           {
             role: 'user',
             content:
-              `Config actuelle: ageMax=${traderConfig.maxTokenAgeMinutes}m, minScore=${traderConfig.minScore}, ` +
-              `minLiq=$${traderConfig.minLiquidityUsd ?? 4000}, minBS=${traderConfig.minBuySellRatio ?? 1.0}, ` +
-              `TP1=${traderConfig.tp1Multiple}x (${traderConfig.tp1SellPct}%), TP2=$${traderConfig.tp2TargetMcUsd}, ` +
-              `SL=${traderConfig.botSlMinPct}%..${traderConfig.botSlMaxPct}%, TimeStop=${traderConfig.timeStopMinutes}m.\n` +
+              `Config actuelle: ageMax=${bot.config.maxTokenAgeMinutes}m, minScore=${bot.config.minScore}, ` +
+              `minLiq=$${bot.config.minLiquidityUsd ?? 4000}, minBS=${bot.config.minBuySellRatio ?? 1.0}, ` +
+              `TP1=${bot.config.tp1Multiple}x (${bot.config.tp1SellPct}%), TP2=$${bot.config.tp2TargetMcUsd}, ` +
+              `SL=${bot.config.botSlMinPct}%..${bot.config.botSlMaxPct}%, TimeStop=${bot.config.timeStopMinutes}m.\n` +
               `Pertes récentes: ${recentLosses || 'aucune pour le moment'}.\n` +
               `Gains récents: ${recentWins || 'aucun pour le moment'}.\n` +
               `Tokens observés (${replaySamples.length}): ${sampleSummary || 'collecte initiale'}.`,
@@ -1087,7 +1842,7 @@ async function executeSelfLearningTraining(useAi = true): Promise<{
       );
 
       if (chatRes.ok) {
-        const parsed = parseAiProposedStrategy(chatRes.content, traderConfig);
+        const parsed = parseAiProposedStrategy(chatRes.content, bot.config);
         if (parsed) {
           aiCandidate = parsed;
           aiProviderUsed = `FreeLLMAPI (${chatRes.modelUsed})`;
@@ -1097,25 +1852,25 @@ async function executeSelfLearningTraining(useAi = true): Promise<{
       }
     }
 
-    learningState = runSelfLearningCycle({
-      activeConfig: traderConfig,
-      trades: tradeHistory,
+    bot.learningState = runSelfLearningCycle({
+      activeConfig: bot.config,
+      trades: bot.tradeHistory,
       replaySamples,
-      trainingCyclesPrev: learningState.trainingCycles,
-      autoEvolveEnabled,
+      trainingCyclesPrev: bot.learningState.trainingCycles,
+      autoEvolveEnabled: bot.botId === 'baseline' ? autoEvolveEnabled : false,
       aiCandidate,
       aiProviderUsed,
       evolutionLog,
-      rejected: rejectedTokens,
+      rejected: bot.rejectedTokens,
       serverStartedAt,
     });
 
     let appliedStrategyName: string | null = null;
-    const baseline = learningState.candidates.find((c) => c.strategyId === 'baseline');
-    const best = learningState.bestStrategy;
+    const baseline = bot.learningState.candidates.find((c) => c.strategyId === 'baseline');
+    const best = bot.learningState.bestStrategy;
 
-    // Continuous Bounded Auto-Evolution: select on Train, promote ONLY when proven Out-of-Sample (>= 30 OOS trades, +0.02 SOL, PF >= 1.2)
     if (
+      bot.botId === 'baseline' &&
       autoEvolveEnabled &&
       best &&
       baseline &&
@@ -1126,7 +1881,7 @@ async function executeSelfLearningTraining(useAi = true): Promise<{
       best.oosProfitFactor >= 1.2 &&
       best.oosMaxDrawdownPct <= baseline.oosMaxDrawdownPct + 3
     ) {
-      applyBoundedStrategyParams(best.params);
+      applyBoundedStrategyParams(bot.config, best.params);
       appliedStrategyName = best.name;
       evolutionLog.unshift({
         timestamp: new Date().toISOString(),
@@ -1137,22 +1892,22 @@ async function executeSelfLearningTraining(useAi = true): Promise<{
       });
       if (evolutionLog.length > 30) evolutionLog.pop();
 
-      learningState = runSelfLearningCycle({
-        activeConfig: traderConfig,
-        trades: tradeHistory,
+      bot.learningState = runSelfLearningCycle({
+        activeConfig: bot.config,
+        trades: bot.tradeHistory,
         replaySamples,
-        trainingCyclesPrev: learningState.trainingCycles - 1,
+        trainingCyclesPrev: bot.learningState.trainingCycles - 1,
         autoEvolveEnabled,
         aiCandidate,
         aiProviderUsed,
         evolutionLog,
-        rejected: rejectedTokens,
+        rejected: bot.rejectedTokens,
         serverStartedAt,
       });
     }
 
     persistPaperLedger();
-    return { learningState, appliedStrategyName };
+    return { learningState: bot.learningState, appliedStrategyName };
   } finally {
     inFlightTraining = false;
   }
@@ -1163,37 +1918,53 @@ async function executeSelfLearningTraining(useAi = true): Promise<{
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 
-function isCandidateAllowedByTerminal(token: TrenchToken): boolean {
-  const filters = cloneTerminalFilters(traderConfig.terminalFilters);
+function resolveRequestedBotId(req: Request): BotSlotId {
+  const q = typeof req.query.botId === 'string' ? req.query.botId : undefined;
+  const b =
+    req.body && typeof (req.body as { botId?: unknown }).botId === 'string'
+      ? String((req.body as { botId?: unknown }).botId)
+      : undefined;
+  const raw = q || b;
+  return isBotCompetitorId(raw) ? raw : 'baseline';
+}
+
+function isCandidateAllowedByTerminal(token: TrenchToken, config: TraderConfig): boolean {
+  const filters = cloneTerminalFilters(config.terminalFilters);
   if (filters.strictOnly === false) {
-    return token.ageMinutes <= traderConfig.maxTokenAgeMinutes;
+    return token.ageMinutes <= config.maxTokenAgeMinutes;
   }
   return classifyTerminalToken(token, filters).matched;
 }
 
-app.get('/api/state', async (_req: Request, res: Response) => {
+app.get('/api/state', async (req: Request, res: Response) => {
+  const activeBotId = resolveRequestedBotId(req);
+  const bot = getArenaBot(activeBotId);
+
   if (trenchFeed.length === 0) {
     await syncLiveMarketData(true);
-    if (squadCycles.length === 0 && trenchFeed.length > 0) {
-      const firstCandidate = trenchFeed.find((t) => isCandidateAllowedByTerminal(t));
-      if (firstCandidate) {
-        await evaluateAndRecordSquadCycle(firstCandidate);
-      }
+    if (arenaBots.baseline.squadCycles.length === 0 && trenchFeed.length > 0) {
+      await runArenaAutopilotRound(false);
     }
   }
 
-  const { metrics, positionsArr } = getPortfolioState();
-  const capitalHierarchy = computeCapitalHierarchy(metrics, traderConfig);
+  const { metrics, positionsArr } = getBotPortfolioState(bot);
+  const capitalHierarchy = computeCapitalHierarchy(metrics, bot.config);
   const freeLlmCfg = getFreeLlmConfig();
   const [ollamaOnline, freeLlmOnline] = await Promise.all([
     checkOllamaCached(),
     checkFreeLlmCached(),
   ]);
 
+  const arenaBotSummaries = BOT_COMPETITOR_IDS.map((id) => buildArenaBotSummary(arenaBots[id]));
+  const freeLlmPausedBotsCount = arenaBotSummaries.filter(
+    (b) => b.meta.usesAi && b.status === 'PAUSED_API_LIMIT'
+  ).length;
+
   res.json({
     timestamp: new Date().toISOString(),
     serverStartedAt,
-    config: traderConfig,
+    activeBotId: bot.botId,
+    config: bot.config,
     capitalHierarchy,
     githubAudit,
     liveStatus: {
@@ -1202,21 +1973,27 @@ app.get('/api/state', async (_req: Request, res: Response) => {
       heliusConfigured,
     },
     squadAutopilot,
-    squadCycles: squadCycles.slice(0, 20),
+    squadCycles: bot.squadCycles.slice(0, 20),
     metrics,
-    equityHistory: equityHistory.slice(-180),
+    equityHistory: bot.equityHistory.slice(-180),
     trenches: trenchFeed,
     walletTapeFeed: walletTapeFeed.slice(0, 40),
     positions: positionsArr,
-    trades: [...tradeHistory].reverse().slice(0, 40),
-    rejected: rejectedTokens.slice(0, 30),
+    trades: [...bot.tradeHistory].reverse().slice(0, 40),
+    rejected: bot.rejectedTokens.slice(0, 30),
+    postMortemLessons: bot.postMortemLessons.slice(0, 40),
     tier1Wallets,
     trackedWalletsCount: walletDirectory.size,
     j7Watchlist,
     mlWeights,
     perfBaseline,
     narrativeAudits: narrativeAudits.slice(0, 20),
-    learningState,
+    learningState: bot.learningState,
+    arena: {
+      activeBotId: bot.botId,
+      bots: arenaBotSummaries,
+      freeLlmPausedBotsCount,
+    },
     hardwareStatus: (() => {
       const llmStatus = freeLlmTracker.getStatus(Boolean(freeLlmCfg.apiKey));
       return {
@@ -1230,7 +2007,7 @@ app.get('/api/state', async (_req: Request, res: Response) => {
         freeLlmBackoffUntil: llmStatus.backoffUntil,
         freeLlmLastError: llmStatus.lastError,
         ollamaReachable: ollamaOnline,
-        ollamaModel: traderConfig.ollamaModel,
+        ollamaModel: bot.config.ollamaModel,
         geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
         grokConfigured: Boolean(process.env.XAI_API_KEY),
         ledgerPersisted: Boolean(lastLedgerSavedAt),
@@ -1241,75 +2018,89 @@ app.get('/api/state', async (_req: Request, res: Response) => {
 });
 
 app.post('/api/config', (req: Request, res: Response) => {
-  const body = (req.body || {}) as Partial<TraderConfig>;
-  if (typeof body.botPaused === 'boolean') traderConfig.botPaused = body.botPaused;
-  if (typeof body.maxPositionPct === 'number' && !Number.isNaN(body.maxPositionPct)) {
-    traderConfig.maxPositionPct = Math.min(25, Math.max(1, body.maxPositionPct));
+  const body = (req.body || {}) as Partial<TraderConfig> & { botId?: BotSlotId | 'all' };
+  const targetBots: ArenaBotRuntime[] =
+    body.botId && isBotCompetitorId(body.botId)
+      ? [arenaBots[body.botId]]
+      : BOT_COMPETITOR_IDS.map((id) => arenaBots[id]);
+
+  for (const bot of targetBots) {
+    const cfg = bot.config;
+    if (typeof body.botPaused === 'boolean') cfg.botPaused = body.botPaused;
+    if (typeof body.maxPositionPct === 'number' && !Number.isNaN(body.maxPositionPct)) {
+      cfg.maxPositionPct = Math.min(25, Math.max(1, body.maxPositionPct));
+    }
+    if (typeof body.reserveFloorPct === 'number' && !Number.isNaN(body.reserveFloorPct)) {
+      cfg.reserveFloorPct = Math.min(80, Math.max(10, body.reserveFloorPct));
+    }
+    if (typeof body.maxOpenPositions === 'number' && !Number.isNaN(body.maxOpenPositions)) {
+      cfg.maxOpenPositions = Math.min(10, Math.max(1, Math.round(body.maxOpenPositions)));
+    }
+    if (typeof body.dailyKillSwitchPct === 'number' && !Number.isNaN(body.dailyKillSwitchPct)) {
+      cfg.dailyKillSwitchPct = Math.min(-5, Math.max(-80, body.dailyKillSwitchPct));
+    }
+    if (typeof body.maxTokenAgeMinutes === 'number' && !Number.isNaN(body.maxTokenAgeMinutes)) {
+      cfg.maxTokenAgeMinutes = Math.min(60, Math.max(1, body.maxTokenAgeMinutes));
+    }
+    if (typeof body.minScore === 'number' && !Number.isNaN(body.minScore)) {
+      cfg.minScore = Math.min(100, Math.max(0, body.minScore));
+    }
+    if (typeof body.tp1Multiple === 'number' && !Number.isNaN(body.tp1Multiple)) {
+      cfg.tp1Multiple = Math.min(10, Math.max(1.2, body.tp1Multiple));
+    }
+    if (typeof body.tp1SellPct === 'number' && !Number.isNaN(body.tp1SellPct)) {
+      cfg.tp1SellPct = Math.min(90, Math.max(10, body.tp1SellPct));
+    }
+    if (typeof body.tp2TargetMcUsd === 'number' && !Number.isNaN(body.tp2TargetMcUsd)) {
+      cfg.tp2TargetMcUsd = Math.max(20000, body.tp2TargetMcUsd);
+    }
+    if (typeof body.timeStopMinutes === 'number' && !Number.isNaN(body.timeStopMinutes)) {
+      cfg.timeStopMinutes = Math.min(45, Math.max(2, body.timeStopMinutes));
+    }
+    if (typeof body.minLiquidityUsd === 'number' && !Number.isNaN(body.minLiquidityUsd)) {
+      cfg.minLiquidityUsd = Math.min(50000, Math.max(1000, Math.round(body.minLiquidityUsd)));
+    }
+    if (typeof body.minBuySellRatio === 'number' && !Number.isNaN(body.minBuySellRatio)) {
+      cfg.minBuySellRatio = Number(Math.min(5.0, Math.max(0.5, body.minBuySellRatio)).toFixed(2));
+    }
+    if (typeof body.maxTop10Pct === 'number' && !Number.isNaN(body.maxTop10Pct)) {
+      cfg.maxTop10Pct = Math.min(60, Math.max(5, Math.round(body.maxTop10Pct)));
+    }
+    if (typeof body.minLiqMcRatioPct === 'number' && !Number.isNaN(body.minLiqMcRatioPct)) {
+      cfg.minLiqMcRatioPct = Math.min(40, Math.max(2, Math.round(body.minLiqMcRatioPct)));
+    }
+    if (typeof body.ollamaUrl === 'string' && body.ollamaUrl.trim()) {
+      cfg.ollamaUrl = body.ollamaUrl.trim();
+    }
+    if (typeof body.ollamaModel === 'string' && body.ollamaModel.trim()) {
+      cfg.ollamaModel = body.ollamaModel.trim();
+    }
+    if (body.terminalFilters && typeof body.terminalFilters === 'object') {
+      const prevTf = cloneTerminalFilters(cfg.terminalFilters);
+      const inc = body.terminalFilters as Partial<TerminalFiltersConfig>;
+      cfg.terminalFilters = cloneTerminalFilters({
+        ...prevTf,
+        ...inc,
+        enabledStages: { ...prevTf.enabledStages, ...(inc.enabledStages || {}) },
+        newPairs: { ...prevTf.newPairs, ...(inc.newPairs || {}) },
+        soon: { ...prevTf.soon, ...(inc.soon || {}) },
+        migrated: { ...prevTf.migrated, ...(inc.migrated || {}) },
+      });
+    }
   }
-  if (typeof body.reserveFloorPct === 'number' && !Number.isNaN(body.reserveFloorPct)) {
-    traderConfig.reserveFloorPct = Math.min(80, Math.max(10, body.reserveFloorPct));
-  }
-  if (typeof body.maxOpenPositions === 'number' && !Number.isNaN(body.maxOpenPositions)) {
-    traderConfig.maxOpenPositions = Math.min(10, Math.max(1, Math.round(body.maxOpenPositions)));
-  }
-  if (typeof body.dailyKillSwitchPct === 'number' && !Number.isNaN(body.dailyKillSwitchPct)) {
-    traderConfig.dailyKillSwitchPct = Math.min(-5, Math.max(-80, body.dailyKillSwitchPct));
-  }
-  if (typeof body.maxTokenAgeMinutes === 'number' && !Number.isNaN(body.maxTokenAgeMinutes)) {
-    traderConfig.maxTokenAgeMinutes = Math.min(60, Math.max(1, body.maxTokenAgeMinutes));
-  }
-  if (typeof body.minScore === 'number' && !Number.isNaN(body.minScore)) {
-    traderConfig.minScore = Math.min(100, Math.max(0, body.minScore));
-  }
-  if (typeof body.tp1Multiple === 'number' && !Number.isNaN(body.tp1Multiple)) {
-    traderConfig.tp1Multiple = Math.min(10, Math.max(1.2, body.tp1Multiple));
-  }
-  if (typeof body.tp1SellPct === 'number' && !Number.isNaN(body.tp1SellPct)) {
-    traderConfig.tp1SellPct = Math.min(90, Math.max(10, body.tp1SellPct));
-  }
-  if (typeof body.tp2TargetMcUsd === 'number' && !Number.isNaN(body.tp2TargetMcUsd)) {
-    traderConfig.tp2TargetMcUsd = Math.max(20000, body.tp2TargetMcUsd);
-  }
-  if (typeof body.timeStopMinutes === 'number' && !Number.isNaN(body.timeStopMinutes)) {
-    traderConfig.timeStopMinutes = Math.min(45, Math.max(2, body.timeStopMinutes));
-  }
-  if (typeof body.minLiquidityUsd === 'number' && !Number.isNaN(body.minLiquidityUsd)) {
-    traderConfig.minLiquidityUsd = Math.min(50000, Math.max(1000, Math.round(body.minLiquidityUsd)));
-  }
-  if (typeof body.minBuySellRatio === 'number' && !Number.isNaN(body.minBuySellRatio)) {
-    traderConfig.minBuySellRatio = Number(Math.min(5.0, Math.max(0.5, body.minBuySellRatio)).toFixed(2));
-  }
-  if (typeof body.maxTop10Pct === 'number' && !Number.isNaN(body.maxTop10Pct)) {
-    traderConfig.maxTop10Pct = Math.min(60, Math.max(5, Math.round(body.maxTop10Pct)));
-  }
-  if (typeof body.minLiqMcRatioPct === 'number' && !Number.isNaN(body.minLiqMcRatioPct)) {
-    traderConfig.minLiqMcRatioPct = Math.min(40, Math.max(2, Math.round(body.minLiqMcRatioPct)));
-  }
-  if (typeof body.ollamaUrl === 'string' && body.ollamaUrl.trim()) {
-    traderConfig.ollamaUrl = body.ollamaUrl.trim();
-  }
-  if (typeof body.ollamaModel === 'string' && body.ollamaModel.trim()) {
-    traderConfig.ollamaModel = body.ollamaModel.trim();
-  }
+
   if (body.terminalFilters && typeof body.terminalFilters === 'object') {
-    const prevTf = cloneTerminalFilters(traderConfig.terminalFilters);
-    const inc = body.terminalFilters as Partial<TerminalFiltersConfig>;
-    traderConfig.terminalFilters = cloneTerminalFilters({
-      ...prevTf,
-      ...inc,
-      enabledStages: { ...prevTf.enabledStages, ...(inc.enabledStages || {}) },
-      newPairs: { ...prevTf.newPairs, ...(inc.newPairs || {}) },
-      soon: { ...prevTf.soon, ...(inc.soon || {}) },
-      migrated: { ...prevTf.migrated, ...(inc.migrated || {}) },
-    });
+    const baseTf = arenaBots.baseline.config.terminalFilters;
     trenchFeed = trenchFeed.map((t) => ({
       ...t,
-      terminalStage: classifyTerminalToken(t, traderConfig.terminalFilters).stage,
+      terminalStage: classifyTerminalToken(t, baseTf).stage,
     }));
   }
 
+  const returnBot =
+    body.botId && isBotCompetitorId(body.botId) ? arenaBots[body.botId] : arenaBots.baseline;
   persistPaperLedger();
-  res.json({ status: 'ok', config: traderConfig });
+  res.json({ status: 'ok', config: returnBot.config });
 });
 
 // Real-Time Market Scan (GeckoTerminal new_pools + DexScreener + RugCheck)
@@ -1325,6 +2116,7 @@ app.post('/api/trenches/scan', async (_req: Request, res: Response) => {
 
 // Real 1m OHLCV Candlesticks from GeckoTerminal for the selected token
 app.get('/api/candles/:mint', async (req: Request, res: Response) => {
+  const bot = getArenaBot(resolveRequestedBotId(req));
   const mint = String(req.params.mint || '').trim();
   let token = trenchFeed.find((t) => t.mint === mint);
   if (!token) {
@@ -1335,7 +2127,7 @@ app.get('/api/candles/:mint', async (req: Request, res: Response) => {
   }
   const poolAddress = token?.poolAddress || '';
   const candles = poolAddress ? await fetchPoolOhlcvCandles(poolAddress) : [];
-  const markers = tradeHistory
+  const markers = bot.tradeHistory
     .filter((t) => t.mint === mint)
     .map((t) => ({
       time: Math.floor(Date.parse(t.timestamp) / 1000),
@@ -1353,8 +2145,9 @@ app.get('/api/candles/:mint', async (req: Request, res: Response) => {
   });
 });
 
-// Paper buy through RiskGuard (10% max size, -30% daily kill switch, <10m age check)
+// Paper buy through RiskGuard (10% max size, -30% daily kill switch)
 app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
+  const bot = getArenaBot(resolveRequestedBotId(req));
   const mint = String(req.params.mint || '');
   let token = trenchFeed.find((t) => t.mint === mint);
   if (!token) {
@@ -1369,16 +2162,16 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
     return;
   }
 
-  const { metrics } = getPortfolioState();
+  const { metrics } = getBotPortfolioState(bot);
   const decision = evaluateRiskGuard(
     token,
-    traderConfig,
+    bot.config,
     metrics,
-    activePositions.has(mint)
+    bot.activePositions.has(mint)
   );
 
   if (!decision.approved) {
-    rejectedTokens.unshift({
+    bot.rejectedTokens.unshift({
       timestamp: new Date().toISOString(),
       mint: token.mint,
       ticker: token.ticker,
@@ -1386,13 +2179,13 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
       mcUsd: token.marketCapUsd,
       reason: decision.reasons.join(' · '),
     });
-    if (rejectedTokens.length > 500) rejectedTokens.pop();
+    if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
     persistPaperLedger();
     res.status(400).json({ approved: false, reasons: decision.reasons });
     return;
   }
 
-  const stageInfo = classifyTerminalToken(token, traderConfig.terminalFilters);
+  const stageInfo = classifyTerminalToken(token, bot.config.terminalFilters);
   const buyCost = computeRealisticExecutionCost({
     solAmount: decision.allocatedSol,
     liquidityUsd: token.liquidityUsd,
@@ -1421,13 +2214,13 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
     score: token.agentScore,
     kols: token.kolSignals.map((k) => k.name),
     openedAt: Date.now(),
-    exitPlan: `TP1 ${traderConfig.tp1Multiple}x (${traderConfig.tp1SellPct}%) -> TP2 $${Math.round(traderConfig.tp2TargetMcUsd / 1000)}k MC`,
+    exitPlan: `TP1 ${bot.config.tp1Multiple}x (${bot.config.tp1SellPct}%) -> TP2 $${Math.round(bot.config.tp2TargetMcUsd / 1000)}k MC`,
     terminalStage: stageInfo.stage,
   };
 
-  activePositions.set(token.mint, pos);
-  appendTradeRecord({
-    id: `buy-${Date.now()}`,
+  bot.activePositions.set(token.mint, pos);
+  appendBotTradeRecord(bot, {
+    id: `buy-${bot.botId}-${Date.now()}`,
     timestamp: new Date().toISOString(),
     action: 'BUY',
     mint: token.mint,
@@ -1438,12 +2231,12 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
     pnlSol: 0,
     pnlPct: 0,
     feesSol: buyFeeRounded,
-    reason: `[${stageInfo.stage}] AGENT_BUY_${decision.convictionTier} (Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${decision.botStopLossPct}%)`,
+    reason: `[${stageInfo.stage}] MANUAL_BUY_${decision.convictionTier} (Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${decision.botStopLossPct}%)`,
     kols: pos.kols,
     terminalStage: stageInfo.stage,
   });
 
-  getPortfolioState();
+  getBotPortfolioState(bot);
   persistPaperLedger();
   res.json({ approved: true, position: pos, allocatedSol: decision.allocatedSol });
 });
@@ -1456,14 +2249,14 @@ app.post('/api/positions/sync-prices', async (_req: Request, res: Response) => {
 
 // Manual sell (partial 50% or full 100%) at real current price + realistic exit friction
 app.post('/api/positions/:mint/sell', async (req: Request, res: Response) => {
+  const bot = getArenaBot(resolveRequestedBotId(req));
   const mint = String(req.params.mint || '');
-  const pos = activePositions.get(mint);
+  const pos = bot.activePositions.get(mint);
   if (!pos) {
     res.status(404).json({ error: 'Position not found' });
     return;
   }
 
-  // Refresh real live price right before manual paper cash-out (locked to entry pool + price/MC validation)
   const preferredPools = pos.poolAddress ? new Map([[mint, pos.poolAddress]]) : undefined;
   const livePrices = await fetchLiveTokenPrices([mint], preferredPools);
   const live = livePrices.get(mint);
@@ -1488,9 +2281,12 @@ app.post('/api/positions/:mint/sell', async (req: Request, res: Response) => {
       : pos.pnlPct;
   const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
   const totalFeesRounded = Number(sellCost.totalFeeSol.toFixed(4));
+  const exitReason =
+    (ratio >= 0.99 ? 'MANUAL_EXIT_100%' : `MANUAL_PARTIAL_${Math.round(ratio * 100)}%`) +
+    ` · Slip ${(sellCost.slippagePct * 100).toFixed(1)}% + 1% DEX`;
 
-  appendTradeRecord({
-    id: `manual-${Date.now()}`,
+  appendBotTradeRecord(bot, {
+    id: `manual-${bot.botId}-${Date.now()}`,
     timestamp: new Date().toISOString(),
     action: 'SELL',
     mint,
@@ -1501,22 +2297,35 @@ app.post('/api/positions/:mint/sell', async (req: Request, res: Response) => {
     pnlSol,
     pnlPct: Number(netPct.toFixed(2)),
     feesSol: totalFeesRounded,
-    reason:
-      (ratio >= 0.99 ? 'MANUAL_EXIT_100%' : `MANUAL_PARTIAL_${Math.round(ratio * 100)}%`) +
-      ` · Slip ${(sellCost.slippagePct * 100).toFixed(1)}% + 1% DEX`,
+    reason: exitReason,
     kols: pos.kols,
     terminalStage: pos.terminalStage,
   });
-  updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
+  if (bot.botId === 'baseline') {
+    updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
+  }
 
   if (ratio >= 0.99) {
-    activePositions.delete(mint);
+    bot.activePositions.delete(mint);
+    if (BOT_COMPETITORS[bot.botId].hasPostMortem) {
+      void recordPostMortemLesson(bot, {
+        mint,
+        ticker: pos.ticker,
+        terminalStage: pos.terminalStage,
+        entryMcUsd: pos.entryMcUsd,
+        exitMcUsd: pos.currentMcUsd,
+        holdSeconds: Math.max(1, (Date.now() - pos.openedAt) / 1000),
+        pnlSol,
+        pnlPct: Number(netPct.toFixed(2)),
+        exitReason,
+      });
+    }
   } else {
     pos.remainingSol = Number((pos.remainingSol - soldSol).toFixed(4));
     pos.tp1Hit = true;
   }
 
-  getPortfolioState();
+  getBotPortfolioState(bot);
   persistPaperLedger();
   res.json({ status: 'ok', pnlSol });
 });
@@ -1673,7 +2482,9 @@ app.post('/api/tape/refresh', async (_req: Request, res: Response) => {
 });
 
 app.post('/api/ollama/test', async (req: Request, res: Response) => {
-  const targetUrl = String((req.body as { ollamaUrl?: string })?.ollamaUrl || traderConfig.ollamaUrl).trim();
+  const targetUrl = String(
+    (req.body as { ollamaUrl?: string })?.ollamaUrl || arenaBots.baseline.config.ollamaUrl
+  ).trim();
   const baseUrl = targetUrl.replace(/\/api\/generate$/, '').replace(/\/$/, '');
   const started = Date.now();
   const controller = new AbortController();
@@ -1722,75 +2533,121 @@ app.post('/api/freellm/test', async (_req: Request, res: Response) => {
 app.post('/api/ledger/reset', (req: Request, res: Response) => {
   const resetConfig = (req.body as { resetConfig?: boolean } | undefined)?.resetConfig !== false;
   serverStartedAt = Date.now();
-  traderConfig.botPaused = false;
-  if (resetConfig) {
-    traderConfig = {
-      ...DEFAULT_TRADER_CONFIG,
-      terminalFilters: cloneTerminalFilters(traderConfig.terminalFilters),
-      ollamaUrl: traderConfig.ollamaUrl,
-      ollamaModel: traderConfig.ollamaModel,
-    };
-  }
-  activePositions.clear();
-  tradeHistory.length = 0;
-  squadCycles.length = 0;
-  rejectedTokens.length = 0;
   narrativeAudits.length = 0;
   evolutionLog.length = 0;
-  evaluatedLiveMints.clear();
-  evaluatedLiveStages.clear();
-  evaluatedRugRetryCounts.clear();
-  equityHistory.length = 0;
-  equityHistory.push({
-    time: new Date().toISOString(),
-    balanceSol: traderConfig.initialCapitalSol,
-    pnlPct: 0,
-  });
-  learningState = runSelfLearningCycle({
-    activeConfig: traderConfig,
-    trades: tradeHistory,
-    replaySamples,
-    trainingCyclesPrev: 0,
-    autoEvolveEnabled,
-    evolutionLog,
-    rejected: rejectedTokens,
-    serverStartedAt,
-  });
+
+  for (const id of BOT_COMPETITOR_IDS) {
+    const prevCfg = arenaBots[id].config;
+    const nextCfg: Partial<TraderConfig> = resetConfig
+      ? {
+          ...DEFAULT_TRADER_CONFIG,
+          botPaused: false,
+          initialCapitalSol: 2.0,
+          terminalFilters: cloneTerminalFilters(prevCfg.terminalFilters),
+          ollamaUrl: prevCfg.ollamaUrl,
+          ollamaModel: prevCfg.ollamaModel,
+        }
+      : {
+          ...prevCfg,
+          botPaused: false,
+          initialCapitalSol: 2.0,
+        };
+    arenaBots[id] = createEmptyBotRuntime(id, nextCfg);
+  }
+
   persistPaperLedger();
   res.json({
     status: 'ok',
-    balanceSol: traderConfig.initialCapitalSol,
+    balanceSol: arenaBots.baseline.config.initialCapitalSol,
     serverStartedAt,
-    config: traderConfig,
+    config: arenaBots.baseline.config,
+    botsCount: BOT_COMPETITOR_IDS.length,
   });
 });
 
 app.get('/api/session/export', (req: Request, res: Response) => {
   const format = String(req.query.format || 'md').toLowerCase() === 'json' ? 'json' : 'md';
+  const rawBotId = String(req.query.botId || 'baseline');
   const generatedAt = new Date().toISOString();
   const stamp = generatedAt.slice(0, 16).replace(/:/g, '-');
-  const { metrics, positionsArr } = getPortfolioState();
+  const freeLlmCfg = getFreeLlmConfig();
+  const llmStatus = freeLlmTracker.getStatus(Boolean(freeLlmCfg.apiKey));
+
+  if (rawBotId === 'arena') {
+    const botSummaries = BOT_COMPETITOR_IDS.map((id) => buildArenaBotSummary(arenaBots[id]));
+    if (format === 'json') {
+      const payload = {
+        generatedAt,
+        sessionStartedAt: serverStartedAt,
+        elapsedHours: Number(((Date.now() - serverStartedAt) / 3_600_000).toFixed(3)),
+        squadAutopilot,
+        freeLlm: {
+          model: freeLlmCfg.model,
+          state: llmStatus.state,
+          lastError: llmStatus.lastError,
+        },
+        liveStatus: {
+          ...liveStatus,
+          pumpPortalConnected,
+          heliusConfigured,
+        },
+        bots: botSummaries,
+        replaySamplesCount: replaySamples.length,
+      };
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="trenchdesk-arena-24h-${stamp}.json"`
+      );
+      res.send(JSON.stringify(payload, null, 2));
+      return;
+    }
+
+    const md = buildArenaComparativeMarkdown({
+      generatedAt,
+      sessionStartedAt: serverStartedAt,
+      bots: botSummaries,
+      freeLlmModel: freeLlmCfg.model,
+      freeLlmState: llmStatus.state,
+    });
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="trenchdesk-arena-recap-24h-${stamp}.md"`
+    );
+    res.send(md);
+    return;
+  }
+
+  const bot = getArenaBot(rawBotId);
+  const meta = BOT_COMPETITORS[bot.botId];
+  const { metrics, positionsArr } = getBotPortfolioState(bot);
 
   const refreshedLearning = runSelfLearningCycle({
-    activeConfig: traderConfig,
-    trades: tradeHistory,
+    activeConfig: bot.config,
+    trades: bot.tradeHistory,
     replaySamples,
-    trainingCyclesPrev: Math.max(0, learningState.trainingCycles - 1),
-    autoEvolveEnabled,
-    aiProviderUsed: learningState.aiProviderUsed,
+    trainingCyclesPrev: Math.max(0, bot.learningState.trainingCycles - 1),
+    autoEvolveEnabled: bot.botId === 'baseline' ? autoEvolveEnabled : false,
+    aiProviderUsed: bot.learningState.aiProviderUsed,
     evolutionLog,
-    rejected: rejectedTokens,
+    rejected: bot.rejectedTokens,
     serverStartedAt,
   });
-  learningState = refreshedLearning;
+  bot.learningState = refreshedLearning;
 
   if (format === 'json') {
     const payload = {
       generatedAt,
+      botId: bot.botId,
+      botName: meta.name,
+      botDescription: meta.description,
+      apiPausedCycles: bot.apiPausedCycles,
+      apiPausedMinutesApprox: Math.round((bot.apiPausedCycles * 24) / 60),
       sessionStartedAt: serverStartedAt,
       elapsedHours: Number(((Date.now() - serverStartedAt) / 3_600_000).toFixed(3)),
       squadAutopilot,
-      config: traderConfig,
+      config: bot.config,
       liveStatus: {
         ...liveStatus,
         pumpPortalConnected,
@@ -1798,17 +2655,18 @@ app.get('/api/session/export', (req: Request, res: Response) => {
       },
       metrics,
       positions: positionsArr,
-      trades: tradeHistory,
-      squadCycles,
-      rejectedTokens,
-      equityHistory,
+      trades: bot.tradeHistory,
+      squadCycles: bot.squadCycles,
+      rejectedTokens: bot.rejectedTokens,
+      postMortemLessons: bot.postMortemLessons,
+      equityHistory: bot.equityHistory,
       learningState: refreshedLearning,
       replaySamplesCount: replaySamples.length,
     };
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="trenchdesk-session-24h-${stamp}.json"`
+      `attachment; filename="trenchdesk-${bot.botId}-24h-${stamp}.json"`
     );
     res.send(JSON.stringify(payload, null, 2));
     return;
@@ -1817,13 +2675,13 @@ app.get('/api/session/export', (req: Request, res: Response) => {
   const markdown = buildFullSessionExportMarkdown({
     generatedAt,
     sessionStartedAt: serverStartedAt,
-    config: traderConfig,
+    config: bot.config,
     metrics,
     positions: positionsArr,
-    trades: tradeHistory,
-    squadCycles,
-    rejectedTokens,
-    equityHistory,
+    trades: bot.tradeHistory,
+    squadCycles: bot.squadCycles,
+    rejectedTokens: bot.rejectedTokens,
+    equityHistory: bot.equityHistory,
     learningState: refreshedLearning,
     liveStatus: {
       ...liveStatus,
@@ -1831,37 +2689,45 @@ app.get('/api/session/export', (req: Request, res: Response) => {
       heliusConfigured,
     },
     squadAutopilot,
+    botId: bot.botId,
+    botName: meta.name,
+    botDescription: meta.description,
+    apiPausedCycles: bot.apiPausedCycles,
+    apiPausedMinutesApprox: Math.round((bot.apiPausedCycles * 24) / 60),
+    postMortemLessons: bot.postMortemLessons,
   });
 
   res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
   res.setHeader(
     'Content-Disposition',
-    `attachment; filename="trenchdesk-recap-24h-${stamp}.md"`
+    `attachment; filename="trenchdesk-${bot.botId}-24h-${stamp}.md"`
   );
   res.send(markdown);
 });
 
-app.get('/api/learning/report', (_req: Request, res: Response) => {
-  learningState = runSelfLearningCycle({
-    activeConfig: traderConfig,
-    trades: tradeHistory,
+app.get('/api/learning/report', (req: Request, res: Response) => {
+  const bot = getArenaBot(resolveRequestedBotId(req));
+  bot.learningState = runSelfLearningCycle({
+    activeConfig: bot.config,
+    trades: bot.tradeHistory,
     replaySamples,
-    trainingCyclesPrev: Math.max(0, learningState.trainingCycles - 1),
-    autoEvolveEnabled,
-    aiProviderUsed: learningState.aiProviderUsed,
+    trainingCyclesPrev: Math.max(0, bot.learningState.trainingCycles - 1),
+    autoEvolveEnabled: bot.botId === 'baseline' ? autoEvolveEnabled : false,
+    aiProviderUsed: bot.learningState.aiProviderUsed,
     evolutionLog,
-    rejected: rejectedTokens,
+    rejected: bot.rejectedTokens,
     serverStartedAt,
   });
   res.json({
-    report: learningState.dailyReport,
-    markdown: learningState.dailyReport.markdownReport,
+    report: bot.learningState.dailyReport,
+    markdown: bot.learningState.dailyReport.markdownReport,
   });
 });
 
 app.post('/api/learning/train', async (req: Request, res: Response) => {
   const useAi = (req.body as { useAi?: boolean })?.useAi !== false;
-  const result = await executeSelfLearningTraining(useAi);
+  const botId = resolveRequestedBotId(req);
+  const result = await executeSelfLearningTraining(useAi, botId);
   res.json({
     status: 'ok',
     learningState: result.learningState,
@@ -1870,13 +2736,14 @@ app.post('/api/learning/train', async (req: Request, res: Response) => {
 });
 
 app.post('/api/learning/apply', (req: Request, res: Response) => {
+  const bot = getArenaBot(resolveRequestedBotId(req));
   const strategyId = String((req.body as { strategyId?: string })?.strategyId || '').trim();
-  const candidate = learningState.candidates.find((c) => c.strategyId === strategyId);
+  const candidate = bot.learningState.candidates.find((c) => c.strategyId === strategyId);
   if (!candidate) {
     res.status(404).json({ error: 'Stratégie introuvable dans les derniers backtests.' });
     return;
   }
-  applyBoundedStrategyParams(candidate.params, false);
+  applyBoundedStrategyParams(bot.config, candidate.params, false);
   evolutionLog.unshift({
     timestamp: new Date().toISOString(),
     fromStrategy: 'Stratégie Active',
@@ -1886,38 +2753,39 @@ app.post('/api/learning/apply', (req: Request, res: Response) => {
   });
   if (evolutionLog.length > 30) evolutionLog.pop();
 
-  learningState = runSelfLearningCycle({
-    activeConfig: traderConfig,
-    trades: tradeHistory,
+  bot.learningState = runSelfLearningCycle({
+    activeConfig: bot.config,
+    trades: bot.tradeHistory,
     replaySamples,
-    trainingCyclesPrev: Math.max(0, learningState.trainingCycles - 1),
-    autoEvolveEnabled,
-    aiProviderUsed: learningState.aiProviderUsed,
+    trainingCyclesPrev: Math.max(0, bot.learningState.trainingCycles - 1),
+    autoEvolveEnabled: bot.botId === 'baseline' ? autoEvolveEnabled : false,
+    aiProviderUsed: bot.learningState.aiProviderUsed,
     evolutionLog,
-    rejected: rejectedTokens,
+    rejected: bot.rejectedTokens,
     serverStartedAt,
   });
   persistPaperLedger();
   res.json({
     status: 'ok',
     appliedName: candidate.name,
-    config: traderConfig,
-    learningState,
+    config: bot.config,
+    learningState: bot.learningState,
   });
 });
 
 app.post('/api/learning/auto-evolve', (req: Request, res: Response) => {
   const enabled = (req.body as { enabled?: boolean })?.enabled;
   autoEvolveEnabled = typeof enabled === 'boolean' ? enabled : !autoEvolveEnabled;
-  learningState = {
-    ...learningState,
+  const base = arenaBots.baseline;
+  base.learningState = {
+    ...base.learningState,
     autoEvolveEnabled,
   };
   persistPaperLedger();
   res.json({
     status: 'ok',
     autoEvolveEnabled,
-    learningState,
+    learningState: base.learningState,
   });
 });
 
@@ -1967,41 +2835,44 @@ app.post('/api/squad/autopilot', (req: Request, res: Response) => {
   res.json({ status: 'ok', squadAutopilot });
 });
 
-// Full 5-Agent Autonomous Squad Cycle on REAL live Solana tokens
+// Parallel 4-Bot Arena Cycle
+app.post('/api/arena/run-cycle', async (_req: Request, res: Response) => {
+  await syncLiveMarketData(true);
+  await syncLivePositionPrices();
+  const cycles = await runArenaAutopilotRound(false);
+  const bots = BOT_COMPETITOR_IDS.map((id) => buildArenaBotSummary(arenaBots[id]));
+  res.json({ status: 'ok', cycles, bots });
+});
+
+// Single-Bot Autonomous Cycle on REAL live Solana tokens
 app.post('/api/squad/run-cycle', async (req: Request, res: Response) => {
+  const bot = getArenaBot(resolveRequestedBotId(req));
   const targetMint = String((req.body as { mint?: string })?.mint || '').trim();
   await syncLiveMarketData(!targetMint);
 
-  let candidate = targetMint
+  const candidate = targetMint
     ? trenchFeed.find((t) => t.mint === targetMint)
-    : trenchFeed.find(
-        (t) =>
-          !activePositions.has(t.mint) &&
-          !hasBoughtMintInSession(t.mint) &&
-          !hasRecentlyEvaluatedMint(
-            t.mint,
-            classifyTerminalToken(t, traderConfig.terminalFilters).stage
-          ) &&
-          isCandidateAllowedByTerminal(t)
-      ) ||
-      trenchFeed.find(
-        (t) =>
-          !activePositions.has(t.mint) &&
-          !hasBoughtMintInSession(t.mint) &&
-          isCandidateAllowedByTerminal(t)
-      );
+    : findNextCandidateForBot(bot, true);
 
   if (!candidate) {
     res.status(409).json({
       error:
-        'Aucun nouveau token live ne respecte vos filtres Terminal (New <=1m, Soon <=45m, Migrated) pour le moment.',
+        'Aucun nouveau token live disponible pour les filtres de ce moteur pour le moment.',
     });
     return;
   }
 
   await syncLivePositionPrices();
-  const cycle = await evaluateAndRecordSquadCycle(candidate);
-  res.json({ status: 'ok', cycle });
+  const cycle = await evaluateAndRecordBotCycle(bot, candidate);
+  if (!cycle) {
+    res.status(503).json({
+      error:
+        'FreeLLMAPI temporairement indisponible ou limité : achats IA mis en pause équitablement sans bascule locale.',
+      apiPaused: true,
+    });
+    return;
+  }
+  res.json({ status: 'ok', cycle, botId: bot.botId });
 });
 
 // Server-side AI Judge (Local Ollama qwen3.5:9b first, automatic @google/genai fallback)
@@ -2063,13 +2934,14 @@ app.post('/api/judge/evaluate', async (req: Request, res: Response) => {
   }
 
   const ollamaOnline = await checkOllamaCached();
+  const baseCfg = arenaBots.baseline.config;
   if (ollamaOnline) {
     try {
-      const r = await fetch(traderConfig.ollamaUrl, {
+      const r = await fetch(baseCfg.ollamaUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model: traderConfig.ollamaModel,
+          model: baseCfg.ollamaModel,
           prompt: `${systemPrompt}\n\nData:\n${contextText}`,
           stream: false,
           format: 'json',
@@ -2081,7 +2953,7 @@ app.post('/api/judge/evaluate', async (req: Request, res: Response) => {
         const audit: NarrativeAuditEntry = {
           id: `aud-${Date.now()}`,
           timestamp: new Date().toISOString(),
-          provider: `ollama:${traderConfig.ollamaModel}`,
+          provider: `ollama:${baseCfg.ollamaModel}`,
           ticker,
           mint,
           externalCatalyst: Boolean(parsed.externalCatalyst),
@@ -2234,11 +3106,16 @@ app.get('/health', async (_req: Request, res: Response) => {
     checkOllamaCached(),
     checkFreeLlmCached(),
   ]);
+  const totalOpenPositions = BOT_COMPETITOR_IDS.reduce(
+    (sum, id) => sum + arenaBots[id].activePositions.size,
+    0
+  );
   res.json({
     status: 'ok',
-    botPaused: traderConfig.botPaused,
+    botPaused: arenaBots.baseline.config.botPaused,
     trackedWallets: walletDirectory.size,
-    activePositions: activePositions.size,
+    activePositions: totalOpenPositions,
+    arenaBotsCount: BOT_COMPETITOR_IDS.length,
     pumpPortalConnected,
     freeLlmOnline,
     ollamaOnline,
@@ -2269,9 +3146,10 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`TrenchDesk live server on http://0.0.0.0:${PORT} (${walletDirectory.size} real KOL wallets)`);
+    console.log(
+      `TrenchDesk 4-Bot Arena live server on http://0.0.0.0:${PORT} (${walletDirectory.size} real KOL wallets)`
+    );
 
-    // 1. Start PumpPortal WebSocket listener (subscribeNewToken is free; accountTrade if PUMPPORTAL_API_KEY set)
     startPumpPortalStream({
       onStatusChange: (connected) => {
         pumpPortalConnected = connected;
@@ -2297,7 +3175,6 @@ async function startServer() {
           });
           if (webhookTapeEvents.length > 30) webhookTapeEvents.pop();
         }
-        // Trigger a debounced live enrichment refresh when PumpPortal streams new creates
         if (Date.now() - lastMarketSyncMs > 30_000) {
           void syncLiveMarketData(true);
         }
@@ -2329,61 +3206,47 @@ async function startServer() {
       pumpPortalApiKey: process.env.PUMPPORTAL_API_KEY,
     });
 
-    // 2. Immediately fetch live Solana launches & on-chain pool trades on boot
+    // 2. Immediately fetch live Solana launches & run initial parallel 4-bot Arena cycle on boot
     void (async () => {
       try {
         await syncLiveMarketData(true);
-        if (squadCycles.length === 0 && trenchFeed.length > 0) {
-          const first = trenchFeed.find(
-            (t) => !hasBoughtMintInSession(t.mint) && isCandidateAllowedByTerminal(t)
-          );
-          if (first) await evaluateAndRecordSquadCycle(first);
+        if (arenaBots.baseline.squadCycles.length === 0 && trenchFeed.length > 0 && squadAutopilot) {
+          await runArenaAutopilotRound(false);
         }
         if (replaySamples.length >= 2) {
-          await executeSelfLearningTraining(true);
+          await executeSelfLearningTraining(false);
         }
       } catch (err) {
         console.error('[BootSync]', err);
       }
     })();
 
-    // 3. Fast 10s exit polling on open positions (minimizes dump slippage vs 24s)
+    // 3. Fast 10s exit polling across all 4 isolated bots' open positions
     setInterval(() => {
-      if (activePositions.size > 0) {
+      const hasOpen = BOT_COMPETITOR_IDS.some((id) => arenaBots[id].activePositions.size > 0);
+      if (hasOpen) {
         void syncLivePositionPrices().catch((err) => console.error('[PriceSyncLoop]', err));
       }
     }, 10_000);
 
-    // 4. Background live market scan & 5-Agent Squad Auto-Pilot every 24s
+    // 4. Background live market scan & 4-Bot Parallel Arena Auto-Pilot every 24s
     setInterval(() => {
       void (async () => {
         try {
           await syncLiveMarketData(false);
-          if (squadAutopilot && !traderConfig.botPaused && trenchFeed.length > 0) {
-            const fresh = trenchFeed.find(
-              (t) =>
-                !activePositions.has(t.mint) &&
-                !hasBoughtMintInSession(t.mint) &&
-                !hasRecentlyEvaluatedMint(
-                  t.mint,
-                  classifyTerminalToken(t, traderConfig.terminalFilters).stage
-                ) &&
-                isCandidateAllowedByTerminal(t)
-            );
-            if (fresh) {
-              await evaluateAndRecordSquadCycle(fresh);
-            }
+          if (squadAutopilot && trenchFeed.length > 0) {
+            await runArenaAutopilotRound(false);
           }
         } catch (err) {
-          console.error('[SquadAutopilotLoop]', err);
+          console.error('[ArenaAutopilotLoop]', err);
         }
       })();
     }, 24_000);
 
-    // 5. Continuous Autonomous Self-Learning Replay & FreeLLMAPI hypothesis loop every 3 minutes
+    // 5. Continuous Autonomous Self-Learning Replay loop every 3 minutes (local OOS backtest on Bot 1)
     setInterval(() => {
       if (replaySamples.length >= 2) {
-        void executeSelfLearningTraining(true).catch((err) =>
+        void executeSelfLearningTraining(false).catch((err) =>
           console.error('[SelfLearningLoop]', err)
         );
       }

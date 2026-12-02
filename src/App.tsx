@@ -13,9 +13,11 @@ import {
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Trophy,
   X,
 } from 'lucide-react';
 import { WalletTapeSidebar } from './components/WalletTapeSidebar';
+import { ArenaView } from './components/ArenaView';
 import { AgentSquadView } from './components/AgentSquadView';
 import { TrenchesView } from './components/TrenchesView';
 import { PositionsView } from './components/PositionsView';
@@ -23,9 +25,16 @@ import { CopytradeSolscanView } from './components/CopytradeSolscanView';
 import { J7NarrativeView } from './components/J7NarrativeView';
 import { AgentsConfigView } from './components/AgentsConfigView';
 import { LearningLabView } from './components/LearningLabView';
-import type { ActivePosition, DashboardState, SquadCycleReport, TraderConfig, TrenchToken } from './types';
+import type {
+  ActivePosition,
+  BotSlotId,
+  DashboardState,
+  SquadCycleReport,
+  TraderConfig,
+  TrenchToken,
+} from './types';
 
-type TabId = 'squad' | 'trenches' | 'positions' | 'copytrade' | 'j7' | 'learning' | 'config' | 'tape';
+type TabId = 'arena' | 'squad' | 'trenches' | 'positions' | 'copytrade' | 'j7' | 'learning' | 'config' | 'tape';
 
 const NAV_ITEMS: Array<{
   id: Exclude<TabId, 'tape'>;
@@ -33,6 +42,7 @@ const NAV_ITEMS: Array<{
   mobileLabel: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
+  { id: 'arena', label: 'Arène 4 Bots', mobileLabel: 'Arène', icon: Trophy },
   { id: 'squad', label: 'Agent Orbit', mobileLabel: 'Orbit', icon: Bot },
   { id: 'trenches', label: 'Trenches <10m', mobileLabel: 'Trenches', icon: Radar },
   { id: 'positions', label: 'Positions & Paliers', mobileLabel: 'Positions', icon: Layers },
@@ -43,7 +53,8 @@ const NAV_ITEMS: Array<{
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabId>('squad');
+  const [activeTab, setActiveTab] = useState<TabId>('arena');
+  const [selectedBotId, setSelectedBotId] = useState<BotSlotId>('baseline');
   const [isDark, setIsDark] = useState<boolean>(() => {
     try {
       return localStorage.getItem('trenchdesk-theme') === 'dark';
@@ -68,7 +79,7 @@ export default function App() {
 
   const fetchState = useCallback(async () => {
     try {
-      const res = await fetch('/api/state');
+      const res = await fetch(`/api/state?botId=${encodeURIComponent(selectedBotId)}`);
       if (!res.ok) throw new Error('Failed to load dashboard state');
       const data = (await res.json()) as DashboardState;
       setState(data);
@@ -78,7 +89,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [selectedBotId]);
 
   useEffect(() => {
     void fetchState();
@@ -108,7 +119,7 @@ export default function App() {
       const res = await fetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ botPaused: !state.config.botPaused }),
+        body: JSON.stringify({ botPaused: !state.config.botPaused, botId: selectedBotId }),
       });
       if (!res.ok) throw new Error('Failed to update engine status');
       await fetchState();
@@ -125,6 +136,62 @@ export default function App() {
     }
   }
 
+  async function handleToggleBotPause(botId: BotSlotId, paused: boolean) {
+    setBusyAction(`pause-${botId}`);
+    try {
+      const res = await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ botPaused: paused, botId }),
+      });
+      if (!res.ok) throw new Error('Failed to update bot pause');
+      await fetchState();
+      setNotice({
+        kind: 'ok',
+        text: paused
+          ? `Bot ${botId} mis en pause.`
+          : `Bot ${botId} réactivé dans l'Arène.`,
+      });
+    } catch {
+      setNotice({ kind: 'err', text: 'Impossible de modifier le statut du bot.' });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleRunArenaCycle() {
+    setBusyAction('arena-cycle');
+    try {
+      const res = await fetch('/api/arena/run-cycle', { method: 'POST' });
+      const data = (await res.json()) as {
+        cycles?: Record<string, SquadCycleReport | null>;
+        bots?: Array<{ status: string }>;
+        error?: string;
+      };
+      await fetchState();
+      if (!res.ok) {
+        setNotice({ kind: 'err', text: data.error || 'Échec du cycle Arène 4 bots.' });
+      } else {
+        const cycleEntries = Object.values(data.cycles || {});
+        const executed = cycleEntries.filter((c): c is SquadCycleReport => Boolean(c));
+        const buys = executed.filter((r) => r.outcome === 'PAPER_BUY').length;
+        const pausedApi = (data.bots || []).filter((b) => b.status === 'PAUSED_API_LIMIT').length;
+        const pauseNote = pausedApi > 0 ? ` · ${pausedApi} bot(s) en pause API équitable` : '';
+        setNotice({
+          kind: 'ok',
+          text:
+            executed.length > 0
+              ? `Cycle Arène exécuté : ${executed.length} analyse(s), ${buys} PAPER BUY${pauseNote}.`
+              : `Cycle Arène vérifié : aucun nouveau candidat éligible sur ce tick${pauseNote}.`,
+        });
+      }
+    } catch {
+      setNotice({ kind: 'err', text: 'Erreur réseau lors du cycle Arène.' });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   const handleRunSquadCycle = useCallback(
     async (mint?: string, silent = false) => {
       if (!silent) setBusyAction('squad-cycle');
@@ -132,7 +199,7 @@ export default function App() {
         const res = await fetch('/api/squad/run-cycle', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(mint ? { mint } : {}),
+          body: JSON.stringify(mint ? { mint, botId: selectedBotId } : { botId: selectedBotId }),
         });
         const data = (await res.json()) as { cycle?: SquadCycleReport; error?: string };
         await fetchState();
@@ -160,7 +227,7 @@ export default function App() {
         if (!silent) setBusyAction(null);
       }
     },
-    [fetchState]
+    [fetchState, selectedBotId]
   );
 
   async function handleToggleAutopilot() {
@@ -265,9 +332,12 @@ export default function App() {
   async function handleBuyToken(mint: string) {
     setBusyAction(`buy-${mint}`);
     try {
-      const res = await fetch(`/api/trenches/${encodeURIComponent(mint)}/buy`, {
-        method: 'POST',
-      });
+      const res = await fetch(
+        `/api/trenches/${encodeURIComponent(mint)}/buy?botId=${encodeURIComponent(selectedBotId)}`,
+        {
+          method: 'POST',
+        }
+      );
       const data = (await res.json()) as {
         approved?: boolean;
         reasons?: string[];
@@ -352,7 +422,7 @@ export default function App() {
       const res = await fetch(`/api/positions/${encodeURIComponent(mint)}/sell`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ratio }),
+        body: JSON.stringify({ ratio, botId: selectedBotId }),
       });
       const data = (await res.json()) as { pnlSol?: number; error?: string };
       await fetchState();
@@ -454,7 +524,7 @@ export default function App() {
       await fetchState();
       setNotice({
         kind: 'ok',
-        text: 'Session Paper réinitialisée sur disque (solde remis à 2.0000 SOL).',
+        text: 'Arène 4 bots réinitialisée sur disque (4 × 2.0000 SOL isolés).',
       });
     } catch {
       setNotice({ kind: 'err', text: 'Impossible de réinitialiser le ledger Paper.' });
@@ -469,7 +539,7 @@ export default function App() {
       const res = await fetch('/api/learning/train', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ useAi }),
+        body: JSON.stringify({ useAi, botId: selectedBotId }),
       });
       const data = (await res.json()) as {
         appliedStrategyName?: string | null;
@@ -505,7 +575,7 @@ export default function App() {
       const res = await fetch('/api/learning/apply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ strategyId }),
+        body: JSON.stringify({ strategyId, botId: selectedBotId }),
       });
       const data = (await res.json()) as { appliedName?: string; error?: string };
       await fetchState();
@@ -729,6 +799,50 @@ export default function App() {
               </div>
             )}
 
+            {/* Active Bot Context Switcher Strip */}
+            {state.arena && activeTab !== 'arena' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] text-xs">
+                <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                  <span className="font-mono text-[11px] uppercase tracking-wide text-slate-400">
+                    Portefeuille inspecté :
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {state.arena.bots.map((b) => {
+                      const active = b.botId === selectedBotId;
+                      return (
+                        <button
+                          key={b.botId}
+                          type="button"
+                          onClick={() => setSelectedBotId(b.botId)}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors ${
+                            active
+                              ? 'bg-slate-900 dark:bg-slate-800 text-white border-slate-900 dark:border-slate-600'
+                              : 'bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-xs shrink-0"
+                            style={{ backgroundColor: b.meta.colorHex }}
+                          />
+                          <span>{b.meta.shortName}</span>
+                          <span className="font-mono tabular-nums opacity-80">
+                            {b.effectiveEquitySol.toFixed(3)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('arena')}
+                  className="text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline whitespace-nowrap"
+                >
+                  Comparatif Arène &rarr;
+                </button>
+              </div>
+            )}
+
             {/* 4-Column KPI Strip */}
             <section aria-label="Portfolio summary" className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
               <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 sm:p-4 shadow-2xs">
@@ -801,6 +915,24 @@ export default function App() {
             )}
 
             {/* Active Workspace View */}
+            {activeTab === 'arena' && state.arena && (
+              <ArenaView
+                arena={state.arena}
+                selectedBotId={selectedBotId}
+                hardwareStatus={state.hardwareStatus}
+                serverStartedAt={state.serverStartedAt}
+                busyAction={busyAction}
+                onSelectBot={setSelectedBotId}
+                onInspectBotOrbit={(botId) => {
+                  setSelectedBotId(botId);
+                  setActiveTab('squad');
+                }}
+                onRunArenaCycle={handleRunArenaCycle}
+                onResetAllBots={handleResetLedger}
+                onToggleBotPause={handleToggleBotPause}
+              />
+            )}
+
             {activeTab === 'squad' && (
               <AgentSquadView
                 squadAutopilot={state.squadAutopilot}
@@ -831,6 +963,7 @@ export default function App() {
                 onOpenPositionsTab={() => setActiveTab('positions')}
                 onOpenWalletsTab={() => setActiveTab('copytrade')}
                 busyAction={busyAction}
+                activeBotId={selectedBotId}
               />
             )}
 
@@ -915,11 +1048,11 @@ export default function App() {
       >
         {(
           [
+            { id: 'arena', label: 'Arène', icon: Trophy },
             { id: 'squad', label: 'Orbit', icon: Bot },
             { id: 'tape', label: 'Tape', icon: Activity },
             { id: 'trenches', label: 'Trenches', icon: Radar },
             { id: 'positions', label: 'Paliers', icon: Layers },
-            { id: 'learning', label: 'Lab IA', icon: Brain },
             { id: 'config', label: 'Config', icon: SlidersHorizontal },
           ] as const
         ).map((item) => {

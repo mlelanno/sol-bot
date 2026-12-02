@@ -8,6 +8,21 @@ import {
   type TraderConfig,
 } from './tradingEngine';
 import type { EvolutionEvent, LearningState, TokenReplaySample } from './selfLearningEngine';
+import type { BotSlotId, PostMortemLesson } from './arenaEngine';
+
+export interface BotSlotSnapshot {
+  botId: BotSlotId;
+  config: TraderConfig;
+  activePositions: ActivePosition[];
+  tradeHistory: TradeRecord[];
+  equityHistory: PersistedEquityPoint[];
+  squadCycles: SquadCycleReport[];
+  rejectedTokens: PersistedRejectedEntry[];
+  postMortemLessons: PostMortemLesson[];
+  evaluatedMints: Array<{ mint: string; at: number }>;
+  apiPausedCycles: number;
+  lastDecisionNote: string | null;
+}
 
 export interface PersistedEquityPoint {
   time: string;
@@ -63,6 +78,7 @@ export interface PaperLedgerSnapshot {
   evolutionLog?: EvolutionEvent[];
   evaluatedMints?: Array<{ mint: string; at: number }>;
   learningState?: LearningState | null;
+  arenaBots?: Partial<Record<BotSlotId, BotSlotSnapshot>>;
 }
 
 export function sanitizeLoadedLedger(
@@ -160,6 +176,74 @@ export function sanitizeLoadedLedger(
       ? obj.sessionStartedAt
       : undefined;
 
+  const arenaBotsRaw =
+    obj.arenaBots && typeof obj.arenaBots === 'object'
+      ? (obj.arenaBots as Record<string, unknown>)
+      : null;
+  const arenaBots: Partial<Record<BotSlotId, BotSlotSnapshot>> | undefined = arenaBotsRaw
+    ? {}
+    : undefined;
+
+  if (arenaBotsRaw && arenaBots) {
+    for (const key of ['baseline', 'ai_postmortem', 'ai_terminal_veto', 'ai_pump_free'] as const) {
+      const slotRaw = arenaBotsRaw[key];
+      if (!slotRaw || typeof slotRaw !== 'object') continue;
+      const rec = slotRaw as Record<string, unknown>;
+      const slotCfgRaw =
+        rec.config && typeof rec.config === 'object' ? (rec.config as Partial<TraderConfig>) : {};
+      arenaBots[key] = {
+        botId: key,
+        config: {
+          ...defaultConfig,
+          ...slotCfgRaw,
+          terminalFilters: cloneTerminalFilters(
+            slotCfgRaw.terminalFilters ?? defaultConfig.terminalFilters
+          ),
+        },
+        activePositions: Array.isArray(rec.activePositions)
+          ? (rec.activePositions as ActivePosition[]).filter((p) => p && typeof p.mint === 'string' && p.mint.length > 0)
+          : [],
+        tradeHistory: Array.isArray(rec.tradeHistory)
+          ? (rec.tradeHistory as TradeRecord[])
+              .filter((t) => t && typeof t.mint === 'string' && (t.action === 'BUY' || t.action === 'SELL'))
+              .slice(-2000)
+          : [],
+        equityHistory: Array.isArray(rec.equityHistory)
+          ? (rec.equityHistory as PersistedEquityPoint[])
+              .filter((pt) => pt && typeof pt.time === 'string' && Number.isFinite(Number(pt.balanceSol)))
+              .slice(-1440)
+          : [],
+        squadCycles: Array.isArray(rec.squadCycles)
+          ? (rec.squadCycles as SquadCycleReport[]).slice(0, 250)
+          : [],
+        rejectedTokens: Array.isArray(rec.rejectedTokens)
+          ? (rec.rejectedTokens as PersistedRejectedEntry[]).slice(0, 500)
+          : [],
+        postMortemLessons: Array.isArray(rec.postMortemLessons)
+          ? (rec.postMortemLessons as PostMortemLesson[]).slice(0, 120)
+          : [],
+        evaluatedMints: Array.isArray(rec.evaluatedMints)
+          ? (rec.evaluatedMints as Array<{ mint?: unknown; at?: unknown }>)
+              .filter(
+                (e) =>
+                  e &&
+                  typeof e.mint === 'string' &&
+                  e.mint.length > 0 &&
+                  Number.isFinite(Number(e.at)) &&
+                  nowMs - Number(e.at) < 3_600_000
+              )
+              .map((e) => ({ mint: String(e.mint), at: Number(e.at) }))
+              .slice(0, 1500)
+          : [],
+        apiPausedCycles: Number.isFinite(Number(rec.apiPausedCycles))
+          ? Math.max(0, Number(rec.apiPausedCycles))
+          : 0,
+        lastDecisionNote:
+          typeof rec.lastDecisionNote === 'string' ? rec.lastDecisionNote : null,
+      };
+    }
+  }
+
   return {
     version: 1,
     savedAt: typeof obj.savedAt === 'string' ? obj.savedAt : new Date().toISOString(),
@@ -178,6 +262,7 @@ export function sanitizeLoadedLedger(
     evolutionLog,
     evaluatedMints,
     learningState,
+    arenaBots,
   };
 }
 

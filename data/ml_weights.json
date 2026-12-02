@@ -6,13 +6,13 @@
   "mc_brackets_stats": {
     "Micro": {
       "count": 0,
-      "winrate": 0.0,
-      "avg_pnl_sol": 0.0
+      "winrate": 0,
+      "avg_pnl_sol": 0
     },
     "Low": {
       "count": 0,
-      "winrate": 0.0,
-      "avg_pnl_sol": 0.0
+      "winrate": 0,
+      "avg_pnl_sol": 0
     },
     "Mid": {
       "count": 13,
@@ -20,5 +20,12 @@
       "avg_pnl_sol": 0.245938
     }
   },
-  "recommended_action": "Privil\u00e9giez les tokens \u00e0 forte capitalisation (Mid) pour des trades plus stables et mieux capitalis\u00e9s."
+  "recommended_action": "Privilégiez les tokens à forte capitalisation (Mid) pour des trades plus stables et mieux capitalisés.",
+  "Micro": {
+    "count": 7,
+    "wins": 2,
+    "total_pnl": -0.0695,
+    "winrate": 28.57,
+    "avg_pnl": -0.009929
+  }
 }

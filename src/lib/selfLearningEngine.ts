@@ -14,6 +14,7 @@ import {
   type TraderConfig,
   type TrenchToken,
 } from './tradingEngine';
+import type { PostMortemLesson } from './arenaEngine';
 
 export interface ReplayPricePoint {
   t: number; // epoch ms
@@ -1256,6 +1257,12 @@ export interface FullSessionExportInput {
     realTradesCount: number;
   };
   squadAutopilot?: boolean;
+  botId?: string;
+  botName?: string;
+  botDescription?: string;
+  apiPausedCycles?: number;
+  apiPausedMinutesApprox?: number;
+  postMortemLessons?: PostMortemLesson[];
 }
 
 export function buildFullSessionExportMarkdown(input: FullSessionExportInput): string {
@@ -1352,16 +1359,21 @@ export function buildFullSessionExportMarkdown(input: FullSessionExportInput): s
 
   const cleanCell = (val: string) => val.replace(/\|/g, '/').replace(/\r?\n/g, ' ').trim();
 
+  const botTitle = input.botName
+    ? `# Récapitulatif 24h — ${input.botName}`
+    : '# Récapitulatif Complet de Session 24h — TrenchDesk Autonomous Quant';
+
   const lines: string[] = [
-    '# Récapitulatif Complet de Session 24h — TrenchDesk Autonomous Quant',
+    botTitle,
     '',
+    ...(input.botDescription ? [`> **Concurrent (${input.botId || 'baseline'})** : ${input.botDescription}`] : []),
     '> **Mode d\'exécution** : Données de marché réelles (GeckoTerminal, DexScreener, RugCheck, PumpPortal WS), exécution simulée (Paper Trading avec slippage AMM + 1% DEX A/R + Jito tips).',
     '',
     '## 1. Métadonnées & État Système',
     `- **Généré le (UTC)** : ${generatedAt}`,
     `- **Début de session (UTC)** : ${new Date(input.sessionStartedAt).toISOString()}`,
     `- **Durée totale mesurée** : ${hrs}h ${String(mins).padStart(2, '0')}m (${(elapsedMs / 3_600_000).toFixed(2)}h)`,
-    `- **Auto-Pilot Squad** : ${input.squadAutopilot === false ? 'OFF' : 'ON'} | **Bot Pause / Kill Switch** : ${input.config.botPaused ? 'PAUSÉ' : 'ACTIF'} | **Auto-Evolve IA** : ${input.learningState.autoEvolveEnabled ? 'ON' : 'OFF'}`,
+    `- **Auto-Pilot Squad** : ${input.squadAutopilot === false ? 'OFF' : 'ON'} | **Bot Pause / Kill Switch** : ${input.config.botPaused ? 'PAUSÉ' : 'ACTIF'} | **Auto-Evolve IA** : ${input.learningState.autoEvolveEnabled ? 'ON' : 'OFF'}${typeof input.apiPausedCycles === 'number' && input.apiPausedCycles > 0 ? ` | **Pause Équitable API** : ${input.apiPausedCycles} cycle(s) (~${input.apiPausedMinutesApprox ?? 0}m)` : ''}`,
     `- **Verdict Gate Paper** : ${input.learningState.readinessVerdict}`,
     ...(input.liveStatus
       ? [
@@ -1470,6 +1482,18 @@ export function buildFullSessionExportMarkdown(input: FullSessionExportInput): s
         )
       : ['- Aucune promotion auto déclenchée sur cette session.']),
     ...input.learningState.dailyReport.recommendedTweaks.map((tip) => `- **Recommandation** : ${tip}`),
+    ...(input.postMortemLessons && input.postMortemLessons.length > 0
+      ? [
+          '',
+          `## 11. Journal Post-Mortem IA (${input.postMortemLessons.length} leçons mémorisées)`,
+          '| Date | Outcome | Ticker | MC Entrée | MC Sortie | Durée | PnL Net | Cause | Règle Retenue |',
+          '| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |',
+          ...input.postMortemLessons.map(
+            (l) =>
+              `| ${l.timestamp.replace('T', ' ').slice(0, 19)} | ${l.outcome} | $${cleanCell(l.ticker)} | $${Math.round(l.entryMcUsd).toLocaleString()} | $${Math.round(l.exitMcUsd).toLocaleString()} | ${l.holdSeconds}s | ${l.pnlSol >= 0 ? '+' : ''}${l.pnlSol.toFixed(4)} | ${cleanCell(l.cause)} | ${cleanCell(l.nextRule)} |`
+          ),
+        ]
+      : []),
     ''
   );
 

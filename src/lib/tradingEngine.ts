@@ -504,6 +504,9 @@ export interface ActivePosition {
   openedAt: number; // epoch ms
   exitPlan: string;
   terminalStage?: TerminalStage;
+  tp1Multiple?: number;
+  tp2TargetMcUsd?: number;
+  timeStopMinutes?: number;
 }
 
 export interface LivePriceQuote {
@@ -964,8 +967,12 @@ export function evaluatePositionExits(
   const pnlPct = (multiple - 1) * 100;
   const ageMinutes = Math.max(0, (nowMs - pos.openedAt) / 60000);
 
+  const tp1Mult = pos.tp1Multiple && pos.tp1Multiple >= 1.3 ? pos.tp1Multiple : config.tp1Multiple;
+  const baseTp2Mc = pos.tp2TargetMcUsd && pos.tp2TargetMcUsd >= 15_000 ? pos.tp2TargetMcUsd : config.tp2TargetMcUsd;
+  const timeStopMins = pos.timeStopMinutes && pos.timeStopMinutes >= 2 ? pos.timeStopMinutes : config.timeStopMinutes;
+
   // 1. TP1 Palier (2x -> sell 50%, no trailing stop) always de-risks first unless instant 5x+ moonshot
-  if (!pos.tp1Hit && multiple >= config.tp1Multiple && multiple < 5.0) {
+  if (!pos.tp1Hit && multiple >= tp1Mult && multiple < 5.0) {
     const fraction = Math.min(0.9, Math.max(0.1, config.tp1SellPct / 100));
     return {
       type: 'TP1_PARTIAL',
@@ -977,8 +984,8 @@ export function evaluatePositionExits(
   // 2. TP2 Runner ($60k+ MC target scaled >= 2.5x entry MC so high-MC entries never instant-close at a loss)
   const effectiveTp2McUsd =
     pos.entryMcUsd > 0
-      ? Math.max(config.tp2TargetMcUsd, pos.entryMcUsd * 2.5)
-      : config.tp2TargetMcUsd;
+      ? Math.max(baseTp2Mc, pos.entryMcUsd * 2.5)
+      : baseTp2Mc;
   if ((currentMcUsd >= effectiveTp2McUsd && multiple >= 1.35) || multiple >= 5.0) {
     return {
       type: 'TP2_RUNNER',
@@ -997,11 +1004,11 @@ export function evaluatePositionExits(
   }
 
   // 4. Ultra-early Momentum Time-Stop (if dead after timeStopMinutes)
-  if (!pos.tp1Hit && ageMinutes >= config.timeStopMinutes && pnlPct < 15) {
+  if (!pos.tp1Hit && ageMinutes >= timeStopMins && pnlPct < 15) {
     return {
       type: 'TIME_STOP',
       sellFraction: 1.0,
-      reason: `Time-Stop ${config.timeStopMinutes}m (No momentum: ${pnlPct.toFixed(1)}%)`,
+      reason: `Time-Stop ${timeStopMins}m (No momentum: ${pnlPct.toFixed(1)}%)`,
     };
   }
 

@@ -26,6 +26,12 @@ import type {
   ReadinessCriterion,
   StrategyParams,
 } from './lib/selfLearningEngine';
+import type {
+  ArenaBotSummary,
+  BotCompetitorMeta,
+  BotSlotId,
+  PostMortemLesson,
+} from './lib/arenaEngine';
 
 export type {
   ActivePosition,
@@ -52,6 +58,10 @@ export type {
   LearningState,
   ReadinessCriterion,
   StrategyParams,
+  ArenaBotSummary,
+  BotCompetitorMeta,
+  BotSlotId,
+  PostMortemLesson,
 };
 
 export interface RejectedEntry {
@@ -113,6 +123,7 @@ export interface EquityPoint {
 export interface DashboardState {
   timestamp: string;
   serverStartedAt: number;
+  activeBotId?: BotSlotId;
   config: TraderConfig;
   capitalHierarchy: CapitalHierarchy;
   githubAudit: GithubAuditSummary;
@@ -126,6 +137,7 @@ export interface DashboardState {
   positions: ActivePosition[];
   trades: TradeRecord[];
   rejected: RejectedEntry[];
+  postMortemLessons?: PostMortemLesson[];
   tier1Wallets: Tier1Wallet[];
   trackedWalletsCount: number;
   j7Watchlist: J7WatchItem[];
@@ -133,6 +145,11 @@ export interface DashboardState {
   perfBaseline: Record<string, number>;
   narrativeAudits: NarrativeAuditEntry[];
   learningState: LearningState;
+  arena?: {
+    activeBotId: BotSlotId;
+    bots: ArenaBotSummary[];
+    freeLlmPausedBotsCount: number;
+  };
   hardwareStatus: {
     orchestrator: string;
     freeLlmReachable: boolean;

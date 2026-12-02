@@ -23,6 +23,7 @@ import { downloadSessionExport } from '../lib/downloadSessionExport';
 import type {
   ActivePosition,
   AgentStepReport,
+  BotSlotId,
   CapitalHierarchy,
   DashboardState,
   EquityPoint,
@@ -62,6 +63,7 @@ interface AgentSquadViewProps {
   onOpenPositionsTab: () => void;
   onOpenWalletsTab: () => void;
   busyAction: string | null;
+  activeBotId?: BotSlotId;
 }
 
 interface OrbitNodeSpec {
@@ -229,6 +231,7 @@ export const AgentSquadView: React.FC<AgentSquadViewProps> = ({
   onOpenPositionsTab,
   onOpenWalletsTab,
   busyAction,
+  activeBotId = 'baseline',
 }) => {
   const [selectedCycleId, setSelectedCycleId] = useState<string | null>(null);
   const [beamIndex, setBeamIndex] = useState<number>(0);
@@ -242,7 +245,7 @@ export const AgentSquadView: React.FC<AgentSquadViewProps> = ({
     if (downloadingRecap) return;
     setDownloadingRecap(true);
     try {
-      await downloadSessionExport('md');
+      await downloadSessionExport('md', activeBotId);
     } catch {
       // Ignore transient export errors
     } finally {
