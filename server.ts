@@ -302,7 +302,7 @@ const EVALUATED_RECOVERABLE_COOLDOWN_MS = 4 * 60_000;
 let serverStartedAt = Date.now();
 let lastLedgerSavedAt: string | null = null;
 let replaySamples: TokenReplaySample[] = [];
-let autoEvolveEnabled = true;
+let autoEvolveEnabled = false;
 let evolutionLog: EvolutionEvent[] = [];
 let inFlightTraining = false;
 
@@ -1947,25 +1947,11 @@ async function runArenaAutopilotRound(forceMarket = false): Promise<Record<strin
         if (!candidate) break;
 
         if (BOT_COMPETITORS[id].usesAi) {
-          const prePass = evaluateAiBotPreSafetyGate({
-            botId: bot.botId,
-            token: candidate,
-            config: bot.config,
-            metrics: {
-              solBalance: metrics.solBalance,
-              availableSol: metrics.availableSol,
-              dailyDrawdownPct: metrics.dailyDrawdownPct,
-              activePositionsCount: bot.activePositions.size,
-              lockedSol: metrics.lockedSol,
-            },
-            alreadyOpen: bot.activePositions.has(candidate.mint),
-            respectsTerminalFilters: BOT_COMPETITORS[bot.botId].respectsTerminalFilters,
-          }).passed;
-
           const cycle = await evaluateAiBotCycle(bot, candidate);
           results[id] = cycle;
-          // Stop this bot's round once it hits an LLM call (prePass) or API pause (cycle === null)
-          if (cycle === null || prePass) {
+          // Stop this bot's round only when API is paused OR FreeLLMAPI was actually invoked (not on local Pre-Gate/Live/OHLCV rejections)
+          const invokedLlm = Boolean(cycle && cycle.provider.startsWith('FreeLLMAPI'));
+          if (cycle === null || invokedLlm || cycle?.outcome === 'PAPER_BUY') {
             break;
           }
         } else {
@@ -1997,26 +1983,26 @@ function applyBoundedStrategyParams(
     ? Math.min(70, Math.max(55, Math.round(params.minScore)))
     : Math.min(90, Math.max(50, Math.round(params.minScore)));
   targetConfig.minLiquidityUsd = strictTerminal
-    ? 4000
+    ? Math.max(6000, targetConfig.minLiquidityUsd ?? 6000)
     : Math.min(35000, Math.max(4000, Math.round(params.minLiquidityUsd)));
   targetConfig.minBuySellRatio = strictTerminal
-    ? Number(Math.min(1.25, Math.max(1.0, params.minBuySellRatio)).toFixed(2))
+    ? Number(Math.min(1.35, Math.max(1.15, params.minBuySellRatio)).toFixed(2))
     : Number(Math.min(3.0, Math.max(1.0, params.minBuySellRatio)).toFixed(2));
   targetConfig.maxTop10Pct = strictTerminal
-    ? Math.min(25, Math.max(20, Math.round(params.maxTop10Pct)))
+    ? Math.min(25, Math.max(18, Math.round(params.maxTop10Pct)))
     : Math.min(25, Math.max(12, Math.round(params.maxTop10Pct)));
   targetConfig.minLiqMcRatioPct = strictTerminal
-    ? Math.min(12, Math.max(8, Math.round(params.minLiqMcRatioPct)))
+    ? Math.min(14, Math.max(10, Math.round(params.minLiqMcRatioPct)))
     : Math.min(30, Math.max(8, Math.round(params.minLiqMcRatioPct)));
   targetConfig.tp1Multiple = Number(Math.min(4.0, Math.max(1.4, params.tp1Multiple)).toFixed(2));
   targetConfig.tp1SellPct = Math.min(85, Math.max(25, Math.round(params.tp1SellPct)));
   targetConfig.tp2TargetMcUsd = Math.min(200_000, Math.max(30_000, Math.round(params.tp2TargetMcUsd)));
-  targetConfig.botSlMinPct = Math.min(-10, Math.max(-30, Math.round(params.botSlMinPct)));
+  targetConfig.botSlMinPct = Math.min(-10, Math.max(-28, Math.round(params.botSlMinPct)));
   targetConfig.botSlMaxPct = Math.min(
     targetConfig.botSlMinPct,
-    Math.max(-45, Math.round(params.botSlMaxPct))
+    Math.max(strictTerminal ? -30 : -40, Math.round(params.botSlMaxPct))
   );
-  targetConfig.timeStopMinutes = Math.min(18, Math.max(3, Math.round(params.timeStopMinutes)));
+  targetConfig.timeStopMinutes = Math.min(14, Math.max(4, Math.round(params.timeStopMinutes)));
 }
 
 async function executeSelfLearningTraining(
@@ -2798,6 +2784,9 @@ app.post('/api/ledger/reset', (req: Request, res: Response) => {
   serverStartedAt = Date.now();
   narrativeAudits.length = 0;
   evolutionLog.length = 0;
+  if (resetConfig) {
+    autoEvolveEnabled = false;
+  }
 
   for (const id of BOT_COMPETITOR_IDS) {
     const prevCfg = arenaBots[id].config;

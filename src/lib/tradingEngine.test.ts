@@ -922,6 +922,16 @@ test('Strategy V2 exits protect Post-TP1 runners with Breakeven Stop, Peak Giveb
   assert.equal(uncheckedRes.approved, false);
   assert.ok(uncheckedRes.reasons.some((r) => /RugCheck/i.test(r)));
   assert.equal(uncheckedRes.reasons.some((r) => /Mint authority/i.test(r)), false);
+
+  // Brute 5m dump protection blocks -25% or worse drops
+  const dumpRes = evaluateRiskGuard(
+    { ...sampleToken, priceChange5mPct: -28 },
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(dumpRes.approved, false);
+  assert.ok(dumpRes.reasons.some((r) => /Chute 5m/i.test(r)));
 });
 
 

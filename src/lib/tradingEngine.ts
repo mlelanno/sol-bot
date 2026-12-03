@@ -223,6 +223,7 @@ export interface TrenchToken {
   totalFeesSol?: number;
   buys5m: number;
   sells5m: number;
+  priceChange5mPct?: number;
   top10HoldersPct: number;
   bundledWallets: number;
   devHoldingPct?: number;
@@ -925,6 +926,9 @@ export function evaluateRiskGuard(
     reasons.push(`Activité acheteuse insuffisante (${token.buys5m} buys/5m < 8)`);
   } else if (token.sells5m >= 5 && bsRatio < minBsRatio) {
     reasons.push(`Pression acheteuse insuffisante (B/S ${bsRatio.toFixed(2)}x < ${minBsRatio.toFixed(2)}x)`);
+  }
+  if (typeof token.priceChange5mPct === 'number' && token.priceChange5mPct <= -25) {
+    reasons.push(`Chute 5m brutale (${token.priceChange5mPct.toFixed(1)}% <= -25%)`);
   }
   if (token.agentScore < config.minScore) {
     reasons.push(`Agent score ${token.agentScore.toFixed(0)} < ${config.minScore} threshold`);

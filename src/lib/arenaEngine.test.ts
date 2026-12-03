@@ -364,7 +364,7 @@ test('Strategy V2 config, Post-Mortem sanitization, Bot 3 A/B parity, Bot 4 anti
   assert.equal(v2.minLiquidityUsd, 6000);
   assert.ok(v2.terminalFilters);
   assert.equal(v2.terminalFilters.newPairs.minMarketCapUsd, 9000);
-  assert.equal(v2.terminalFilters.soon.minMarketCapUsd, 12000);
+  assert.equal(v2.terminalFilters.soon.minMarketCapUsd, 10000);
   assert.equal(v2.terminalFilters.migrated.minMarketCapUsd, 18000);
   assert.deepEqual(v2Bot3, v2);
 
@@ -453,6 +453,59 @@ test('Strategy V2 config, Post-Mortem sanitization, Bot 3 A/B parity, Bot 4 anti
   });
   assert.match(msgs[1].content, /Bougies 1m OHLCV: 5 bougies/);
   assert.doesNotMatch(msgs[1].content, /MC < \$80k/);
+});
+
+test('Strategy V2 audit fixes clamp AI SL to config ceiling, block -25% 5m dumps, enforce Bot 4 B/S >= 1.0x, and inject Δ5m', () => {
+  const v2 = createArenaV2Config('ai_postmortem');
+
+  // 1. AI cannot bypass V2 -28% SL ceiling even if it outputs -39%
+  const clampedV2 = parseAiArenaDecision(
+    '{"decision":"BUY","allocationPct":6,"tp1Multiple":1.8,"tp2TargetMcUsd":60000,"stopLossPct":-39,"timeStopMinutes":6,"reasoning":"Test SL"}',
+    v2
+  );
+  assert.ok(clampedV2);
+  assert.equal(clampedV2.stopLossPct, -28);
+
+  // 2. -25% 5m dump protection blocks both Bot 3 and Bot 4
+  const dumpingToken: TrenchToken = {
+    ...validPumpToken,
+    priceChange5mPct: -28.4,
+  };
+  for (const botId of ['ai_terminal_veto', 'ai_pump_free'] as const) {
+    const gate = evaluateAiBotPreSafetyGate({
+      botId,
+      token: dumpingToken,
+      config: v2,
+      metrics: baseMetrics,
+      alreadyOpen: false,
+      respectsTerminalFilters: BOT_COMPETITORS[botId].respectsTerminalFilters,
+    });
+    assert.equal(gate.passed, false, `Expected ${botId} to block -28.4% 5m dump`);
+    assert.ok(gate.reasons.some((r) => /Chute 5m/i.test(r)));
+  }
+
+  // 3. Bot 4 rejects capitulating sells > buys without KOL backing
+  const netSellingBot4 = evaluateAiBotPreSafetyGate({
+    botId: 'ai_pump_free',
+    token: { ...validPumpToken, buys5m: 10, sells5m: 20, kolSignals: [] },
+    config: v2,
+    metrics: baseMetrics,
+    alreadyOpen: false,
+    respectsTerminalFilters: false,
+  });
+  assert.equal(netSellingBot4.passed, false);
+  assert.ok(netSellingBot4.reasons.some((r) => /Pression vendeuse IA Libre/i.test(r)));
+
+  // 4. Prompt includes Δ5m when priceChange5mPct is available
+  const promptWithDelta = buildArenaBotPrompt({
+    botId: 'ai_pump_free',
+    token: { ...validPumpToken, priceChange5mPct: 24.6 },
+    stage: 'SOON',
+    lessons: [],
+    recentTrades: [],
+    metrics: baseMetrics,
+  });
+  assert.match(promptWithDelta[1].content, /Δ5m \+24\.6%/);
 });
 
 

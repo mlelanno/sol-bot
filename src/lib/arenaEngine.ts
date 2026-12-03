@@ -195,7 +195,7 @@ export function createArenaV2Config(botId?: BotSlotId): TraderConfig {
       maxSnipersHoldingPct: 30,
       maxBundlesHoldingPct: 20,
       minVolumeUsd: 7500,
-      minMarketCapUsd: 12000,
+      minMarketCapUsd: 10000,
     },
     migrated: {
       minMarketCapUsd: 18000,
@@ -294,7 +294,10 @@ export function parseAiArenaDecision(
     const tp2TargetMcUsd = Math.round(
       clamp(parsed.tp2TargetMcUsd, 25_000, 350_000, config.tp2TargetMcUsd)
     );
-    const stopLossPct = Math.round(clamp(parsed.stopLossPct, -40, -15, -26));
+    const minSlAllowed = Math.min(-15, Math.max(-40, config.botSlMaxPct ?? -28));
+    const maxSlAllowed = Math.min(-12, Math.max(minSlAllowed, config.botSlMinPct ?? -15));
+    const fallbackSl = Math.max(minSlAllowed, Math.min(maxSlAllowed, -24));
+    const stopLossPct = Math.round(clamp(parsed.stopLossPct, minSlAllowed, maxSlAllowed, fallbackSl));
     const timeStopMinutes = Math.round(
       clamp(parsed.timeStopMinutes, 4, 15, config.timeStopMinutes)
     );
@@ -512,7 +515,11 @@ export function evaluateAiBotPreSafetyGate(params: {
     reasons.push(`Ratio Liq/MC anormal (${liqMcRatioPct.toFixed(0)}% > 115%)`);
   }
 
-  // Anti-junk activity floor for Bot 4 AI Libre (free of Terminal age/MC brackets, never buys dead micro-illiquid dust)
+  if (typeof token.priceChange5mPct === 'number' && token.priceChange5mPct <= -25) {
+    reasons.push(`Chute 5m brutale (${token.priceChange5mPct.toFixed(1)}% <= -25%)`);
+  }
+
+  // Anti-junk activity floor for Bot 4 AI Libre (free of Terminal age/MC brackets, never buys dead micro-illiquid dust or capitulating dumps)
   if (!respectsTerminalFilters) {
     if (token.marketCapUsd < 6000) {
       reasons.push(`MC trop faible pour IA Libre ($${Math.round(token.marketCapUsd)} < $6,000)`);
@@ -522,6 +529,10 @@ export function evaluateAiBotPreSafetyGate(params: {
     }
     if (token.buys5m < 8 && token.kolSignals.length === 0) {
       reasons.push(`Activité 5m trop faible (${token.buys5m} buys < 8)`);
+    }
+    if (token.sells5m >= 5 && token.buys5m < token.sells5m && token.kolSignals.length === 0) {
+      const ratio = (token.buys5m / token.sells5m).toFixed(2);
+      reasons.push(`Pression vendeuse IA Libre (B/S ${ratio}x < 1.00x)`);
     }
     if (token.volume5mUsd < 1000 && token.kolSignals.length === 0) {
       reasons.push(`Volume 5m trop faible ($${Math.round(token.volume5mUsd)} < $1,000)`);
@@ -691,12 +702,16 @@ export function buildArenaBotPrompt(params: {
     '{"decision":"BUY"|"VETO","allocationPct":2-10,"tp1Multiple":1.5-3.5,"tp2TargetMcUsd":35000-250000,"stopLossPct":-28 à -15,"timeStopMinutes":4-12,"reasoning":"1-2 phrases en français expliquant ton choix et le lien avec le flux/bougies ou tes leçons"}.';
 
   const ohlcvLine = ohlcv ? `\n- Bougies 1m OHLCV: ${ohlcv.summary}` : '';
+  const delta5mText =
+    typeof token.priceChange5mPct === 'number'
+      ? ` | Δ5m ${token.priceChange5mPct >= 0 ? '+' : ''}${token.priceChange5mPct.toFixed(1)}%`
+      : '';
 
   const userContent =
     `Portefeuille actuel: ${metrics.solBalance.toFixed(4)} SOL · Winrate ${metrics.winratePct.toFixed(1)}% · PnL ${metrics.totalPnlSol >= 0 ? '+' : ''}${metrics.totalPnlSol.toFixed(4)} SOL.\n` +
     `Candidat $${token.ticker} (${token.name}) | Stage: ${stage} | DEX: ${token.dexId || token.launchpad}\n` +
     `- Âge: ${token.ageMinutes.toFixed(1)}m | MC: $${Math.round(token.marketCapUsd).toLocaleString()} | Liq: $${Math.round(token.liquidityUsd).toLocaleString()} (Liq/MC ${liqMcRatio}%)\n` +
-    `- Flux 5m: Vol $${Math.round(token.volume5mUsd).toLocaleString()} | Buys/Sells: ${token.buys5m}/${token.sells5m} (B/S ${bsRatio}x)${ohlcvLine}\n` +
+    `- Flux 5m: Vol $${Math.round(token.volume5mUsd).toLocaleString()} | Buys/Sells: ${token.buys5m}/${token.sells5m} (B/S ${bsRatio}x)${delta5mText}${ohlcvLine}\n` +
     `- Sécurité RugCheck: Top10 ${token.top10HoldersPct.toFixed(1)}% | Dev ${token.devHoldingPct ?? 0}% | Snipers ${token.snipersHoldingPct ?? 0}% | Bundles ${token.bundlesHoldingPct ?? 0}% | LP Locked ${token.lpLockedPct ?? 'N/A'}%\n` +
     `- Score Quant ${token.agentScore}/100 | KOLs: ${token.kolSignals.length} | X: ${token.twitterPulse?.xUrl || 'aucun'}\n` +
     `Derniers trades: ${recentClosed || 'aucun trade fermé'}.\n` +

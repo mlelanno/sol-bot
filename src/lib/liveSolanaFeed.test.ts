@@ -7,6 +7,7 @@ import {
   computeRealNarrativeAndScore,
   fetchLiveTokenPrices,
   fetchLiveWalletSwapsFromRpc,
+  fetchPoolOhlcvCandles,
   fetchRugCheckReport,
   mapDexAndGeckoToTrenchToken,
   startPumpPortalStream,
@@ -571,6 +572,82 @@ test('startPumpPortalStream recovers automatically from stalled connect timeouts
     assert.ok(instances.length >= 3, `expected onerror to schedule reconnect, got ${instances.length}`);
   } finally {
     stop();
+  }
+});
+
+test('fetchPoolOhlcvCandles deduplicates concurrent fetches, negative-caches empty ohlcv_list, and maps priceChange5mPct', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+
+  try {
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      await new Promise((r) => setTimeout(r, 20));
+      return new Response(
+        JSON.stringify({ data: { attributes: { ohlcv_list: [] } } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const pool = `EmptyOhlcvPool_${Date.now()}`;
+    const [a, b, c] = await Promise.all([
+      fetchPoolOhlcvCandles(pool),
+      fetchPoolOhlcvCandles(pool),
+      fetchPoolOhlcvCandles(pool),
+    ]);
+    assert.deepEqual(a, []);
+    assert.deepEqual(b, []);
+    assert.deepEqual(c, []);
+
+    // One initial fetch + one backoff retry on empty list within that single deduped flight = 2 calls max
+    const callsAfterFirstWave = fetchCalls;
+    assert.ok(callsAfterFirstWave <= 2, `expected <= 2 deduped calls, got ${callsAfterFirstWave}`);
+
+    // Subsequent immediate calls hit the 25s negative cache (0 additional network calls)
+    const d = await fetchPoolOhlcvCandles(pool);
+    assert.deepEqual(d, []);
+    assert.equal(fetchCalls, callsAfterFirstWave);
+
+    // priceChange5mPct maps from DexScreener priceChange.m5 and Gecko price_change_percentage.m5
+    const now = Date.now();
+    const dexTok = mapDexAndGeckoToTrenchToken({
+      mint: 'DeltaDexMint1111111111111111111111111111pump',
+      nowMs: now,
+      pair: {
+        dexId: 'pumpfun',
+        priceUsd: '0.00002',
+        priceChange: { m5: -27.4 },
+        marketCap: 20_000,
+        liquidity: { usd: 8_000 },
+        volume: { m5: 12_000 },
+        txns: { m5: { buys: 30, sells: 25 } },
+        pairCreatedAt: now - 120_000,
+      },
+      rug: null,
+    });
+    assert.equal(dexTok.priceChange5mPct, -27.4);
+
+    const geckoTok = mapDexAndGeckoToTrenchToken({
+      mint: 'DeltaGeckoMint11111111111111111111111111pump',
+      nowMs: now,
+      gecko: {
+        id: 'solana_PoolG',
+        attributes: {
+          address: 'PoolG',
+          name: 'GKO / SOL',
+          base_token_price_usd: '0.00002',
+          market_cap_usd: '16000',
+          reserve_in_usd: '7000',
+          price_change_percentage: { m5: '18.6' },
+          volume_usd: { m5: '9000' },
+          transactions: { m5: { buys: 24, sells: 10 } },
+        },
+      },
+      rug: null,
+    });
+    assert.equal(geckoTok.priceChange5mPct, 18.6);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
 

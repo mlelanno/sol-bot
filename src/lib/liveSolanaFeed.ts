@@ -148,6 +148,7 @@ export interface GeckoPoolRaw {
     market_cap_usd?: string | null;
     reserve_in_usd?: string;
     volume_usd?: { m5?: string; h1?: string; h6?: string; h24?: string };
+    price_change_percentage?: { m5?: string; h1?: string };
     transactions?: {
       m5?: { buys?: number; sells?: number; buyers?: number; sellers?: number; unique_traders?: number };
     };
@@ -165,6 +166,7 @@ export interface DexPairRaw {
   pairAddress?: string;
   baseToken?: { address?: string; name?: string; symbol?: string };
   priceUsd?: string;
+  priceChange?: { m5?: number; h1?: number };
   txns?: { m5?: { buys?: number; sells?: number } };
   volume?: { m5?: number; h1?: number; h6?: number; h24?: number };
   liquidity?: { usd?: number };
@@ -499,6 +501,11 @@ export function mapDexAndGeckoToTrenchToken(params: {
   );
   const buys5m = Number(pair?.txns?.m5?.buys ?? ga?.transactions?.m5?.buys ?? 0);
   const sells5m = Number(pair?.txns?.m5?.sells ?? ga?.transactions?.m5?.sells ?? 0);
+  const rawPriceChange5m = pair?.priceChange?.m5 ?? (ga?.price_change_percentage?.m5 !== undefined ? Number(ga.price_change_percentage.m5) : undefined);
+  const priceChange5mPct =
+    rawPriceChange5m !== undefined && Number.isFinite(Number(rawPriceChange5m))
+      ? Number(Number(rawPriceChange5m).toFixed(2))
+      : undefined;
   const uniqueTraders5m = Number(ga?.transactions?.m5?.unique_traders ?? buys5m + sells5m);
 
   // DexScreener frequently omits `liquidity.usd` on pre-migration Pump.fun bonding curves;
@@ -585,6 +592,7 @@ export function mapDexAndGeckoToTrenchToken(params: {
     totalFeesSol,
     buys5m,
     sells5m,
+    priceChange5mPct,
     top10HoldersPct,
     bundledWallets,
     devHoldingPct,
@@ -782,50 +790,73 @@ export async function fetchLiveTokenPrices(
   return out;
 }
 
-const ohlcvCache = new Map<string, { fetchedAt: number; candles: OhlcvCandle[] }>();
+const ohlcvCache = new Map<string, { fetchedAt: number; ttlMs: number; candles: OhlcvCandle[] }>();
+const inFlightOhlcvByPool = new Map<string, Promise<OhlcvCandle[]>>();
 
 export async function fetchPoolOhlcvCandles(poolAddress: string): Promise<OhlcvCandle[]> {
   if (!poolAddress) return [];
   const cached = ohlcvCache.get(poolAddress);
-  if (cached && Date.now() - cached.fetchedAt < 35_000) {
+  if (cached && Date.now() - cached.fetchedAt < cached.ttlMs) {
     return cached.candles;
   }
-
-  const url = `https://api.geckoterminal.com/api/v2/networks/solana/pools/${encodeURIComponent(poolAddress)}/ohlcv/minute?aggregate=1&limit=36`;
-  let res = await fetchJsonWithTimeout<{
-    data?: { attributes?: { ohlcv_list?: number[][] } };
-  }>(url, 4500);
-
-  if (!res?.data?.attributes?.ohlcv_list?.length) {
-    await new Promise((r) => setTimeout(r, 750));
-    res = await fetchJsonWithTimeout<{
-      data?: { attributes?: { ohlcv_list?: number[][] } };
-    }>(url, 4500);
+  const existingFlight = inFlightOhlcvByPool.get(poolAddress);
+  if (existingFlight) {
+    return existingFlight;
   }
 
-  const rawList = res?.data?.attributes?.ohlcv_list || [];
-  const candles: OhlcvCandle[] = rawList
-    .filter((row) => Array.isArray(row) && row.length >= 6)
-    .map((row) => ({
-      time: Number(row[0]),
-      open: Number(row[1]),
-      high: Number(row[2]),
-      low: Number(row[3]),
-      close: Number(row[4]),
-      volume: Number(row[5]),
-    }))
-    .filter((c) => Number.isFinite(c.open) && Number.isFinite(c.close) && c.close > 0)
-    .sort((a, b) => a.time - b.time);
+  const promise = (async () => {
+    const url = `https://api.geckoterminal.com/api/v2/networks/solana/pools/${encodeURIComponent(poolAddress)}/ohlcv/minute?aggregate=1&limit=36`;
+    let res = await fetchJsonWithTimeout<{
+      data?: { attributes?: { ohlcv_list?: number[][] } };
+    }>(url, 4500);
 
-  if (candles.length > 0) {
-    ohlcvCache.set(poolAddress, { fetchedAt: Date.now(), candles });
+    if (!res?.data?.attributes?.ohlcv_list?.length && Date.now() >= geckoBackoffUntil) {
+      await new Promise((r) => setTimeout(r, 750));
+      res = await fetchJsonWithTimeout<{
+        data?: { attributes?: { ohlcv_list?: number[][] } };
+      }>(url, 4500);
+    }
+
+    const rawList = res?.data?.attributes?.ohlcv_list || [];
+    const candles: OhlcvCandle[] = rawList
+      .filter((row) => Array.isArray(row) && row.length >= 6)
+      .map((row) => ({
+        time: Number(row[0]),
+        open: Number(row[1]),
+        high: Number(row[2]),
+        low: Number(row[3]),
+        close: Number(row[4]),
+        volume: Number(row[5]),
+      }))
+      .filter((c) => Number.isFinite(c.open) && Number.isFinite(c.close) && c.close > 0)
+      .sort((a, b) => a.time - b.time);
+
+    if (candles.length > 0) {
+      ohlcvCache.set(poolAddress, { fetchedAt: Date.now(), ttlMs: 35_000, candles });
+      if (ohlcvCache.size > 60) {
+        const oldest = ohlcvCache.keys().next().value;
+        if (oldest) ohlcvCache.delete(oldest);
+      }
+      return candles;
+    }
+
+    // Negative-cache misses for 25s so Bot 1..4 don't spam GeckoTerminal with 8 requests on a fresh pool
+    ohlcvCache.set(poolAddress, {
+      fetchedAt: Date.now(),
+      ttlMs: 25_000,
+      candles: cached?.candles || [],
+    });
     if (ohlcvCache.size > 60) {
       const oldest = ohlcvCache.keys().next().value;
       if (oldest) ohlcvCache.delete(oldest);
     }
-    return candles;
-  }
-  return cached?.candles || [];
+    return cached?.candles || [];
+  })().finally(() => {
+    inFlightOhlcvByPool.delete(poolAddress);
+  });
+
+  inFlightOhlcvByPool.set(poolAddress, promise);
+  return promise;
 }
 
 export async function fetchSingleLiveToken(
