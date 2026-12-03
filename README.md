@@ -1,113 +1,340 @@
-# TrenchDesk — Solana Autonomous Quant Fund (Paper Desk)
+<div align="center">
 
-> **Avertissement exécution :** **données de marché réelles, exécution simulée**. Ce terminal consomme des flux Solana temps réel (GeckoTerminal, DexScreener, RugCheck, PumpPortal, RPC Helius) et simule la prise de position, le slippage AMM, les frais DEX 1 % et les tips Jito en **paper trading** uniquement. Aucune clé privée de wallet et aucune transaction on-chain signée ne sont exécutées.
+<img src="docs/images/hero-banner.jpg" alt="TrenchDesk — Solana Autonomous Quant Fund" width="100%" />
+
+# TrenchDesk — Solana Autonomous Quant Fund
+
+**Terminal quantitatif autonome pour les micro-caps Pump.fun & PumpSwap sur Solana**  
+*Arène parallèle à 4 moteurs · Validation Jupiter Round-Trip · Décodage Bonding Curve on-chain · Copy-trading sub-seconde & Mirror Sell · Auto-apprentissage Walk-Forward 60/40 OOS*
+
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](tsconfig.json)
+[![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](package.json)
+[![React 19](https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=black)](src/App.tsx)
+[![Tests](https://img.shields.io/badge/Tests_Unitaires-87_Pass%C3%A9s-10B981?style=for-the-badge)](src/lib)
+[![Mode](https://img.shields.io/badge/Ex%C3%A9cution-Paper_Trading_R%C3%A9aliste-F59E0B?style=for-the-badge)](#clause-de-simulation--s%C3%A9curit%C3%A9)
+
+</div>
 
 ---
 
-## Architecture Réelle (TypeScript / Express / React)
-
-Le projet repose sur un monorepo Node.js + TypeScript exécuté sur le port **`3000`** :
-
-- **`server.ts`** : serveur Express HTTP + middleware Vite (dev) / static `dist/` (prod), WebSocket PumpPortal, boucle de scan live 24s, surveillance rapide des positions ouvertes 10s, boucle Lab Auto-IA toutes les 3 minutes + post-trade, et persistance atomique sur `data/paper_ledger.json`.
-- **`src/lib/tradingEngine.ts`** : Risk Guard, hiérarchie du capital (Tier S / A / B + réserve verrouillée 50 %), Stop-Loss dynamique, paliers de sortie (TP1/TP2/Time-Stop, sans trailing stop), coût d'exécution AMM + Jito, validation de cohérence prix/MC multi-paires (`validatePositionPriceTick`), et calcul de métriques portefeuille.
-- **`src/lib/liveSolanaFeed.ts`** : agrégation GeckoTerminal (`new_pools`, `trending_pools`, `ohlcv/minute`, `trades`), DexScreener (`tokens/v1/solana`), RugCheck (`>= 5` détenteurs valides requis), PumpPortal WebSocket (avec backoff exponentiel), et lecture RPC Solana (`getSignaturesForAddress` + `getTransaction`).
-- **`src/lib/selfLearningEngine.ts`** : capture des trajectoires **sans lookahead** (caractéristiques figées à `t=0`), découpage chronologique **60 % Train / 40 % Out-of-Sample (OOS)**, simulation réaliste de stratégies challengers, diagnostic par tranche de Market Cap, et rapport quotidien Markdown.
-- **`src/lib/llmJudge.ts`** : client OpenAI-compatible pour FreeLLMAPI (`http://127.0.0.1:3001/v1`), normalisation JSON stricte et tracker de **backoff progressif (`6m -> 12m -> 24m -> 60m`)** en cas de HTTP 429 ou d'indisponibilité, sans jamais bloquer le moteur quantitatif local.
-- **`src/lib/ledgerPersistence.ts`** : chargement/sauvegarde atomique de `data/paper_ledger.json`, incluant la persistance des mints évalués (TTL 1h).
-- **`src/App.tsx` & `src/components/*`** : interface React 19 + Tailwind CSS v4 (Orbit 5-Agents, Trenches `<10m`, Positions & Paliers, Copytrade & Solscan, J7Tracker & AI, Lab Auto-IA Train/OOS, Config & Backoff FreeLLMAPI).
+> [!WARNING]
+> **Données de marché réelles, exécution simulée.**  
+> TrenchDesk consomme des flux Solana en temps réel (**PumpPortal WebSocket**, **RPC Solana / Helius**, **Jupiter Quote API**, **DexScreener**, **GeckoTerminal**, **RugCheck**) et simule les entrées/sorties avec friction réaliste (**impact prix AMM Jupiter / liquidité, frais DEX 1 %, tips Jito, latence et calibration post-trade à +10 s**) dans un ledger paper (`data/paper_ledger.json`). **Aucune clé privée de wallet n'est stockée ni utilisée pour signer on-chain.**
 
 ---
 
-## Installation & Démarrage
+## Sommaire
+
+1. [Vue d'ensemble & Captures de l'interface](#vue-densemble--captures-de-linterface)
+2. [Architecture & Pipeline Temps Réel](#architecture--pipeline-temps-r%C3%A9el)
+3. [L'Arène 4 Bots en Parallèle](#lar%C3%A8ne-4-bots-en-parall%C3%A8le)
+4. [Moteur d'Exécution Réaliste, Anti-Honeypot & Capture des Runners](#moteur-dex%C3%A9cution-r%C3%A9aliste-anti-honeypot--capture-des-runners)
+5. [Copy-Trading Événementiel, Qualité KOL & Mirror Sell](#copy-trading-%C3%A9v%C3%A9nementiel-qualit%C3%A9-kol--mirror-sell)
+6. [Lab Auto-IA : Backtest Chronologique 60/40 OOS](#lab-auto-ia--backtest-chronologique-6040-oos)
+7. [Cartographie Complète des Modules](#cartographie-compl%C3%A8te-des-modules)
+8. [Installation, Configuration (`.env`) & Déploiement](#installation-configuration-env--d%C3%A9ploiement)
+9. [Référence Complète de l'API REST & Webhook](#r%C3%A9f%C3%A9rence-compl%C3%A8te-de-lapi-rest--webhook)
+10. [Sécurité, Tests (`87/87`) & Limites Actuelles](#s%C3%A9curit%C3%A9-tests-8787--limites-actuelles)
+
+---
+
+## Vue d'ensemble & Captures de l'interface
+
+TrenchDesk réunit dans un cockpit unique le suivi de **1 897+ wallets KOL Solana**, le filtrage multi-sources des lancements Pump.fun / PumpSwap (`New`, `Soon`, `Migrated`), une arène de compétition à **4 portefeuilles isolés** (`2.00 SOL` chacun par défaut), et un laboratoire d'auto-évolution quantitative.
+
+### Arène 4 Bots — Classement Live, Équité & Tape KOL
+
+<p align="center">
+  <img src="docs/images/ui-arena-dark.png" alt="TrenchDesk Arène 4 Bots (Dark Mode)" width="100%" />
+</p>
+
+<details>
+<summary>Voir la galerie complète des autres vues du terminal (Agent Orbit, Trenches &lt;10m, Lab Auto-IA, Agents &amp; Risk Guard, Mode Clair)</summary>
+
+<br />
+
+| Agent Orbit (5 Agents & Capital Hierarchy) | Scanner Trenches `<10m` (New · Soon · Migrated) |
+|---|---|
+| <img src="docs/images/ui-agent-orbit.png" alt="Agent Orbit" width="100%" /> | <img src="docs/images/ui-trenches.png" alt="Trenches Live" width="100%" /> |
+
+| Lab Auto-IA (Split 60% Train / 40% OOS) | Agents & Risk Guard (Filtres Terminal & Backoff LLM) |
+|---|---|
+| <img src="docs/images/ui-learning-lab.png" alt="Lab Auto-IA" width="100%" /> | <img src="docs/images/ui-agents-config.png" alt="Agents et Risk Guard" width="100%" /> |
+
+| Arène 4 Bots (Thème Clair) |
+|---|
+| <img src="docs/images/ui-arena-light.png" alt="Arène Thème Clair" width="100%" /> |
+
+</details>
+
+---
+
+## Architecture & Pipeline Temps Réel
+
+```mermaid
+flowchart LR
+    subgraph Feeds["Flux Solana Temps Réel"]
+        PP["PumpPortal WS\n(NewToken / AccountTrade / TokenTrade)"]
+        HEL["Helius Webhook\n(/webhook BUY & SELL)"]
+        GT["GeckoTerminal + DexScreener\n(Scan 24s / Bougies 1m)"]
+        RC["RugCheck API\n(Holders / Bundlers / LP)"]
+    end
+
+    subgraph Guard["Pré-Exécution & Anti-Honeypot"]
+        FAST["fastCopyTrade.ts\nLatency <=12s · Anti-Chase <=+25%\nWallet WR 20t >= 40%"]
+        JUP["jupiterQuote.ts\nRound-Trip SOL->Tok->SOL\nVeto Honeypot & Impact Réel"]
+        SYB["Audit On-Chain / Sybil\nExclusion Meteora DYN2\nRatio Liq/MC <= 115%"]
+    end
+
+    subgraph Arena["Arène 4 Moteurs Parallèles (4 x 2.00 SOL)"]
+        B1["Bot 1 · Baseline\nDéterministe + ML Brackets"]
+        B2["Bot 2 · IA + Post-Mortem\nLeçons réflexives"]
+        B3["Bot 3 · Terminal + Veto IA\nJuge LLM + Sizing"]
+        B4["Bot 4 · IA Libre Pump\nHors fenêtre stricte"]
+    end
+
+    subgraph Monitor["Surveillance 2s & Sorties"]
+        PRC["Prix Prioritaires (2s)\n1. PumpPortal TokenTrade (<2.5s)\n2. PDA BondingCurve RPC (206B)\n3. DexScreener fallback"]
+        EXIT["Sorties & Protections\nTP1 · Breakeven · Profit Lock 0.72\nRunners jusqu'à 20x · Mirror KOL Sell"]
+        CAL["Calibration Slippage (+10s)\nslippage_calibration.json"]
+    end
+
+    subgraph Lab["Lab Auto-IA (3m + Post-Trade)"]
+        REP["Replay Chronologique\nkolArrivals sans lookahead\n4 slots concurrents"]
+        OOS["Split 60% Train / 40% OOS\nChallengers dont asymmetric_runner"]
+    end
+
+    PP --> FAST
+    HEL --> FAST
+    GT --> SYB
+    RC --> SYB
+    FAST --> JUP
+    SYB --> JUP
+    JUP --> Arena
+    Arena --> PRC
+    PRC --> EXIT
+    EXIT --> CAL
+    EXIT --> Lab
+    OOS -.->|"Promotion si OOS >= 30 trades"| B1
+```
+
+---
+
+## L'Arène 4 Bots en Parallèle
+
+Chaque candidat validé par le pipeline est évalué **au même instant et sur les mêmes données** par quatre stratégies indépendantes aux portefeuilles isolés (`2.00 SOL` chacun par défaut) :
+
+| Bot | Identifiant | Architecture | Filtres & Particularités |
+|---|---|---|---|
+| **Bot 1 · Actuel** | `baseline` | **100 % Déterministe** | Filtres Terminal stricts (`New <= 1.5m`, `Soon <= 45m`, `Migrated`), hiérarchie de capital (`Tier S / A / B`), calibration ML des tranches de Market Cap. |
+| **Bot 2 · IA + Post-Mortem** | `ai_postmortem` | **LLM + Mémoire Réflexive** | Injecte jusqu'à 8 leçons post-mortem générées après ses propres trades clôturés pour éviter de répéter les mêmes pièges. |
+| **Bot 3 · Terminal + Veto IA** | `ai_terminal_veto` | **Filtres Terminal + Juge IA** | Respecte les bornes du Terminal tout en laissant le LLM poser un veto, ajuster la taille (`maxPositionPct` jusqu'à `25 %`) et le Stop-Loss. |
+| **Bot 4 · IA Libre Pump** | `ai_pump_free` | **Exploration hors fenêtre** | Peut évaluer des tokens Pump.fun / PumpSwap hors fenêtre d'âge stricte du Terminal, tout en restant protégé par le Risk Guard, RugCheck et Jupiter. |
+
+> [!NOTE]
+> **Gestion propre des quotas LLM :** Si `FreeLLMAPI` atteint sa limite ou renvoie un HTTP 429, `freeLlmTracker` active un **backoff progressif (`6m → 12m → 24m → 60m`)**. Les 3 bots IA mettent leurs achats en pause sans basculer silencieusement sur du local, tandis que **Bot 1 (Baseline)** et la surveillance des positions ouvertes continuent `24/7`.
+
+---
+
+## Moteur d'Exécution Réaliste, Anti-Honeypot & Capture des Runners
+
+<p align="center">
+  <img src="docs/images/runner-shield.jpg" alt="Protection des Runners et Paliers de Sortie" width="100%" />
+</p>
+
+### 1. Double validation Jupiter Round-Trip (`src/lib/jupiterQuote.ts`)
+Avant tout achat réel ou paper, TrenchDesk interroge l'API Jupiter (`lite-api.jup.ag/swap/v1/quote` avec fallback `quote-api.jup.ag/v6/quote`, cache TTL `10 s`) :
+- Simule **`SOL -> Token`** sur la taille envisagée, puis **`Token -> SOL`** sur la quantité exacte de tokens reçus.
+- **Veto Honeypot asymétrique** : si l'achat cote mais que la revente ne trouve aucune route (`NO_ROUTE`).
+- **Veto Pool Mort** : si un token déjà `MIGRATED` ne possède aucune route Jupiter.
+- **Plafond de friction aller-retour** : rejet au-delà de **`9.5 %`** de perte aller-retour sur `MIGRATED` (ou **`14.5 %`** sur `BONDING_CURVE`), hors frais fixes Jito.
+- **Calibrage réel du slippage d'entrée** : le prix d'entrée paper applique `Math.max(slippageHeuristique, buyPriceImpactPct + 0.8%)`.
+
+### 2. Prix On-Chain Directs & Boucle Rapide `2 secondes` (`src/lib/onChainPoolPrice.ts`)
+La boucle de surveillance des positions ouvertes tourne toutes les **`2 000 ms`** selon une chaîne de priorité stricte :
+1. **PumpPortal WebSocket `subscribeTokenTrade`** (abonnements dynamiques synchronisés sur les positions ouvertes, fraîcheur `< 2.5 s`).
+2. **Décodage binaire on-chain de la Bonding Curve Pump.fun** : dérivation Ed25519 pure TypeScript du PDA `["bonding-curve", mint]` et lecture batchée `getMultipleAccounts` des **206 octets** du compte (discriminateur `17b7f83760d8ac60`, `virtualTokenReserves`, `virtualSolReserves`, flag `complete`).
+3. **DexScreener en repli** (throttlé `>= 4 s` et filtré par `validatePositionPriceTick` pour écarter les anomalies multi-paires).
+
+### 3. Capture Asymétrique des Runners (`src/lib/tradingEngine.ts`)
+Pour éviter de couper les `10x–20x` prématurément tout en sécurisant les gains :
+- **TP1 partiel** (`1.75x`, vente de `60 %` par défaut) puis activation immédiate d'un **Breakeven Stop** sur le reste de la position.
+- **Plafond moonbag relevé à `20x`** (au lieu d'une coupe brutale à `5x`) pour laisser le reliquat atteindre `TP2` (`$55k`–`$110k+` MC).
+- **Peak Giveback Lock adaptatif** : conserve `58 %` du pic au-dessus de `+120 %`, puis resserre automatiquement à **`72 %` du pic** dès que `peakPnl >= +350 %`.
+- **Early Bleed Cut & Time-Stop** : coupe rapide des positions inertes ou en hémorragie avant dérive vers le Stop-Loss maximal.
+
+### 4. Calibration Empirique du Slippage (`src/lib/slippageCalibration.ts`)
+Après chaque vente paper (auto, manuelle ou mirror sell), un contrôle différé de **`+10 secondes`** compare le prix de sortie simulé à la trajectoire réelle du marché et journalise les écarts dans `data/slippage_calibration.json`.
+
+---
+
+## Copy-Trading Événementiel, Qualité KOL & Mirror Sell
+
+Le module `src/lib/fastCopyTrade.ts` combiné à `src/lib/walletQuality.ts` transforme chaque alerte **PumpPortal `accountTrade`** ou **Helius `/webhook`** en décision sous la seconde :
+
+| Garde-fou | Règle appliquée | Objectif |
+|---|---|---|
+| **Latency Kill Switch** | Rejet si le signal a plus de **`12 secondes`** de retard | Éviter d'acheter le sommet après diffusion publique |
+| **Anti-Chase Kill Switch** | Rejet si le prix a déjà pris **`> +25 %`** depuis le fill du KOL | Ne pas servir d'exit liquidity |
+| **Mise KOL minimale** | Exige **`>= 0.15 SOL`** (Tier 1) ou **`>= 0.25 SOL`** | Filtrer les achats poussière / appâts |
+| **Qualité Glissante (`20 trades`)** | Rejet si `rollingTradesCount >= 4` et **`WR < 40 %`** | Couper automatiquement les wallets *farmers* |
+| **Mirror KOL Sell** | Correspondance stricte par adresse (`kolAddresses`) — vend **`100 %`** si seul KOL ou post-TP1, **`60 %`** si multi-KOL pré-TP1 | Sortir avant le dump en cascade |
+
+---
+
+## Lab Auto-IA : Backtest Chronologique 60/40 OOS
+
+Le moteur `src/lib/selfLearningEngine.ts` rejoue les tokens réellement observés toutes les **3 minutes** et après clôture de trade :
+- **Anti-Lookahead strict (`kolArrivals`)** : chaque arrivée KOL est horodatée puis reconstruite uniquement avec les signaux antérieurs à chaque point de prix (`reconstructKolSignalsAt`).
+- **Simulation réaliste à 4 slots concurrents** : utilise la même hiérarchie de capital (`computeCapitalHierarchy`) et les mêmes paliers (`classifyConvictionTier`) que le live, en mesurant le **Max Drawdown corrélé** sur positions simultanées.
+- **Découpage Walk-Forward `60 % Train / 40 % Out-of-Sample (OOS)`** dès `>= 10` tokens rejouables.
+- **Stratégies Challengers intégrées** : `tight_sniper`, `runner_breath`, **`asymmetric_runner`** (Liquidité `>= $8k`, `B/S >= 1.35x`, `TP2 $110k MC`), `sniper_fresh`, `fast_derisk`, et un **Mutant Continu**.
+- **Garde de promotion** : l'auto-promotion sur le live exige au moins **`30` trades OOS** et un gain composite positif après frais.
+
+---
+
+## Cartographie Complète des Modules
+
+### Backend & Moteurs Quant (`server.ts` & `src/lib/`)
+
+| Fichier | Responsabilité |
+|---|---|
+| `server.ts` | Serveur Express port `3000`, Vite dev / `dist/` prod, boucle scan `24s`, surveillance `2s`, Lab `3m`, arène 4 bots, webhook Helius |
+| `src/lib/tradingEngine.ts` | Risk Guard, hiérarchie du capital (réserve `50 %`), `maxPositionPct`, SL dynamique, paliers TP1/TP2/Profit Lock `20x`, métriques portefeuille |
+| `src/lib/arenaEngine.ts` | Orchestration des 4 bots, prompts IA enrichis (coût Jupiter + winrate KOL), sanitisation anti-injection de prompt (`ticker` / `name`) |
+| `src/lib/jupiterQuote.ts` | Cotation aller-retour `SOL -> Token -> SOL` via Jupiter API, détection honeypot & calcul du `priceImpactPct` réel |
+| `src/lib/onChainPoolPrice.ts` | Dérivation PDA Ed25519 pure JS/Node et décodage binaire `206B` des réserves Bonding Curve Pump.fun via RPC |
+| `src/lib/fastCopyTrade.ts` | Filtre sub-seconde (`Latency <= 12s`, `Anti-Chase <= +25%`, quality gate) et logique `Mirror KOL Sell` |
+| `src/lib/walletQuality.ts` | Calcul du winrate glissant sur les `20` derniers trades par adresse exacte (sans confusion d'alias homonymes) |
+| `src/lib/liveSolanaFeed.ts` | PumpPortal WebSocket (`NewToken`, `Migration`, `AccountTrade`, `TokenTrade`), GeckoTerminal, DexScreener, RugCheck, X-Ray RPC |
+| `src/lib/selfLearningEngine.ts` | Capture de trajectoires `kolArrivals`, simulateur 4 slots, split 60/40 OOS, challengers (`asymmetric_runner`), rapports Markdown |
+| `src/lib/slippageCalibration.ts` | Audit post-exécution à `+10 s` comparant slippage simulé et prix observé (`data/slippage_calibration.json`) |
+| `src/lib/llmJudge.ts` | Client unifié FreeLLMAPI / Ollama / Gemini / OpenRouter / xAI + backoff progressif automatique |
+| `src/lib/apiAuth.ts` | Middleware d'authentification `x-api-key` (`DASHBOARD_API_KEY`) et validation secret webhook (`HELIUS_WEBHOOK_SECRET`) |
+| `src/lib/ledgerPersistence.ts` | Chargement & écriture atomique de `data/paper_ledger.json` (positions, trades, equity, replay samples, arène 4 bots) |
+
+### Frontend (`src/App.tsx` & `src/components/`)
+
+- `ArenaView.tsx` — Classement live des 4 bots, courbe d'équité comparative, exports `.md` / `.json` & reset `4 × 2 SOL`
+- `AgentSquadView.tsx` — Visualisation **Agent Orbit** (5 agents de décision connectés au cœur) & courbe de réserve `50 %`
+- `TrenchesView.tsx` — Scanner `New / Soon / Migrated`, détail audit holders/sybil, graphique `LiveCandleChart.tsx` & achat manuel paper
+- `PositionsView.tsx` — Positions ouvertes en temps réel (ticks `2s`), PnL net, paliers & ventes partielles/totales
+- `CopytradeSolscanView.tsx` — X-Ray on-chain des wallets Solana, gestion Tier 1, import JSON/CSV/TXT
+- `J7NarrativeView.tsx` — Watchlist X ↔ Solana & juge narratif IA
+- `LearningLabView.tsx` — Métriques Walk-Forward 60/40 OOS, comparaison challengers, diagnostic par bracket MC & `Auto-Evolve`
+- `AgentsConfigView.tsx` — Configuration Risk Guard, filtres Terminal, statut serveurs LLM & reset session
+- `WalletTapeSidebar.tsx` — Flux temps réel des `1 897+` wallets suivis avec bouton `Paper Buy` direct
+
+---
+
+## Installation, Configuration (`.env`) & Déploiement
 
 ### Prérequis
-
 - **Node.js 22+** et **npm**
 
-### 1. Installer les dépendances
+### 1. Installation
 
 ```bash
+git clone https://github.com/mlelanno/sol-bot.git
+cd sol-bot
 npm install
+cp .env.example .env
 ```
 
-### 2. Configurer les variables d'environnement
+### 2. Variables d'environnement (`.env`)
 
-Copier `.env.example` vers `.env` et renseigner uniquement les services souhaités (ne jamais commiter `.env`) :
+<details>
+<summary>Voir toutes les variables supportées par <code>.env.example</code> et leur rôle</summary>
 
-```ini
-HELIUS_API_KEY=
-HELIUS_RPC_URL=
-PUMPPORTAL_API_KEY=
-SOL_PRICE_USD=185
-FREELLMAPI_URL=http://127.0.0.1:3001/v1
-FREELLMAPI_API_KEY=
-FREELLMAPI_MODEL=auto
-OLLAMA_URL=http://localhost:11434/api/generate
-OLLAMA_MODEL=qwen3.5:9b
-GEMINI_API_KEY=
-XAI_API_KEY=
-```
-
-### 3. Lancer en développement
-
-```bash
-npm run dev
-```
-
-Le terminal est accessible sur `http://localhost:3000`.
-
-### 4. Compiler & lancer en production (ex: Ubuntu + PM2)
-
-```bash
-npm run build
-NODE_ENV=production ./node_modules/.bin/tsx server.ts
-```
-
-> **Note runtime :** `server.ts` utilise des imports TypeScript ESM sans extension ; exécutez-le via `tsx` (`npm run dev` ou `./node_modules/.bin/tsx server.ts`).
-
----
-
-## Endpoints API (`server.ts`)
-
-| Méthode | Route | Rôle |
+| Variable | Recommandée | Rôle |
 |---|---|---|
-| `GET` | `/health` | Statut serveur, positions, PumpPortal, FreeLLMAPI, Ollama et persistance disque |
-| `GET` | `/api/state` | État complet du dashboard, métriques, positions, trades, tokens live et état FreeLLMAPI/Lab |
-| `POST` | `/api/config` | Mise à jour des règles de risque et du Kill Switch (`botPaused`) |
-| `POST` | `/api/trenches/scan` | Rafraîchissement forcé du flux GeckoTerminal + DexScreener + RugCheck |
-| `POST` | `/api/trenches/:mint/buy` | Ouverture d'un paper trade filtré par `evaluateRiskGuard` |
-| `GET` | `/api/candles/:mint` | Bougies 1m GeckoTerminal + marqueurs d'exécution paper |
-| `POST` | `/api/positions/sync-prices` | Synchronisation des prix DexScreener sur la pool d'entrée et évaluation des sorties |
-| `POST` | `/api/positions/:mint/sell` | Vente manuelle partielle ou totale (données de marché réelles, exécution simulée) |
-| `GET` | `/api/wallet/:address` | Analyse copytrade on-chain RPC + index local (`TIER_1_COPIABLE` / `WATCHLIST` / `FARMER`) |
-| `POST` | `/api/wallets/import` | Import JSON/CSV/TXT de wallets Solana (filtrage EVM `0x...`) |
-| `POST` | `/api/wallets/tier1` | Ajout / retrait de wallets Tier 1 |
-| `POST` | `/api/j7tracker` | Gestion de la watchlist X ↔ Solana |
-| `POST` | `/api/squad/autopilot` | Activation / pause de la boucle autonome 24s |
-| `POST` | `/api/squad/run-cycle` | Exécution d'un cycle d'évaluation 5 agents sur un token live |
-| `POST` | `/api/judge/evaluate` | Évaluation narrative IA (FreeLLMAPI → Ollama → Gemini) |
-| `POST` | `/api/learning/train` | Cycle manuel/auto du Lab Auto-IA (Split 60 % Train / 40 % OOS + backoff FreeLLMAPI) |
-| `POST` | `/api/learning/apply` | Application manuelle d'une stratégie challengée |
-| `POST` | `/api/learning/auto-evolve` | Activation / pause de la promotion automatique OOS (`>= 30` trades OOS requis) |
-| `GET` | `/api/learning/report` | Génération du rapport Markdown de session |
-| `POST` | `/api/freellm/test` | Probe directe `/v1/models` et mise à jour du statut backoff |
-| `POST` | `/api/ollama/test` | Test de connectivité Ollama LAN |
-| `POST` | `/api/ledger/reset` | Réinitialisation de la session paper sur disque |
-| `POST` | `/webhook` | Réception des webhooks Helius |
+| `PUMPPORTAL_API_KEY` | **Oui (Copy-Trade)** | Active l'abonnement WebSocket `accountTrade` sur les wallets suivis |
+| `HELIUS_RPC_URL` | **Oui (RPC 2s)** | RPC Solana dédié pour éviter le rate-limit du endpoint public sur les appels `2s` |
+| `HELIUS_API_KEY` | Optionnelle | Clé API Helius pour parsing et enrichissement |
+| `HELIUS_WEBHOOK_SECRET` | **Recommandée en prod** | Secret vérifié sur `POST /webhook` (`x-helius-webhook-secret` / `authorization`) |
+| `DASHBOARD_API_KEY` | **Recommandée en prod** | Protège toutes les routes `/api/*` via le header `x-api-key` (ouvert en localhost si vide) |
+| `SOL_PRICE_USD` | Optionnelle (`185`) | Prix de référence SOL utilisé pour les conversions et seuils USD |
+| `FREELLMAPI_URL` | Optionnelle | URL OpenAI-compatible pour l'arène IA (`http://127.0.0.1:3001/v1`) |
+| `FREELLMAPI_API_KEY` | Optionnelle | Clé d'accès FreeLLMAPI |
+| `FREELLMAPI_MODEL` | Optionnelle (`auto`) | Modèle sélectionné sur FreeLLMAPI |
+| `OLLAMA_URL` / `OLLAMA_MODEL` | Optionnelle | Inférence locale de secours (`http://localhost:11434/api/generate`) |
+| `GEMINI_API_KEY` | Optionnelle | Juge narratif / fallback cloud Gemini |
+| `XAI_API_KEY` / `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | Optionnelle | Fournisseurs IA alternatifs |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHANNEL_ID` / `TG_*` | Optionnelle | Alertes ou ingestion canaux Telegram |
+| `CLOUDFLARE_TUNNEL_URL` | Optionnelle | URL publique de tunnel pour exposition webhook |
 
----
+</details>
 
-## Tests & Vérifications
+### 3. Lancement Développement & Production
 
 ```bash
-npm run lint
+# Développement (Express + Vite sur http://localhost:3000)
+npm run dev
+
+# Build production & démarrage
 npm run build
-npx tsx --test src/lib/*.test.ts
+npm start
 ```
+
+> [!TIP]
+> Pour un test long de 24h sur serveur Ubuntu (PM2), lancez `npm run build` puis `pm2 start npm --name trenchdesk -- start` afin d'exécuter `server.ts` sur le port `3000` avec persistance automatique dans `data/paper_ledger.json`.
 
 ---
 
-## Sécurité & Clause de Simulation
+## Référence Complète de l'API REST & Webhook
 
-- **données de marché réelles, exécution simulée** : toutes les décisions, tailles, frais, sorties TP/SL et courbes d'équité concernent exclusivement le portefeuille simulé (`data/paper_ledger.json`).
-- Aucun secret ou fichier de session (`.env`, `*.session`) ne doit être présent dans le dépôt ou servi dans `public/` / `dist/`.
+Toutes les routes `/api/*` sont protégées par `DASHBOARD_API_KEY` (si définie) via le header `x-api-key`. La route `/health` reste publique pour le monitoring.
+
+<details>
+<summary>Afficher les 26 endpoints HTTP disponibles</summary>
+
+| Méthode | Route | Description |
+|---|---|---|
+| `GET` | `/health` | Santé serveur, état PumpPortal WS, nombre de wallets trackés, statut LLM et persistance |
+| `GET` | `/api/state` | État complet (arène 4 bots, portefeuille actif, trenches live, positions, trades, Lab Auto-IA) |
+| `POST` | `/api/config` | Mise à jour des règles Risk Guard (`maxPositionPct` jusqu'à `25 %`, filtres Terminal, `botPaused`) |
+| `POST` | `/api/trenches/scan` | Déclenche un scan manuel GeckoTerminal + DexScreener + RugCheck |
+| `GET` | `/api/candles/:mint` | Bougies 1m GeckoTerminal + marqueurs d'exécution paper |
+| `POST` | `/api/trenches/:mint/buy` | Exécute un achat paper manuel validé par Jupiter + RugCheck + Risk Guard |
+| `POST` | `/api/positions/sync-prices` | Force une synchronisation immédiate des positions ouvertes (WS / RPC / DexScreener) |
+| `POST` | `/api/positions/:mint/sell` | Vente manuelle partielle ou totale (`ratio`) avec friction réaliste |
+| `GET` | `/api/wallet/:address` | Audit X-Ray on-chain RPC + classification `TIER_1_COPIABLE` / `WATCHLIST` / `FARMER` |
+| `POST` | `/api/wallets/tier1` | Ajout / retrait de wallets prioritaires Tier 1 |
+| `POST` | `/api/wallets/import` | Import en masse JSON / CSV / TXT (avec détection et filtrage EVM `0x...`) |
+| `POST` | `/api/tape/refresh` | Rafraîchissement du flux des wallets suivis |
+| `POST` | `/api/ollama/test` | Test de connectivité Ollama |
+| `POST` | `/api/freellm/test` | Probe `/v1/models` FreeLLMAPI et réinitialisation du backoff si disponible |
+| `POST` | `/api/ledger/reset` | Réinitialisation complète du ledger paper (`4 × 2.00 SOL`) |
+| `GET` | `/api/session/export` | Export complet de session en Markdown ou JSON (4 bots + comparatif) |
+| `GET` | `/api/learning/report` | Rapport Markdown de la session du Lab Auto-IA |
+| `POST` | `/api/learning/train` | Déclenche un cycle d'entraînement 60/40 OOS |
+| `POST` | `/api/learning/apply` | Applique manuellement une stratégie challenger (`asymmetric_runner`, etc.) |
+| `POST` | `/api/learning/auto-evolve` | Active/désactive la promotion automatique OOS (`>= 30` trades requis) |
+| `POST` | `/api/j7tracker` | Gestion de la watchlist X ↔ Solana |
+| `POST` | `/api/squad/autopilot` | Active/met en pause la boucle autonome |
+| `POST` | `/api/arena/run-cycle` | Déclenche un cycle d'évaluation parallèle des 4 bots de l'arène |
+| `POST` | `/api/squad/run-cycle` | Exécute un cycle 5-agents sur un bot spécifique |
+| `POST` | `/api/judge/evaluate` | Évaluation narrative IA ponctuelle d'un token |
+| `POST` | `/webhook` | Réception des événements Helius (`BUY` & `SELL` · protégé par `HELIUS_WEBHOOK_SECRET`) |
+
+</details>
+
+---
+
+## Sécurité, Tests (`87/87`) & Limites Actuelles
+
+### Tests & Qualité
+```bash
+npm test        # 87/87 tests unitaires (node:test via tsx)
+npm run lint    # Vérification TypeScript stricte (tsc --noEmit)
+npm run build   # Build Vite client + vérification TypeScript serveur
+```
+
+### Mesures de sécurité en place
+- **Authentification API & Webhook (`src/lib/apiAuth.ts`)** : vérification en temps constant (`timingSafeEqual`) pour `DASHBOARD_API_KEY` sur `/api/*` et `HELIUS_WEBHOOK_SECRET` sur `/webhook` (avec avertissement explicite au démarrage si non définis).
+- **Protection Anti-Injection de Prompt (`src/lib/arenaEngine.ts`)** : nettoyage des caractères de contrôle, troncature à 40 caractères et neutralisation des directives (`ignore`, `system:`, `###`) sur `token.ticker` et `token.name` avant envoi aux LLM.
+
+### Limites à connaître avant un run de 24h
+1. **Signaux KOL instantanés** : sans `PUMPPORTAL_API_KEY` ni webhook Helius actif, la détection KOL repose sur le polling et perd l'avantage sub-seconde de `fastCopyTrade.ts`.
+2. **RPC Public Solana** : le suivi toutes les `2 s` fonctionne sur `api.mainnet-beta.solana.com` mais peut subir des `429` sous forte charge ; renseignez `HELIUS_RPC_URL` pour des ticks constants.
+3. **Validation statistique** : ne jugez jamais une stratégie avant d'avoir accumulé au moins **`30` trades clôturés** dans le Lab Auto-IA et vérifié l'écart réel dans `data/slippage_calibration.json`.
