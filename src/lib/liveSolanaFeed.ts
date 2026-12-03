@@ -44,6 +44,69 @@ export interface OhlcvCandle {
   volume: number;
 }
 
+export interface OhlcvMomentumSummary {
+  candleCount: number;
+  last3TrendPct: number;
+  drawdownFromHighPct: number;
+  consecutiveRedCandles: number;
+  greenCandlesRecent: number;
+  redCandlesRecent: number;
+  isFallingKnife: boolean;
+  summary: string;
+}
+
+export function analyzeOhlcvMomentum(candles: OhlcvCandle[]): OhlcvMomentumSummary | null {
+  if (!Array.isArray(candles) || candles.length < 2) return null;
+  const sorted = [...candles]
+    .filter((c) => Number.isFinite(c.open) && Number.isFinite(c.close) && c.open > 0 && c.close > 0)
+    .sort((a, b) => a.time - b.time);
+  if (sorted.length < 2) return null;
+
+  const recent = sorted.slice(-12);
+  const last = recent[recent.length - 1];
+  const refIdx = Math.max(0, recent.length - 3);
+  const refOpen = recent[refIdx].open;
+  const last3TrendPct = refOpen > 0 ? Number((((last.close - refOpen) / refOpen) * 100).toFixed(1)) : 0;
+
+  const recentHigh = Math.max(...recent.map((c) => Math.max(c.high, c.close, c.open)));
+  const drawdownFromHighPct =
+    recentHigh > 0 ? Number((((last.close - recentHigh) / recentHigh) * 100).toFixed(1)) : 0;
+
+  let consecutiveRedCandles = 0;
+  for (let i = recent.length - 1; i >= 0; i -= 1) {
+    if (recent[i].close < recent[i].open) {
+      consecutiveRedCandles += 1;
+    } else {
+      break;
+    }
+  }
+
+  const tail6 = recent.slice(-6);
+  const greenCandlesRecent = tail6.filter((c) => c.close >= c.open).length;
+  const redCandlesRecent = tail6.length - greenCandlesRecent;
+
+  const isFallingKnife =
+    recent.length >= 3 &&
+    ((consecutiveRedCandles >= 3 && last3TrendPct <= -16) ||
+      (drawdownFromHighPct <= -45 && last3TrendPct < 0));
+
+  const summary =
+    `1m OHLCV (${sorted.length} bougies): Tendance 3m ${last3TrendPct >= 0 ? '+' : ''}${last3TrendPct}% · ` +
+    `Drawdown pic ${drawdownFromHighPct}% · ${greenCandlesRecent}V/${redCandlesRecent}R` +
+    (isFallingKnife ? ' [ALERTE CHUTE LIBRE]' : '');
+
+  return {
+    candleCount: sorted.length,
+    last3TrendPct,
+    drawdownFromHighPct,
+    consecutiveRedCandles,
+    greenCandlesRecent,
+    redCandlesRecent,
+    isFallingKnife,
+    summary,
+  };
+}
+
 export interface RugCheckTopHolder {
   address?: string;
   owner?: string;
@@ -950,9 +1013,11 @@ export async function fetchLiveMarketSnapshot(params: {
     );
     await sleep(1250);
     const secondaryUrl =
-      geckoPollIndex % 2 === 0
+      geckoPollIndex % 3 === 0
         ? 'https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=1'
-        : 'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1';
+        : geckoPollIndex % 3 === 1
+          ? 'https://api.geckoterminal.com/api/v2/networks/solana/dexes/pump-fun/pools?page=1'
+          : 'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1';
     geckoPollIndex += 1;
     const gtSecondary = await fetchJsonWithTimeout<{ data?: GeckoPoolRaw[] }>(secondaryUrl, 5500);
     const combined = [...(gtNew1?.data || []), ...(gtSecondary?.data || [])];
@@ -1158,17 +1223,14 @@ export async function fetchLiveMarketSnapshot(params: {
     .sort((a, b) => b.scoreHint - a.scoreHint)
     .slice(0, 20);
 
-  // RugCheck enrichment (top 16 candidates in 2 staggered batches of 8)
-  const rugTargetMints = rankedForEnrich.slice(0, 16).map((x) => x.mint);
-  const rugBatch1 = await Promise.all(rugTargetMints.slice(0, 8).map((m) => fetchRugCheckReport(m)));
-  const rugBatch2 =
-    rugTargetMints.length > 8
-      ? await (async () => {
-          await sleep(120);
-          return Promise.all(rugTargetMints.slice(8, 16).map((m) => fetchRugCheckReport(m)));
-        })()
-      : [];
-  const rugResults = [...rugBatch1, ...rugBatch2];
+  // RugCheck enrichment for ALL ranked candidates (staggered batches of 8 so none get rug=null fallback)
+  const rugTargetMints = rankedForEnrich.map((x) => x.mint);
+  const rugResults: Array<RugCheckSummary | null> = [];
+  for (let i = 0; i < rugTargetMints.length; i += 8) {
+    if (i > 0) await sleep(120);
+    const batch = await Promise.all(rugTargetMints.slice(i, i + 8).map((m) => fetchRugCheckReport(m)));
+    rugResults.push(...batch);
+  }
   const rugByMint = new Map<string, RugCheckSummary | null>();
   let rugOk = false;
   rugTargetMints.forEach((m, idx) => {
@@ -1454,13 +1516,21 @@ export function startPumpPortalStream(options: {
   onAccountTrade?: (ev: { wallet: string; mint: string; side: 'BUY' | 'SELL'; solAmount: number }) => void;
   trackedKeys?: string[];
   pumpPortalApiKey?: string;
+  connectTimeoutMs?: number;
+  reconnectBaseMs?: number;
+  WebSocketImpl?: typeof WebSocket;
 }): () => void {
   let closedByCaller = false;
   let ws: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let connectTimer: ReturnType<typeof setTimeout> | null = null;
   let watchdogTimer: ReturnType<typeof setInterval> | null = null;
   let lastMessageAt = Date.now();
   let reconnectAttempts = 0;
+
+  const connectTimeoutMs = Math.max(500, options.connectTimeoutMs ?? 12_000);
+  const reconnectBaseMs = Math.max(200, options.reconnectBaseMs ?? 8_000);
+  const WsCtor = options.WebSocketImpl || WebSocket;
 
   const clearWatchdog = () => {
     if (watchdogTimer) {
@@ -1469,10 +1539,36 @@ export function startPumpPortalStream(options: {
     }
   };
 
+  const clearConnectTimer = () => {
+    if (connectTimer) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+  };
+
+  const teardownSocket = (target: WebSocket | null) => {
+    if (!target) return;
+    const sock = target as WebSocket & { terminate?: () => void };
+    try {
+      sock.onopen = null;
+      sock.onclose = null;
+      sock.onerror = null;
+      sock.onmessage = null;
+      if (typeof sock.terminate === 'function') {
+        sock.terminate();
+      } else {
+        sock.close();
+      }
+    } catch {
+      // Ignore socket teardown errors
+    }
+  };
+
   const scheduleReconnect = () => {
     clearWatchdog();
+    clearConnectTimer();
     if (closedByCaller || reconnectTimer) return;
-    const delayMs = Math.min(60_000, 10_000 * Math.pow(2, reconnectAttempts));
+    const delayMs = Math.min(60_000, reconnectBaseMs * Math.pow(2, Math.min(4, reconnectAttempts)));
     reconnectAttempts += 1;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
@@ -1482,52 +1578,64 @@ export function startPumpPortalStream(options: {
 
   const connect = () => {
     if (closedByCaller) return;
+    clearWatchdog();
+    clearConnectTimer();
+    if (ws) {
+      teardownSocket(ws);
+      ws = null;
+    }
+
     try {
       const url = options.pumpPortalApiKey
         ? `wss://pumpportal.fun/api/data?api-key=${encodeURIComponent(options.pumpPortalApiKey)}`
         : 'wss://pumpportal.fun/api/data';
-      ws = new WebSocket(url);
+      const socket = new WsCtor(url);
+      ws = socket;
 
-      ws.onopen = () => {
+      // Guard against half-open / hanging WebSocket handshakes that never fire onopen or onclose
+      connectTimer = setTimeout(() => {
+        if (ws === socket) {
+          ws = null;
+          teardownSocket(socket);
+          options.onStatusChange(false);
+          scheduleReconnect();
+        }
+      }, connectTimeoutMs);
+
+      socket.onopen = () => {
+        if (ws !== socket || closedByCaller) return;
+        clearConnectTimer();
         reconnectAttempts = 0;
         lastMessageAt = Date.now();
         options.onStatusChange(true);
-        ws?.send(JSON.stringify({ method: 'subscribeNewToken' }));
-        ws?.send(JSON.stringify({ method: 'subscribeMigration' }));
-        if (options.pumpPortalApiKey && options.trackedKeys && options.trackedKeys.length > 0) {
-          for (let i = 0; i < Math.min(500, options.trackedKeys.length); i += 100) {
-            ws?.send(
-              JSON.stringify({
-                method: 'subscribeAccountTrade',
-                keys: options.trackedKeys.slice(i, i + 100),
-              })
-            );
+        try {
+          socket.send(JSON.stringify({ method: 'subscribeNewToken' }));
+          socket.send(JSON.stringify({ method: 'subscribeMigration' }));
+          if (options.pumpPortalApiKey && options.trackedKeys && options.trackedKeys.length > 0) {
+            for (let i = 0; i < Math.min(500, options.trackedKeys.length); i += 100) {
+              socket.send(
+                JSON.stringify({
+                  method: 'subscribeAccountTrade',
+                  keys: options.trackedKeys.slice(i, i + 100),
+                })
+              );
+            }
           }
+        } catch {
+          // Will be caught by silence watchdog if stream fails
         }
         clearWatchdog();
         watchdogTimer = setInterval(() => {
-          if (ws && Date.now() - lastMessageAt > 45_000) {
-            const staleWs = ws as WebSocket & { terminate?: () => void };
+          if (ws === socket && Date.now() - lastMessageAt > 45_000) {
             ws = null;
+            teardownSocket(socket);
             options.onStatusChange(false);
-            try {
-              staleWs.onclose = null;
-              staleWs.onerror = null;
-              staleWs.onmessage = null;
-              if (typeof staleWs.terminate === 'function') {
-                staleWs.terminate();
-              } else {
-                staleWs.close();
-              }
-            } catch {
-              // Ignore socket teardown errors
-            }
             scheduleReconnect();
           }
         }, 15_000);
       };
 
-      ws.onmessage = (event) => {
+      socket.onmessage = (event) => {
         lastMessageAt = Date.now();
         try {
           const data = JSON.parse(String(event.data || '{}')) as Record<string, unknown>;
@@ -1572,13 +1680,23 @@ export function startPumpPortalStream(options: {
         }
       };
 
-      ws.onclose = () => {
+      socket.onclose = () => {
+        if (ws !== socket) return;
+        ws = null;
+        clearConnectTimer();
+        clearWatchdog();
         options.onStatusChange(false);
         scheduleReconnect();
       };
 
-      ws.onerror = () => {
+      socket.onerror = () => {
+        if (ws !== socket) return;
+        ws = null;
+        clearConnectTimer();
+        clearWatchdog();
+        teardownSocket(socket);
         options.onStatusChange(false);
+        scheduleReconnect();
       };
     } catch {
       options.onStatusChange(false);
@@ -1591,14 +1709,13 @@ export function startPumpPortalStream(options: {
   return () => {
     closedByCaller = true;
     clearWatchdog();
+    clearConnectTimer();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    try {
-      ws?.close();
-    } catch {
-      // Ignore
-    }
+    const current = ws;
+    ws = null;
+    teardownSocket(current);
   };
 }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  analyzeOhlcvMomentum,
   analyzeRugCheckHolders,
   analyzeRugCheckTerminalMetrics,
   computeRealNarrativeAndScore,
@@ -8,6 +9,7 @@ import {
   fetchLiveWalletSwapsFromRpc,
   fetchRugCheckReport,
   mapDexAndGeckoToTrenchToken,
+  startPumpPortalStream,
 } from './liveSolanaFeed';
 
 test('analyzeRugCheckHolders returns fail-closed top10HoldersPct=100 when fewer than 2 holders exist', () => {
@@ -493,6 +495,85 @@ test('checkCommonFunderCluster flags 3+ top holders funded by the same non-CEX w
     else process.env.HELIUS_API_KEY = prevKey;
   }
 });
+
+test('analyzeOhlcvMomentum flags falling-knife 1m red cascades and approves healthy uptrends', () => {
+  const healthy = analyzeOhlcvMomentum([
+    { time: 1, open: 100, high: 112, low: 99, close: 110, volume: 2000 },
+    { time: 2, open: 110, high: 124, low: 108, close: 122, volume: 3500 },
+    { time: 3, open: 122, high: 138, low: 120, close: 134, volume: 4200 },
+  ]);
+  assert.ok(healthy);
+  assert.equal(healthy.isFallingKnife, false);
+  assert.ok(healthy.last3TrendPct > 20);
+  assert.equal(healthy.consecutiveRedCandles, 0);
+
+  const knife = analyzeOhlcvMomentum([
+    { time: 1, open: 100, high: 105, low: 88, close: 90, volume: 3000 },
+    { time: 2, open: 90, high: 91, low: 76, close: 78, volume: 4000 },
+    { time: 3, open: 78, high: 79, low: 62, close: 65, volume: 5500 },
+  ]);
+  assert.ok(knife);
+  assert.equal(knife.isFallingKnife, true);
+  assert.equal(knife.consecutiveRedCandles, 3);
+  assert.ok(knife.last3TrendPct <= -20);
+});
+
+test('startPumpPortalStream recovers automatically from stalled connect timeouts and onerror drops', async () => {
+  class MockWebSocket {
+    url: string;
+    readyState = 0;
+    onopen: ((ev: Event) => void) | null = null;
+    onclose: ((ev: CloseEvent) => void) | null = null;
+    onerror: ((ev: Event) => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    sent: string[] = [];
+    closed = false;
+
+    constructor(url: string) {
+      this.url = url;
+      instances.push(this);
+    }
+    send(data: string) {
+      this.sent.push(data);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+  const instances: MockWebSocket[] = [];
+
+  const statuses: boolean[] = [];
+  const stop = startPumpPortalStream({
+    onStatusChange: (c) => statuses.push(c),
+    onNewToken: () => undefined,
+    connectTimeoutMs: 500,
+    reconnectBaseMs: 200,
+    WebSocketImpl: MockWebSocket as unknown as typeof WebSocket,
+  });
+
+  try {
+    assert.equal(instances.length, 1);
+    // Do not fire onopen -> 500ms connectTimeout + 200ms reconnectBase should spawn instance #2
+    await new Promise((r) => setTimeout(r, 820));
+    assert.ok(instances.length >= 2, `expected stalled connect timeout to trigger reconnect, got ${instances.length}`);
+    assert.equal(instances[0].closed, true);
+
+    // Open the 2nd instance, then simulate an error -> reconnect should spawn instance #3
+    const second = instances[instances.length - 1];
+    second.readyState = 1;
+    second.onopen?.(new Event('open'));
+    assert.equal(statuses[statuses.length - 1], true);
+    assert.ok(second.sent.some((m) => m.includes('subscribeNewToken')));
+
+    second.onerror?.(new Event('error'));
+    await new Promise((r) => setTimeout(r, 320));
+    assert.ok(instances.length >= 3, `expected onerror to schedule reconnect, got ${instances.length}`);
+  } finally {
+    stop();
+  }
+});
+
 
 
 

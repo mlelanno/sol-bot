@@ -2,11 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BOT_COMPETITORS,
+  buildArenaBotPrompt,
   buildArenaComparativeMarkdown,
+  createArenaV2Config,
   evaluateAiBotPreSafetyGate,
   parseAiArenaDecision,
   parseAiPostMortemLesson,
   resolveAiDecisionSizing,
+  sanitizePostMortemLessons,
+  sanitizePostMortemRule,
   type ArenaBotSummary,
   type PostMortemLesson,
 } from './arenaEngine';
@@ -349,4 +353,106 @@ test('Bot 4 AI Libre rejects dangerRisks, high bundles/snipers/dev %, and valida
   assert.equal(sixSecondSpike.valid, false);
   assert.match(sixSecondSpike.reason || '', /pool-switch spike/i);
 });
+
+test('Strategy V2 config, Post-Mortem sanitization, Bot 3 A/B parity, Bot 4 anti-junk floor, and OHLCV prompt', () => {
+  const v2 = createArenaV2Config('baseline');
+  const v2Bot3 = createArenaV2Config('ai_terminal_veto');
+  assert.equal(v2.tp1Multiple, 1.75);
+  assert.equal(v2.tp1SellPct, 60);
+  assert.equal(v2.botSlMaxPct, -28);
+  assert.equal(v2.timeStopMinutes, 6);
+  assert.equal(v2.minLiquidityUsd, 6000);
+  assert.ok(v2.terminalFilters);
+  assert.equal(v2.terminalFilters.newPairs.minMarketCapUsd, 9000);
+  assert.equal(v2.terminalFilters.soon.minMarketCapUsd, 12000);
+  assert.equal(v2.terminalFilters.migrated.minMarketCapUsd, 18000);
+  assert.deepEqual(v2Bot3, v2);
+
+  // Poisoned self-sabotaging rules inventing arbitrary MC > $50k / Liq >= $15k cutoffs are stripped
+  const poisonedMc = sanitizePostMortemRule('Exiger MC > $50k avant entrée sur Soon', 'LOSS');
+  assert.doesNotMatch(poisonedMc, /50k/i);
+  assert.match(poisonedMc, /B\/S|bougies 1m/i);
+
+  const poisonedLiq = sanitizePostMortemRule('Exiger liquidité >= $20k avant achat', 'LOSS');
+  assert.doesNotMatch(poisonedLiq, /20k/i);
+
+  const validMomentum = sanitizePostMortemRule('Exiger B/S >= 1.45x et zéro chute libre 1m', 'LOSS');
+  assert.equal(validMomentum, 'Exiger B/S >= 1.45x et zéro chute libre 1m');
+
+  const parsedPoisoned = parseAiPostMortemLesson(
+    '{"cause":"Dump rapide","pattern":"MC 14k -> 9k","nextRule":"Rejeter tout token MC < $80k"}',
+    {
+      botId: 'ai_postmortem',
+      mint: validPumpToken.mint,
+      ticker: 'ARENA',
+      entryMcUsd: 14000,
+      exitMcUsd: 9000,
+      holdSeconds: 80,
+      pnlSol: -0.04,
+      pnlPct: -25,
+      exitReason: 'Bot SL -25%',
+      provider: 'FreeLLMAPI',
+    }
+  );
+  assert.doesNotMatch(parsedPoisoned.nextRule, /80k/i);
+
+  // Unchecked RugCheck must NOT emit false "Mint authority active" alongside "RugCheck manquant"
+  const uncheckedGate = evaluateAiBotPreSafetyGate({
+    botId: 'ai_pump_free',
+    token: { ...validPumpToken, rugChecked: false, mintAuthorityActive: true, top10HoldersPct: 100 },
+    config: v2,
+    metrics: baseMetrics,
+    alreadyOpen: false,
+    respectsTerminalFilters: false,
+  });
+  assert.equal(uncheckedGate.passed, false);
+  assert.ok(uncheckedGate.reasons.some((r) => /RugCheck manquant/i.test(r)));
+  assert.equal(uncheckedGate.reasons.some((r) => /Mint authority/i.test(r)), false);
+
+  // Bot 4 anti-junk floor blocks sub-$6k MC / sub-$3k Liq / low buys dust
+  const dustBot4 = evaluateAiBotPreSafetyGate({
+    botId: 'ai_pump_free',
+    token: { ...validPumpToken, marketCapUsd: 4200, liquidityUsd: 1900, buys5m: 5, volume5mUsd: 600 },
+    config: v2,
+    metrics: baseMetrics,
+    alreadyOpen: false,
+    respectsTerminalFilters: false,
+  });
+  assert.equal(dustBot4.passed, false);
+  assert.ok(dustBot4.reasons.some((r) => /IA Libre/i.test(r)));
+
+  // Bot 3 enforces Bot 1 RiskGuard parity (e.g. rejects buys5m < 8 or low score even inside Terminal bracket)
+  const weakForBot3 = evaluateAiBotPreSafetyGate({
+    botId: 'ai_terminal_veto',
+    token: { ...validPumpToken, ageMinutes: 0.5, buys5m: 5, sells5m: 2, agentScore: 52 },
+    config: v2,
+    metrics: baseMetrics,
+    alreadyOpen: false,
+    respectsTerminalFilters: true,
+  });
+  assert.equal(weakForBot3.passed, false);
+
+  // Prompt injects 1m OHLCV line and sanitized lessons
+  const msgs = buildArenaBotPrompt({
+    botId: 'ai_postmortem',
+    token: validPumpToken,
+    stage: 'SOON',
+    lessons: sanitizePostMortemLessons([parsedPoisoned]),
+    recentTrades: [],
+    metrics: baseMetrics,
+    ohlcv: {
+      candleCount: 5,
+      last3TrendPct: 18.4,
+      drawdownFromHighPct: -4.2,
+      consecutiveRedCandles: 0,
+      greenCandlesRecent: 4,
+      redCandlesRecent: 1,
+      isFallingKnife: false,
+      summary: '5 bougies (4V/1R) · trend 3m +18.4% · drawdown pic -4.2%',
+    },
+  });
+  assert.match(msgs[1].content, /Bougies 1m OHLCV: 5 bougies/);
+  assert.doesNotMatch(msgs[1].content, /MC < \$80k/);
+});
+
 

@@ -854,14 +854,15 @@ export function evaluateRiskGuard(
     }
   }
 
-  if (token.mintAuthorityActive) {
-    reasons.push('Mint authority active');
-  }
-  if (token.freezeAuthorityActive) {
-    reasons.push('Freeze authority active');
-  }
   if (token.rugChecked !== true) {
     reasons.push('Contrat non audité (RugCheck requis — entrée aveugle interdite)');
+  } else {
+    if (token.mintAuthorityActive) {
+      reasons.push('Mint authority active');
+    }
+    if (token.freezeAuthorityActive) {
+      reasons.push('Freeze authority active');
+    }
   }
   if (token.rugged === true) {
     reasons.push('Token marqué RUGGED sur RugCheck');
@@ -893,7 +894,7 @@ export function evaluateRiskGuard(
   if (token.rugDangerRisks && token.rugDangerRisks.length > 0) {
     reasons.push(`RugCheck alerte critique (${token.rugDangerRisks.slice(0, 2).join(', ')})`);
   }
-  if (token.top10HoldersPct > maxTop10) {
+  if (token.rugChecked === true && token.top10HoldersPct > maxTop10) {
     reasons.push(`Top 10 concentration too high (${token.top10HoldersPct.toFixed(1)}% > ${maxTop10}%)`);
   }
   if (token.bundledWallets >= 4) {
@@ -920,8 +921,8 @@ export function evaluateRiskGuard(
   if (isTokenMigratedPool(token) && token.marketCapUsd > 0 && liqMcRatioPct > 115) {
     reasons.push(`Ratio Liq/MC anormal (${liqMcRatioPct.toFixed(0)}% > 115% : pool déséquilibrée / wash trap)`);
   }
-  if (token.buys5m < 4 && token.kolSignals.length === 0) {
-    reasons.push(`Activité acheteuse insuffisante (${token.buys5m} buys/5m)`);
+  if (token.buys5m < 8 && token.kolSignals.length === 0) {
+    reasons.push(`Activité acheteuse insuffisante (${token.buys5m} buys/5m < 8)`);
   } else if (token.sells5m >= 5 && bsRatio < minBsRatio) {
     reasons.push(`Pression acheteuse insuffisante (B/S ${bsRatio.toFixed(2)}x < ${minBsRatio.toFixed(2)}x)`);
   }
@@ -978,7 +979,7 @@ export function evaluateRiskGuard(
 }
 
 export interface ExitAction {
-  type: 'NONE' | 'TP1_PARTIAL' | 'TP2_RUNNER' | 'BOT_STOP_LOSS' | 'TIME_STOP';
+  type: 'NONE' | 'TP1_PARTIAL' | 'TP2_RUNNER' | 'BREAKEVEN_STOP' | 'BOT_STOP_LOSS' | 'TIME_STOP';
   sellFraction: number;
   reason: string;
 }
@@ -1002,7 +1003,7 @@ export function evaluatePositionExits(
   const baseTp2Mc = pos.tp2TargetMcUsd && pos.tp2TargetMcUsd >= 15_000 ? pos.tp2TargetMcUsd : config.tp2TargetMcUsd;
   const timeStopMins = pos.timeStopMinutes && pos.timeStopMinutes >= 2 ? pos.timeStopMinutes : config.timeStopMinutes;
 
-  // 1. TP1 Palier (2x -> sell 50%, no trailing stop) always de-risks first unless instant 5x+ moonshot
+  // 1. TP1 Palier (de-risk initial stake quickly before runner phase) always fires first unless instant 5x+ moonshot
   if (!pos.tp1Hit && multiple >= tp1Mult && multiple < 5.0) {
     const fraction = Math.min(0.9, Math.max(0.1, config.tp1SellPct / 100));
     return {
@@ -1012,7 +1013,7 @@ export function evaluatePositionExits(
     };
   }
 
-  // 2. TP2 Runner ($60k+ MC target scaled >= 2.5x entry MC so high-MC entries never instant-close at a loss)
+  // 2. TP2 Runner ($55k-$60k+ MC target scaled >= 2.5x entry MC so high-MC entries never instant-close at a loss)
   const effectiveTp2McUsd =
     pos.entryMcUsd > 0
       ? Math.max(baseTp2Mc, pos.entryMcUsd * 2.5)
@@ -1025,7 +1026,36 @@ export function evaluatePositionExits(
     };
   }
 
-  // 3. Bot Dynamic Stop Loss
+  // 3. Post-TP1 Protections: never let a de-risked runner round-trip into a deep loss
+  if (pos.tp1Hit) {
+    const peakPnl = pos.peakPnlPct ?? pnlPct;
+    // 3a. Peak-giveback profit lock when a runner pumped >= +160% then pulled back below 58% of peak
+    if (peakPnl >= 160 && pnlPct <= peakPnl * 0.58 && multiple > 1.15) {
+      return {
+        type: 'TP2_RUNNER',
+        sellFraction: 1.0,
+        reason: `Runner Profit Lock (+${pnlPct.toFixed(1)}% après pic +${peakPnl.toFixed(0)}%)`,
+      };
+    }
+    // 3b. Hard Breakeven Shield (+8% raw price buffer covers exit AMM slippage & DEX fee)
+    if (multiple <= 1.08) {
+      return {
+        type: 'BREAKEVEN_STOP',
+        sellFraction: 1.0,
+        reason: `Post-TP1 Breakeven Shield (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}% · Moonbag sécurisé)`,
+      };
+    }
+    // 3c. Stagnant runner cleanup after 2.5x timeStopMinutes
+    if (ageMinutes >= timeStopMins * 2.5 && multiple < 1.45) {
+      return {
+        type: 'TIME_STOP',
+        sellFraction: 1.0,
+        reason: `Runner Time-Stop ${Math.round(timeStopMins * 2.5)}m (+${pnlPct.toFixed(1)}%)`,
+      };
+    }
+  }
+
+  // 4. Bot Dynamic Stop Loss
   if (pnlPct <= pos.botStopLossPct) {
     return {
       type: 'BOT_STOP_LOSS',
@@ -1034,7 +1064,17 @@ export function evaluatePositionExits(
     };
   }
 
-  // 4. Ultra-early Momentum Time-Stop (if dead after timeStopMinutes)
+  // 5. Early Bleed Cut (if bleeding <= -14% past 55% of timeStop without any TP1, exit before deeper rug)
+  const earlyBleedMins = Math.max(3, Math.round(timeStopMins * 0.55));
+  if (!pos.tp1Hit && ageMinutes >= earlyBleedMins && pnlPct <= -14) {
+    return {
+      type: 'TIME_STOP',
+      sellFraction: 1.0,
+      reason: `Early Bleed Cut ${earlyBleedMins}m (${pnlPct.toFixed(1)}% <= -14%)`,
+    };
+  }
+
+  // 6. Ultra-early Momentum Time-Stop (if stagnant after timeStopMinutes)
   if (!pos.tp1Hit && ageMinutes >= timeStopMins && pnlPct < 15) {
     return {
       type: 'TIME_STOP',

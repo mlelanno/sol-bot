@@ -856,6 +856,75 @@ test('evaluatePositionExits never fires instant TP2 loss on high-MC entries (e.g
   assert.equal(tp2Action.sellFraction, 1.0);
 });
 
+test('Strategy V2 exits protect Post-TP1 runners with Breakeven Stop, Peak Giveback Lock, and Early Bleed Cut', () => {
+  const now = Date.now();
+  const baseRunner: ActivePosition = {
+    mint: 'RunnerV2Mint111111111111111111111111111pump',
+    ticker: 'TOY',
+    name: 'Toy Runner',
+    entryPriceUsd: 0.00002,
+    currentPriceUsd: 0.000021,
+    entryMcUsd: 20_000,
+    currentMcUsd: 21_000,
+    investedSol: 0.2,
+    remainingSol: 0.08,
+    pnlPct: 5,
+    peakPnlPct: 110,
+    tp1Hit: true,
+    botStopLossPct: -25,
+    score: 76,
+    kols: [],
+    openedAt: now - 3 * 60_000,
+    exitPlan: 'TP1 1.75x (60%)',
+  };
+
+  // Post-TP1 breakeven shield triggers when runner falls back to <= 1.08x instead of bleeding to -36%
+  const breakeven = evaluatePositionExits(baseRunner, 0.000021, 21_000, now, DEFAULT_TRADER_CONFIG);
+  assert.equal(breakeven.type, 'BREAKEVEN_STOP');
+  assert.equal(breakeven.sellFraction, 1.0);
+
+  // Runner reached +220% peak and pulls back to +120% (<= 220 * 0.58 = 127.6%) -> lock profits before full round-trip
+  const peakLock = evaluatePositionExits(
+    { ...baseRunner, peakPnlPct: 220, pnlPct: 120 },
+    0.000044,
+    44_000,
+    now,
+    DEFAULT_TRADER_CONFIG
+  );
+  assert.equal(peakLock.type, 'TP2_RUNNER');
+  assert.match(peakLock.reason, /Profit Lock|pic/i);
+
+  // Early bleed cut: pre-TP1 stagnant red position at >=5m & -16% cuts before hitting full -28% SL
+  const earlyBleed = evaluatePositionExits(
+    {
+      ...baseRunner,
+      tp1Hit: false,
+      remainingSol: 0.2,
+      pnlPct: -16,
+      peakPnlPct: 4,
+      openedAt: now - 5 * 60_000,
+    },
+    0.0000168,
+    16_800,
+    now,
+    DEFAULT_TRADER_CONFIG
+  );
+  assert.equal(earlyBleed.type, 'TIME_STOP');
+  assert.match(earlyBleed.reason, /Early Bleed Cut/i);
+
+  // Unchecked RugCheck must report RugCheck missing cleanly without false Mint authority active noise
+  const uncheckedRes = evaluateRiskGuard(
+    { ...sampleToken, rugChecked: false, mintAuthorityActive: true, freezeAuthorityActive: true },
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(uncheckedRes.approved, false);
+  assert.ok(uncheckedRes.reasons.some((r) => /RugCheck/i.test(r)));
+  assert.equal(uncheckedRes.reasons.some((r) => /Mint authority/i.test(r)), false);
+});
+
+
 
 
 

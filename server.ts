@@ -34,6 +34,7 @@ import {
 } from './src/lib/tradingEngine';
 import {
   IGNORED_MINTS,
+  analyzeOhlcvMomentum,
   checkCommonFunderCluster,
   fetchLiveMarketSnapshot,
   fetchLiveTokenPrices,
@@ -42,6 +43,7 @@ import {
   fetchSingleLiveToken,
   startPumpPortalStream,
   type LiveSourceStatus,
+  type OhlcvMomentumSummary,
 } from './src/lib/liveSolanaFeed';
 import {
   FreeLlmBackoffTracker,
@@ -72,11 +74,13 @@ import {
   buildArenaComparativeMarkdown,
   buildArenaSquadReport,
   buildPostMortemPrompt,
+  createArenaV2Config,
   evaluateAiBotPreSafetyGate,
   isBotCompetitorId,
   parseAiArenaDecision,
   parseAiPostMortemLesson,
   resolveAiDecisionSizing,
+  sanitizePostMortemLessons,
   type ArenaBotSummary,
   type BotSlotId,
   type PostMortemLesson,
@@ -293,6 +297,7 @@ const narrativeAudits: NarrativeAuditEntry[] = [];
 let squadAutopilot = true;
 const EVALUATED_MINT_TTL_MS = 3_600_000;
 const EVALUATED_RUG_RETRY_MS = 45_000;
+const EVALUATED_RECOVERABLE_COOLDOWN_MS = 4 * 60_000;
 
 let serverStartedAt = Date.now();
 let lastLedgerSavedAt: string | null = null;
@@ -301,17 +306,18 @@ let autoEvolveEnabled = true;
 let evolutionLog: EvolutionEvent[] = [];
 let inFlightTraining = false;
 
-function cloneBotConfig(src?: Partial<TraderConfig> | null): TraderConfig {
+function cloneBotConfig(src?: Partial<TraderConfig> | null, botId?: BotSlotId): TraderConfig {
+  const baseDefault = createArenaV2Config(botId);
   return {
-    ...DEFAULT_TRADER_CONFIG,
+    ...baseDefault,
     ...(src || {}),
     initialCapitalSol: 2.0,
-    terminalFilters: cloneTerminalFilters(src?.terminalFilters ?? DEFAULT_TRADER_CONFIG.terminalFilters),
+    terminalFilters: cloneTerminalFilters(src?.terminalFilters ?? baseDefault.terminalFilters),
   };
 }
 
 function createEmptyBotRuntime(botId: BotSlotId, cfg?: Partial<TraderConfig> | null): ArenaBotRuntime {
-  const config = cloneBotConfig(cfg);
+  const config = cfg ? cloneBotConfig(cfg, botId) : createArenaV2Config(botId);
   return {
     botId,
     config,
@@ -385,6 +391,23 @@ function hasBotRecentlyEvaluatedMint(
   return true;
 }
 
+function applyRecoverableCooldownIfEligible(
+  bot: ArenaBotRuntime,
+  mint: string,
+  reasonText: string
+): void {
+  if (
+    /OUT_OF_SCOPE|Volume 5m|Activit[eé] 5m|Buy\/Sell|B\/S|Chute libre|Falling knife|score|momentum/i.test(
+      reasonText
+    )
+  ) {
+    bot.evaluatedLiveMints.set(
+      mint,
+      Date.now() - (EVALUATED_MINT_TTL_MS - EVALUATED_RECOVERABLE_COOLDOWN_MS)
+    );
+  }
+}
+
 function hasBotBoughtMintInSession(bot: ArenaBotRuntime, mint: string): boolean {
   return bot.tradeHistory.some((t) => t.action === 'BUY' && t.mint === mint);
 }
@@ -414,7 +437,7 @@ function buildBotSlotSnapshot(bot: ArenaBotRuntime): BotSlotSnapshot {
 }
 
 function hydrateBotFromSnapshot(bot: ArenaBotRuntime, snap: BotSlotSnapshot): void {
-  bot.config = cloneBotConfig(snap.config);
+  bot.config = cloneBotConfig(snap.config, bot.botId);
   bot.activePositions.clear();
   for (const pos of snap.activePositions) {
     bot.activePositions.set(pos.mint, pos);
@@ -430,7 +453,7 @@ function hydrateBotFromSnapshot(bot: ArenaBotRuntime, snap: BotSlotSnapshot): vo
   bot.rejectedTokens.length = 0;
   bot.rejectedTokens.push(...snap.rejectedTokens);
   bot.postMortemLessons.length = 0;
-  bot.postMortemLessons.push(...(snap.postMortemLessons || []));
+  bot.postMortemLessons.push(...sanitizePostMortemLessons(snap.postMortemLessons || []));
   bot.evaluatedLiveMints.clear();
   for (const entry of snap.evaluatedMints || []) {
     bot.evaluatedLiveMints.set(entry.mint, entry.at);
@@ -535,10 +558,10 @@ if (hydratedLedger) {
   if (
     base.config.terminalFilters?.strictOnly !== false &&
     evolutionLog.length > 0 &&
-    (base.config.minLiquidityUsd ?? 4000) > 4000
+    (base.config.minLiquidityUsd ?? 4000) > 6500
   ) {
-    base.config.minLiquidityUsd = 4000;
-    base.config.maxTop10Pct = Math.max(20, base.config.maxTop10Pct ?? 25);
+    base.config.minLiquidityUsd = 6000;
+    base.config.maxTop10Pct = Math.max(20, base.config.maxTop10Pct ?? 22);
     base.config.minBuySellRatio = Math.min(1.25, base.config.minBuySellRatio ?? 1.0);
     base.config.minLiqMcRatioPct = Math.min(12, base.config.minLiqMcRatioPct ?? 8);
   }
@@ -1308,6 +1331,12 @@ async function evaluateBaselineBotCycle(
         liveGuardVeto =
           verdict.steps.find((s) => s.verdict === 'VETO')?.summary ||
           'Rejeté après rafraîchissement live';
+      } else if (effectiveCandidate.poolAddress) {
+        const candles = await fetchPoolOhlcvCandles(effectiveCandidate.poolAddress).catch(() => []);
+        const ohlcv = analyzeOhlcvMomentum(candles);
+        if (ohlcv?.isFallingKnife) {
+          liveGuardVeto = `Chute libre 1m OHLCV (${ohlcv.summary})`;
+        }
       }
     }
   }
@@ -1387,13 +1416,13 @@ async function evaluateBaselineBotCycle(
     }
     const scoutOk = verdict.steps.find((s) => s.agentId === 'scout')?.verdict === 'PASS';
     const prevRetries = bot.evaluatedRugRetryCounts.get(candidate.mint) ?? 0;
-    if (
+    const queuedRugRetry =
       scoutOk &&
       candidate.rugChecked !== true &&
       candidate.ageMinutes <= 20 &&
       candidate.marketCapUsd <= 500_000 &&
-      prevRetries < 2
-    ) {
+      prevRetries < 2;
+    if (queuedRugRetry) {
       bot.evaluatedRugRetryCounts.set(candidate.mint, prevRetries + 1);
       bot.evaluatedLiveMints.set(
         candidate.mint,
@@ -1402,6 +1431,9 @@ async function evaluateBaselineBotCycle(
     }
     const vetoReason =
       verdict.steps.find((s) => s.verdict === 'VETO')?.summary || 'Squad vetoed launch';
+    if (!queuedRugRetry) {
+      applyRecoverableCooldownIfEligible(bot, candidate.mint, vetoReason);
+    }
     bot.lastDecisionNote = `VETO $${candidate.ticker}: ${vetoReason}`;
     if (!bot.rejectedTokens.some((r) => r.mint === candidate.mint && r.reason === vetoReason)) {
       bot.rejectedTokens.unshift({
@@ -1466,12 +1498,12 @@ async function evaluateAiBotCycle(
 
   if (!preGate.passed) {
     const prevRetries = bot.evaluatedRugRetryCounts.get(candidate.mint) ?? 0;
-    if (
+    const queuedRugRetry =
       candidate.rugChecked !== true &&
       candidate.ageMinutes <= 20 &&
       candidate.marketCapUsd <= 500_000 &&
-      prevRetries < 2
-    ) {
+      prevRetries < 2;
+    if (queuedRugRetry) {
       bot.evaluatedRugRetryCounts.set(candidate.mint, prevRetries + 1);
       bot.evaluatedLiveMints.set(
         candidate.mint,
@@ -1480,6 +1512,9 @@ async function evaluateAiBotCycle(
     }
 
     const reason = preGate.reasons.join(' · ');
+    if (!queuedRugRetry) {
+      applyRecoverableCooldownIfEligible(bot, candidate.mint, reason);
+    }
     if (!bot.rejectedTokens.some((r) => r.mint === candidate.mint && r.reason === reason)) {
       bot.rejectedTokens.unshift({
         timestamp: new Date().toISOString(),
@@ -1523,11 +1558,12 @@ async function evaluateAiBotCycle(
     return cycle;
   }
 
-  // Live market verification + Helius Sybil funder-cluster check BEFORE calling FreeLLMAPI
+  // Live market verification + Helius Sybil funder-cluster + 1m OHLCV check BEFORE calling FreeLLMAPI
   const liveVerify = await verifyCandidateLiveAndAntiSybil(bot, candidate);
   const liveCandidate = liveVerify.token;
   let postLiveVeto: string | null = liveVerify.ok ? null : (liveVerify.reason || 'Rejet live/Sybil');
   let finalStage = preGate.stage;
+  let ohlcvSummary: OhlcvMomentumSummary | null = null;
   if (!postLiveVeto) {
     const refreshedGate = evaluateAiBotPreSafetyGate({
       botId: bot.botId,
@@ -1546,9 +1582,16 @@ async function evaluateAiBotCycle(
     finalStage = refreshedGate.stage;
     if (!refreshedGate.passed) {
       postLiveVeto = refreshedGate.reasons.join(' · ');
+    } else if (liveCandidate.poolAddress) {
+      const candles = await fetchPoolOhlcvCandles(liveCandidate.poolAddress).catch(() => []);
+      ohlcvSummary = analyzeOhlcvMomentum(candles);
+      if (ohlcvSummary?.isFallingKnife) {
+        postLiveVeto = `Chute libre 1m OHLCV (${ohlcvSummary.summary})`;
+      }
     }
   }
   if (postLiveVeto) {
+    applyRecoverableCooldownIfEligible(bot, liveCandidate.mint, postLiveVeto);
     if (!bot.rejectedTokens.some((r) => r.mint === liveCandidate.mint && r.reason === postLiveVeto)) {
       bot.rejectedTokens.unshift({
         timestamp: new Date().toISOString(),
@@ -1573,11 +1616,11 @@ async function evaluateAiBotCycle(
         {
           agentId: 'risk',
           agentName: 'Live Quote & Anti-Sybil Guard',
-          roleTitle: 'Cotation Live & Funder Cluster',
+          roleTitle: 'Cotation Live, OHLCV & Funder Cluster',
           verdict: 'VETO',
           metric: 'VETO Live',
           summary: postLiveVeto,
-          checks: [{ label: 'Live & Anti-Sybil', actual: 'VETO', target: 'Clean', passed: false }],
+          checks: [{ label: 'Live, OHLCV & Sybil', actual: 'VETO', target: 'Clean', passed: false }],
         },
       ],
     });
@@ -1606,6 +1649,7 @@ async function evaluateAiBotCycle(
     lessons: bot.postMortemLessons,
     recentTrades: bot.tradeHistory,
     metrics,
+    ohlcv: ohlcvSummary,
   });
   const chatRes = await enqueueFreeLlmTask(() =>
     requestFreeLlmChat(cfg, promptMessages, {
@@ -1897,7 +1941,7 @@ async function runArenaAutopilotRound(forceMarket = false): Promise<Record<strin
         continue;
       }
 
-      const maxLocalAttempts = 5;
+      const maxLocalAttempts = 20;
       for (let attempt = 0; attempt < maxLocalAttempts; attempt++) {
         const candidate = findNextCandidateForBot(bot, false);
         if (!candidate) break;
@@ -2757,12 +2801,10 @@ app.post('/api/ledger/reset', (req: Request, res: Response) => {
 
   for (const id of BOT_COMPETITOR_IDS) {
     const prevCfg = arenaBots[id].config;
+    const v2Cfg = createArenaV2Config(id);
     const nextCfg: Partial<TraderConfig> = resetConfig
       ? {
-          ...DEFAULT_TRADER_CONFIG,
-          botPaused: false,
-          initialCapitalSol: 2.0,
-          terminalFilters: cloneTerminalFilters(prevCfg.terminalFilters),
+          ...v2Cfg,
           ollamaUrl: prevCfg.ollamaUrl,
           ollamaModel: prevCfg.ollamaModel,
         }
@@ -3440,13 +3482,13 @@ async function startServer() {
       }
     })();
 
-    // 3. Fast 10s exit polling across all 4 isolated bots' open positions
+    // 3. Fast 5s exit polling across all 4 isolated bots' open positions
     setInterval(() => {
       const hasOpen = BOT_COMPETITOR_IDS.some((id) => arenaBots[id].activePositions.size > 0);
       if (hasOpen) {
         void syncLivePositionPrices().catch((err) => console.error('[PriceSyncLoop]', err));
       }
-    }, 10_000);
+    }, 5_000);
 
     // 4. Background live market scan & 4-Bot Parallel Arena Auto-Pilot every 24s
     setInterval(() => {

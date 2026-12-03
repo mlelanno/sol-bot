@@ -1,8 +1,10 @@
 import {
+  DEFAULT_TRADER_CONFIG,
   classifyTerminalToken,
   cloneTerminalFilters,
   computeCapitalHierarchy,
   computeRealisticExecutionCost,
+  evaluateRiskGuard,
   isPumpEcosystemPool,
   isTokenMigratedPool,
   type ActivePosition,
@@ -16,6 +18,7 @@ import {
   type TraderConfig,
   type TrenchToken,
 } from './tradingEngine';
+import type { OhlcvMomentumSummary } from './liveSolanaFeed';
 
 export type BotSlotId =
   | 'baseline'
@@ -164,6 +167,96 @@ export function isBotCompetitorId(val: string | undefined | null): val is BotSlo
   );
 }
 
+/**
+ * Strategy V2 calibrated from 24h Arena audit:
+ * - Cuts sub-$9k/$12k micro-cap bleeders where 87% of Bot 1 losses occurred
+ * - Takes TP1 earlier at 1.75x (60% sold -> >100% principal recovered + post-TP1 breakeven shield)
+ * - Tightens SL band to [-15%, -28%] and stagnant time-stop to 6m
+ * - Bot 3 shares exact baseline config for clean A/B comparison
+ */
+export function createArenaV2Config(botId?: BotSlotId): TraderConfig {
+  const baseFilters: TerminalFiltersConfig = {
+    strictOnly: true,
+    hideMayhemMode: true,
+    pumpOnly: true,
+    enabledStages: {
+      newPairs: true,
+      soon: true,
+      migrated: true,
+    },
+    newPairs: {
+      maxAgeMinutes: 1.5,
+      minVolumeUsd: 4000,
+      minMarketCapUsd: 9000,
+    },
+    soon: {
+      maxAgeMinutes: 45,
+      maxDevHoldingPct: 12,
+      maxSnipersHoldingPct: 30,
+      maxBundlesHoldingPct: 20,
+      minVolumeUsd: 7500,
+      minMarketCapUsd: 12000,
+    },
+    migrated: {
+      minMarketCapUsd: 18000,
+      maxMarketCapUsd: 400000,
+      minTotalFeesSol: 3,
+    },
+  };
+
+  return {
+    ...DEFAULT_TRADER_CONFIG,
+    botPaused: false,
+    initialCapitalSol: 2.0,
+    maxPositionPct: 10,
+    reserveFloorPct: 50,
+    maxOpenPositions: 4,
+    dailyKillSwitchPct: -30,
+    maxTokenAgeMinutes: 45,
+    minScore: botId === 'ai_pump_free' ? 60 : 64,
+    tp1Multiple: 1.75,
+    tp1SellPct: 60,
+    tp2TargetMcUsd: 55_000,
+    botSlMinPct: -15,
+    botSlMaxPct: -28,
+    timeStopMinutes: 6,
+    minLiquidityUsd: 6000,
+    minBuySellRatio: 1.2,
+    maxTop10Pct: 22,
+    minLiqMcRatioPct: 10,
+    terminalFilters: cloneTerminalFilters(baseFilters),
+    useTrailingStop: false,
+  };
+}
+
+const ARBITRARY_MC_RULE_PATTERNS: RegExp[] = [
+  /(?:mc|market\s*cap|capitalisation)\s*(?:>=|>|min(?:imal|imum)?|sup[eé]rieur(?:e)?\s*[aà]|d['’]au\s+moins)?\s*\$?\s*(?:2[5-9]|[3-9]\d|\d{3,})(?:\s*k|,?000)/i,
+  /(?:[eé]viter|rejeter|veto|bloquer|interdire|ignorer)[^.]{0,60}(?:mc|market\s*cap)\s*(?:<|<=|sous|inf[eé]rieur(?:e)?\s*[aà])?\s*\$?\s*(?:2[5-9]|[3-9]\d|\d{3,})(?:\s*k|,?000)/i,
+  /(?:liquidit[eé]|liq)\s*(?:>=|>|min(?:imal|imum)?|<|<=)\s*\$?\s*(?:1[2-9]|[2-9]\d|\d{3,})(?:\s*k|,?000)/i,
+  /\bsl\s*(?:[aà=:]|\s)\s*0\.[1-9]\s*x\b/i,
+];
+
+export function sanitizePostMortemRule(rule: string, outcome: 'WIN' | 'LOSS'): string {
+  const trimmed = (rule || '').trim();
+  const isPoisoned =
+    !trimmed || ARBITRARY_MC_RULE_PATTERNS.some((rx) => rx.test(trimmed));
+
+  if (!isPoisoned) {
+    return trimmed.slice(0, 220);
+  }
+
+  return outcome === 'LOSS'
+    ? 'Exiger B/S 5m >= 1.35x, bougies 1m sans chute libre (-16% / 3 rouges) et Top10 <= 22% avant entrée.'
+    : 'Privilégier une vélocité B/S soutenue sans bougie d’essoufflement et sécuriser TP1 rapide + breakeven.';
+}
+
+export function sanitizePostMortemLessons(lessons: PostMortemLesson[]): PostMortemLesson[] {
+  return lessons.map((lesson) => ({
+    ...lesson,
+    nextRule: sanitizePostMortemRule(lesson.nextRule, lesson.outcome),
+  }));
+}
+
 export function parseAiArenaDecision(
   rawText: string,
   config: TraderConfig
@@ -283,6 +376,8 @@ export function parseAiPostMortemLesson(
     // Keep structured deterministic fallback summary
   }
 
+  nextRule = sanitizePostMortemRule(nextRule, outcome);
+
   return {
     id: `pm-${context.botId}-${Date.now()}-${context.mint.slice(0, 4)}`,
     timestamp: new Date().toISOString(),
@@ -362,10 +457,11 @@ export function evaluateAiBotPreSafetyGate(params: {
   }
 
   // Non-negotiable fail-closed anti-rug safety floor (even for Bot 4 AI Libre)
-  if (token.mintAuthorityActive) reasons.push('Mint authority active');
-  if (token.freezeAuthorityActive) reasons.push('Freeze authority active');
   if (token.rugChecked !== true) {
     reasons.push('RugCheck manquant ou incomplet (fail-closed)');
+  } else {
+    if (token.mintAuthorityActive) reasons.push('Mint authority active');
+    if (token.freezeAuthorityActive) reasons.push('Freeze authority active');
   }
   if (token.rugged === true) reasons.push('Marqué RUGGED sur RugCheck');
   const hasUnlockedLp =
@@ -400,7 +496,7 @@ export function evaluateAiBotPreSafetyGate(params: {
     );
   }
   const maxTop10 = config.maxTop10Pct ?? 25;
-  if (token.top10HoldersPct > maxTop10) {
+  if (token.rugChecked === true && token.top10HoldersPct > maxTop10) {
     reasons.push(`Top10 trop concentré (${token.top10HoldersPct.toFixed(1)}% > ${maxTop10}%)`);
   }
   const liqMcRatioPct =
@@ -414,6 +510,45 @@ export function evaluateAiBotPreSafetyGate(params: {
   }
   if (isTokenMigratedPool(token) && token.marketCapUsd > 0 && liqMcRatioPct > 115) {
     reasons.push(`Ratio Liq/MC anormal (${liqMcRatioPct.toFixed(0)}% > 115%)`);
+  }
+
+  // Anti-junk activity floor for Bot 4 AI Libre (free of Terminal age/MC brackets, never buys dead micro-illiquid dust)
+  if (!respectsTerminalFilters) {
+    if (token.marketCapUsd < 6000) {
+      reasons.push(`MC trop faible pour IA Libre ($${Math.round(token.marketCapUsd)} < $6,000)`);
+    }
+    if (token.liquidityUsd < 3000) {
+      reasons.push(`Liquidité trop faible pour IA Libre ($${Math.round(token.liquidityUsd)} < $3,000)`);
+    }
+    if (token.buys5m < 8 && token.kolSignals.length === 0) {
+      reasons.push(`Activité 5m trop faible (${token.buys5m} buys < 8)`);
+    }
+    if (token.volume5mUsd < 1000 && token.kolSignals.length === 0) {
+      reasons.push(`Volume 5m trop faible ($${Math.round(token.volume5mUsd)} < $1,000)`);
+    }
+  }
+
+  // Bot 3 (Terminal + Veto IA) shares exact Bot 1 RiskGuard baseline for clean A/B testing
+  if (params.botId === 'ai_terminal_veto') {
+    const rg = evaluateRiskGuard(
+      token,
+      config,
+      {
+        solBalance: metrics.solBalance,
+        availableSol: metrics.availableSol,
+        dailyDrawdownPct: metrics.dailyDrawdownPct,
+        activePositionsCount: metrics.activePositionsCount,
+        lockedSol: metrics.lockedSol,
+      },
+      alreadyOpen
+    );
+    if (!rg.approved) {
+      for (const r of rg.reasons) {
+        if (!reasons.includes(r)) {
+          reasons.push(r);
+        }
+      }
+    }
   }
 
   const hierarchy = computeCapitalHierarchy(
@@ -514,8 +649,9 @@ export function buildArenaBotPrompt(params: {
   lessons: PostMortemLesson[];
   recentTrades: TradeRecord[];
   metrics: PortfolioMetrics;
+  ohlcv?: OhlcvMomentumSummary | null;
 }): Array<{ role: 'system' | 'user'; content: string }> {
-  const { botId, token, stage, lessons, recentTrades, metrics } = params;
+  const { botId, token, stage, lessons, recentTrades, metrics, ohlcv } = params;
   const bsRatio =
     token.sells5m > 0 ? (token.buys5m / token.sells5m).toFixed(2) : `${token.buys5m}.00`;
   const liqMcRatio =
@@ -532,7 +668,7 @@ export function buildArenaBotPrompt(params: {
 
   const lessonsBlock =
     lessons.length > 0
-      ? lessons
+      ? sanitizePostMortemLessons(lessons)
           .slice(0, 6)
           .map(
             (l, i) =>
@@ -543,21 +679,24 @@ export function buildArenaBotPrompt(params: {
 
   const roleDesc =
     botId === 'ai_postmortem'
-      ? 'Tu es le Bot 2 (Décideur IA Autonome avec Journal Post-Mortem). Tu reçois des candidats conformes aux filtres Terminal Pump.fun/PumpSwap et tu appliques tes leçons passées pour décider BUY ou VETO, le sizing (2-10%), et tes TP/SL.'
+      ? 'Tu es le Bot 2 (Décideur IA Autonome avec Journal Post-Mortem). Le candidat a déjà passé les filtres Terminal Pump.fun/PumpSwap et RugCheck. Évalue la dynamique 5m/1m OHLCV et tes leçons pour décider BUY ou VETO, le sizing (2-10%), et des TP/SL réalistes (TP1 1.6x–2.2x recommande).'
       : botId === 'ai_terminal_veto'
-        ? 'Tu es le Bot 3 (Juge Veto & Sizing IA). Le candidat a déjà passé les filtres Terminal stricts et RugCheck. Décide si tu APPROUVES ou VETO ce setup, et fixe le sizing optimal (2-10%) ainsi que TP/SL.'
-        : 'Tu es le Bot 4 (IA Libre Pump.fun / PumpSwap). Aucune fenêtre Terminal fixe (âge/MC/volume) ne te bride ici : évalue librement le token sur ses métriques on-chain live et ton journal post-mortem.';
+        ? 'Tu es le Bot 3 (Juge Veto & Sizing IA en test A/B sur Bot 1). Le candidat a déjà validé TOUS les filtres Terminal + RiskGuard du Bot 1. Approuve les setups avec vrai momentum acheteur (B/S >= 1.25x, bougies 1m saines) et veto les faux départs ou distributions.'
+        : 'Tu es le Bot 4 (IA Libre Pump.fun / PumpSwap). Aucune fenêtre Terminal fixe (âge/MC) ne te bride : évalue librement ce token audité RugCheck (>= $6k MC, >= $3k Liq) sur son flux B/S, ses bougies 1m OHLCV et ton journal post-mortem.';
 
   const systemContent =
     `${roleDesc}\n` +
+    'IMPORTANT : Les filtres de sécurité RugCheck, anti-Sybil et planchers MC/Liq sont DÉJÀ validés en amont. NE JAMAIS mettre VETO uniquement parce que la MC est < $50k ou < $35k — concentre-toi sur le ratio B/S 5m, la tendance des bougies 1m (évite les chutes libres) et la concentration holders.\n' +
     'Réponds UNIQUEMENT en JSON strict (zéro markdown) : ' +
-    '{"decision":"BUY"|"VETO","allocationPct":2-10,"tp1Multiple":1.5-3.5,"tp2TargetMcUsd":35000-250000,"stopLossPct":-38 à -15,"timeStopMinutes":4-14,"reasoning":"1-2 phrases en français expliquant ton choix et le lien avec tes erreurs passées si applicable"}.';
+    '{"decision":"BUY"|"VETO","allocationPct":2-10,"tp1Multiple":1.5-3.5,"tp2TargetMcUsd":35000-250000,"stopLossPct":-28 à -15,"timeStopMinutes":4-12,"reasoning":"1-2 phrases en français expliquant ton choix et le lien avec le flux/bougies ou tes leçons"}.';
+
+  const ohlcvLine = ohlcv ? `\n- Bougies 1m OHLCV: ${ohlcv.summary}` : '';
 
   const userContent =
     `Portefeuille actuel: ${metrics.solBalance.toFixed(4)} SOL · Winrate ${metrics.winratePct.toFixed(1)}% · PnL ${metrics.totalPnlSol >= 0 ? '+' : ''}${metrics.totalPnlSol.toFixed(4)} SOL.\n` +
     `Candidat $${token.ticker} (${token.name}) | Stage: ${stage} | DEX: ${token.dexId || token.launchpad}\n` +
     `- Âge: ${token.ageMinutes.toFixed(1)}m | MC: $${Math.round(token.marketCapUsd).toLocaleString()} | Liq: $${Math.round(token.liquidityUsd).toLocaleString()} (Liq/MC ${liqMcRatio}%)\n` +
-    `- Flux 5m: Vol $${Math.round(token.volume5mUsd).toLocaleString()} | Buys/Sells: ${token.buys5m}/${token.sells5m} (B/S ${bsRatio}x)\n` +
+    `- Flux 5m: Vol $${Math.round(token.volume5mUsd).toLocaleString()} | Buys/Sells: ${token.buys5m}/${token.sells5m} (B/S ${bsRatio}x)${ohlcvLine}\n` +
     `- Sécurité RugCheck: Top10 ${token.top10HoldersPct.toFixed(1)}% | Dev ${token.devHoldingPct ?? 0}% | Snipers ${token.snipersHoldingPct ?? 0}% | Bundles ${token.bundlesHoldingPct ?? 0}% | LP Locked ${token.lpLockedPct ?? 'N/A'}%\n` +
     `- Score Quant ${token.agentScore}/100 | KOLs: ${token.kolSignals.length} | X: ${token.twitterPulse?.xUrl || 'aucun'}\n` +
     `Derniers trades: ${recentClosed || 'aucun trade fermé'}.\n` +
@@ -590,7 +729,8 @@ export function buildPostMortemPrompt(params: {
       role: 'system',
       content:
         'Tu es un trader Solana auto-critique qui tient un journal post-mortem. Analyse ce trade fermé et réponds UNIQUEMENT en JSON strict : ' +
-        '{"cause":"1 phrase précise expliquant pourquoi tu as gagné ou perdu","pattern":"pattern chiffré MC/durée/DEX observé","nextRule":"règle actionnable pour le prochain trade"}.',
+        '{"cause":"1 phrase précise expliquant pourquoi tu as gagné ou perdu","pattern":"pattern chiffré MC/durée/DEX observé","nextRule":"règle actionnable pour le prochain trade"}. ' +
+        'INTERDICTION absolue d’inventer des seuils irréalistes de MC ou liquidité (ex: "MC > $50k", "MC > $80k", "Liq > $20k") : formule ta nextRule sur le ratio B/S, la structure des bougies 1m OHLCV, la concentration holders ou le TP/SL.',
     },
     {
       role: 'user',
