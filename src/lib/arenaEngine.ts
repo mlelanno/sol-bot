@@ -288,7 +288,7 @@ export function parseAiArenaDecision(
       return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
     };
 
-    const maxAlloc = Math.min(10, Math.max(2, config.maxPositionPct || 10));
+    const maxAlloc = Math.min(25, Math.max(2, config.maxPositionPct || 10));
     const allocationPct = Number(clamp(parsed.allocationPct ?? parsed.sizePct, 2, maxAlloc, 5).toFixed(1));
     const tp1Multiple = Number(clamp(parsed.tp1Multiple, 1.5, 4.0, config.tp1Multiple).toFixed(2));
     const tp2TargetMcUsd = Math.round(
@@ -597,7 +597,7 @@ export function resolveAiDecisionSizing(params: {
   reason?: string;
 } {
   const { decision, token, config, metrics } = params;
-  const maxPct = Math.min(10, Math.max(2, config.maxPositionPct || 10));
+  const maxPct = Math.min(25, Math.max(2, config.maxPositionPct || 10));
   const clampedPct = Math.min(maxPct, Math.max(2, decision.allocationPct));
   const targetSol = Number((metrics.solBalance * (clampedPct / 100)).toFixed(4));
   const execCost = computeRealisticExecutionCost({
@@ -653,6 +653,28 @@ export function resolveAiDecisionSizing(params: {
   };
 }
 
+const PROMPT_INJECTION_PATTERNS: RegExp[] = [
+  /<\|[^|]*\|>/g,
+  /<\/?\s*(?:system|assistant|developer|user|prompt|instructions?)\b[^>]*>/gi,
+  /(?:system|assistant|developer|user|prompt|instructions?)\s*:/gi,
+  /\b(?:ignore|disregard|forget|override|bypass|jailbreak)\b/gi,
+  /\bsystem\s+prompt\b/gi,
+  /#{2,}/g,
+  /```+/g,
+];
+
+export function sanitizePromptTokenText(raw: string | undefined | null, maxLen = 40): string {
+  // Supprime caractères de contrôle, invisibles et retours ligne, échappe les séquences d'instructions et tronque à 40 caractères
+  let cleaned = String(raw ?? '')
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200D\uFEFF\u00AD\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  for (const rx of PROMPT_INJECTION_PATTERNS) {
+    cleaned = cleaned.replace(rx, '[filtré]');
+  }
+  return cleaned.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
 export function buildArenaBotPrompt(params: {
   botId: BotSlotId;
   token: TrenchToken;
@@ -661,8 +683,10 @@ export function buildArenaBotPrompt(params: {
   recentTrades: TradeRecord[];
   metrics: PortfolioMetrics;
   ohlcv?: OhlcvMomentumSummary | null;
+  jupiterRoundTripLossPct?: number | null;
+  kolQualitySummary?: string | null;
 }): Array<{ role: 'system' | 'user'; content: string }> {
-  const { botId, token, stage, lessons, recentTrades, metrics, ohlcv } = params;
+  const { botId, token, stage, lessons, recentTrades, metrics, ohlcv, jupiterRoundTripLossPct, kolQualitySummary } = params;
   const bsRatio =
     token.sells5m > 0 ? (token.buys5m / token.sells5m).toFixed(2) : `${token.buys5m}.00`;
   const liqMcRatio =
@@ -673,7 +697,7 @@ export function buildArenaBotPrompt(params: {
     .slice(-5)
     .map(
       (t) =>
-        `${t.ticker}: ${t.pnlSol >= 0 ? '+' : ''}${t.pnlSol.toFixed(4)} SOL (${t.pnlPct.toFixed(1)}%, ${t.reason})`
+        `${sanitizePromptTokenText(t.ticker)}: ${t.pnlSol >= 0 ? '+' : ''}${t.pnlSol.toFixed(4)} SOL (${t.pnlPct.toFixed(1)}%, ${t.reason})`
     )
     .join(' | ');
 
@@ -683,7 +707,7 @@ export function buildArenaBotPrompt(params: {
           .slice(0, 6)
           .map(
             (l, i) =>
-              `${i + 1}. [${l.outcome}] $${l.ticker} (${l.pnlSol >= 0 ? '+' : ''}${l.pnlSol.toFixed(4)} SOL, ${l.holdSeconds}s): ${l.cause} -> Règle: ${l.nextRule}`
+              `${i + 1}. [${l.outcome}] $${sanitizePromptTokenText(l.ticker)} (${l.pnlSol >= 0 ? '+' : ''}${l.pnlSol.toFixed(4)} SOL, ${l.holdSeconds}s): ${l.cause} -> Règle: ${l.nextRule}`
           )
           .join('\n')
       : 'Aucune leçon post-mortem enregistrée pour le moment.';
@@ -707,13 +731,21 @@ export function buildArenaBotPrompt(params: {
       ? ` | Δ5m ${token.priceChange5mPct >= 0 ? '+' : ''}${token.priceChange5mPct.toFixed(1)}%`
       : '';
 
+  const safeTicker = sanitizePromptTokenText(token.ticker);
+  const safeName = sanitizePromptTokenText(token.name);
+  const jupLine =
+    typeof jupiterRoundTripLossPct === 'number'
+      ? ` | Coût A/R Jupiter: ${jupiterRoundTripLossPct.toFixed(1)}%`
+      : '';
+  const kolQualLine = kolQualitySummary ? ` (${sanitizePromptTokenText(kolQualitySummary, 80)})` : '';
+
   const userContent =
     `Portefeuille actuel: ${metrics.solBalance.toFixed(4)} SOL · Winrate ${metrics.winratePct.toFixed(1)}% · PnL ${metrics.totalPnlSol >= 0 ? '+' : ''}${metrics.totalPnlSol.toFixed(4)} SOL.\n` +
-    `Candidat $${token.ticker} (${token.name}) | Stage: ${stage} | DEX: ${token.dexId || token.launchpad}\n` +
-    `- Âge: ${token.ageMinutes.toFixed(1)}m | MC: $${Math.round(token.marketCapUsd).toLocaleString()} | Liq: $${Math.round(token.liquidityUsd).toLocaleString()} (Liq/MC ${liqMcRatio}%)\n` +
+    `Candidat $${safeTicker} (${safeName}) | Stage: ${stage} | DEX: ${token.dexId || token.launchpad}\n` +
+    `- Âge: ${token.ageMinutes.toFixed(1)}m | MC: $${Math.round(token.marketCapUsd).toLocaleString()} | Liq: $${Math.round(token.liquidityUsd).toLocaleString()} (Liq/MC ${liqMcRatio}%${jupLine})\n` +
     `- Flux 5m: Vol $${Math.round(token.volume5mUsd).toLocaleString()} | Buys/Sells: ${token.buys5m}/${token.sells5m} (B/S ${bsRatio}x)${delta5mText}${ohlcvLine}\n` +
     `- Sécurité RugCheck: Top10 ${token.top10HoldersPct.toFixed(1)}% | Dev ${token.devHoldingPct ?? 0}% | Snipers ${token.snipersHoldingPct ?? 0}% | Bundles ${token.bundlesHoldingPct ?? 0}% | LP Locked ${token.lpLockedPct ?? 'N/A'}%\n` +
-    `- Score Quant ${token.agentScore}/100 | KOLs: ${token.kolSignals.length} | X: ${token.twitterPulse?.xUrl || 'aucun'}\n` +
+    `- Score Quant ${token.agentScore}/100 | KOLs: ${token.kolSignals.length}${kolQualLine} | X: ${token.twitterPulse?.xUrl || 'aucun'}\n` +
     `Derniers trades: ${recentClosed || 'aucun trade fermé'}.\n` +
     (botId === 'ai_postmortem' || botId === 'ai_pump_free'
       ? `Journal Post-Mortem (leçons à retenir):\n${lessonsBlock}`
@@ -751,7 +783,7 @@ export function buildPostMortemPrompt(params: {
       role: 'user',
       content:
         `Bot: ${params.botId} | Résultat: ${outcome} (${params.pnlSol >= 0 ? '+' : ''}${params.pnlSol.toFixed(4)} SOL / ${params.pnlPct >= 0 ? '+' : ''}${params.pnlPct.toFixed(1)}%)\n` +
-        `Token: $${params.ticker} | Stage: ${params.stage || 'N/A'} | DEX: ${params.dexId || 'pump'}\n` +
+        `Token: $${sanitizePromptTokenText(params.ticker)} | Stage: ${params.stage || 'N/A'} | DEX: ${params.dexId || 'pump'}\n` +
         `MC Entrée: $${Math.round(params.entryMcUsd).toLocaleString()} -> MC Sortie: $${Math.round(params.exitMcUsd).toLocaleString()} | Durée: ${Math.round(params.holdSeconds)}s\n` +
         `Motif sortie: ${params.exitReason}\n` +
         `Raison d'entrée initiale: ${params.entryReasoning || 'Non précisée'}`,
@@ -842,7 +874,7 @@ export function buildArenaComparativeMarkdown(input: {
     if (pros.length === 0) pros.push('A respecté le cadre de risque sans contournement ni achat à l’aveugle.');
 
     if (b.totalPnlSol < 0) cons.push(`PnL réalisé négatif (${b.totalPnlSol.toFixed(4)} SOL)`);
-    if (b.closedTradesCount < 10) cons.push(`Échantillon statistique encore faible (${b.closedTradesCount} trades fermés)`);
+    if (b.closedTradesCount < 30) cons.push(`Échantillon statistique insuffisant (${b.closedTradesCount}/30 trades fermés)`);
     if (b.winratePct < 35 && b.closedTradesCount >= 3) cons.push(`Winrate faible (${b.winratePct.toFixed(1)}%)`);
     if (b.maxDrawdownPct >= 25) cons.push(`Drawdown élevé (-${b.maxDrawdownPct.toFixed(1)}%)`);
     if (b.status === 'KILL_SWITCH') cons.push('A déclenché le Kill Switch -30%');
@@ -873,14 +905,22 @@ export function buildArenaComparativeMarkdown(input: {
     );
   }
 
+  const MIN_SIGNIFICANT_TRADES = 30;
+  const maxClosedTrades = ranked.reduce((max, b) => Math.max(max, b.closedTradesCount), 0);
+  const hasSignificantWinner = Boolean(bestBot && bestBot.closedTradesCount >= MIN_SIGNIFICANT_TRADES);
+
   lines.push(
     '## 3. Verdict : Meilleur Modèle de la Session',
-    bestBot
-      ? `- **Vainqueur Actuel** : **${bestBot.meta.name}** avec **${bestBot.effectiveEquitySol.toFixed(4)} SOL** d'équité effective (PF ${bestBot.profitFactor >= 99 ? '∞' : bestBot.profitFactor.toFixed(2)} · Winrate ${bestBot.winratePct.toFixed(1)}% · Max DD -${bestBot.maxDrawdownPct.toFixed(1)}%).`
-      : '- Aucun concurrent évalué.',
-    bestBot && bestBot.closedTradesCount < 15
-      ? `- **Prudence statistique** : seulement ${bestBot.closedTradesCount} trades fermés sur le vainqueur (< 15 recommandé pour valider un avantage durable).`
-      : '- Échantillon exploitable pour arbitrage entre règles fixes et FreeLLMAPI.',
+    !bestBot
+      ? '- Aucun concurrent évalué.'
+      : hasSignificantWinner
+        ? `- **Vainqueur** : **${bestBot.meta.name}** avec **${bestBot.effectiveEquitySol.toFixed(4)} SOL** d'équité effective (PF ${bestBot.profitFactor >= 99 ? '∞' : bestBot.profitFactor.toFixed(2)} · Winrate ${bestBot.winratePct.toFixed(1)}% · Max DD -${bestBot.maxDrawdownPct.toFixed(1)}% · ${bestBot.closedTradesCount} trades fermés).`
+        : `- **Verdict différé** : **écart non significatif (échantillon < ${MIN_SIGNIFICANT_TRADES} trades)** — maximum observé : ${maxClosedTrades} trade(s) fermé(s) (meneur provisoire : **${bestBot.meta.name}** à **${bestBot.effectiveEquitySol.toFixed(4)} SOL**, ${bestBot.closedTradesCount} trade(s) fermé(s)).`,
+    !bestBot
+      ? ''
+      : hasSignificantWinner
+        ? `- Échantillon exploitable (>= ${MIN_SIGNIFICANT_TRADES} trades fermés) pour arbitrage entre règles fixes et FreeLLMAPI.`
+        : `- **Prudence statistique** : aucune surperformance durable ne peut être conclue tant que le seuil de ${MIN_SIGNIFICANT_TRADES} trades fermés n'est pas atteint.`,
     ''
   );
 

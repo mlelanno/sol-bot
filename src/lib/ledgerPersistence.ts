@@ -140,6 +140,14 @@ export function sanitizeLoadedLedger(
     ? (obj.replaySamples as TokenReplaySample[])
         .filter((s) => s && typeof s.mint === 'string' && Array.isArray(s.priceSamples))
         .slice(0, 400)
+        .map((s) => ({
+          ...s,
+          kolArrivals: Array.isArray(s.kolArrivals)
+            ? s.kolArrivals.filter(
+                (k) => k && typeof k.wallet === 'string' && Number.isFinite(Number(k.at))
+              )
+            : [],
+        }))
     : [];
 
   const autoEvolveEnabled =

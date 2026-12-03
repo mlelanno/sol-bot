@@ -504,6 +504,9 @@ export interface ActivePosition {
   botStopLossPct: number;
   score: number;
   kols: string[];
+  kolAddresses?: string[];
+  jupiterTokenAmountRaw?: string;
+  signalSource?: string;
   openedAt: number; // epoch ms
   exitPlan: string;
   terminalStage?: TerminalStage;
@@ -713,7 +716,7 @@ export function computeCapitalHierarchy(
   const trenchPoolSol = Number(Math.max(0, totalSol - reserveSol).toFixed(4));
   const deployableSol = Number(Math.max(0, metrics.availableSol - reserveSol).toFixed(4));
 
-  const tierSPct = Math.min(10, Math.max(2, config.maxPositionPct));
+  const tierSPct = Math.min(25, Math.max(2, config.maxPositionPct));
   const tierAPct = Math.max(2, Number((tierSPct * 0.6).toFixed(1)));
   const tierBPct = Math.max(1, Number((tierSPct * 0.3).toFixed(1)));
 
@@ -736,7 +739,7 @@ export function classifyConvictionTier(
   config: TraderConfig,
   effectiveNarrativeScore: number
 ): { tier: ConvictionTier; allocationPct: number; label: string } {
-  const maxPct = Math.min(10, Math.max(2, config.maxPositionPct));
+  const maxPct = Math.min(25, Math.max(2, config.maxPositionPct));
   const hasJ7OrMultiKol =
     token.kolSignals.length >= 2 || token.kolSignals.some((k) => k.fromJ7Tracker);
   const xStrong =
@@ -939,7 +942,7 @@ export function evaluateRiskGuard(
     config,
     effectiveNarrativeScore ?? token.narrativeScore
   );
-  const capPct = conviction.allocationPct > 0 ? conviction.allocationPct : Math.min(10, Math.max(1, config.maxPositionPct));
+  const capPct = conviction.allocationPct > 0 ? conviction.allocationPct : Math.min(25, Math.max(1, config.maxPositionPct));
   const targetSol = Number((metrics.solBalance * (capPct / 100)).toFixed(4));
   const execCost = computeRealisticExecutionCost({
     solAmount: targetSol,
@@ -1017,12 +1020,12 @@ export function evaluatePositionExits(
     };
   }
 
-  // 2. TP2 Runner ($55k-$60k+ MC target scaled >= 2.5x entry MC so high-MC entries never instant-close at a loss)
+  // 2. TP2 Runner ($55k-$60k+ MC target scaled >= 2.5x entry MC; ne coupe plus les moonshots à 5x prématurément)
   const effectiveTp2McUsd =
     pos.entryMcUsd > 0
       ? Math.max(baseTp2Mc, pos.entryMcUsd * 2.5)
       : baseTp2Mc;
-  if ((currentMcUsd >= effectiveTp2McUsd && multiple >= 1.35) || multiple >= 5.0) {
+  if ((currentMcUsd >= effectiveTp2McUsd && multiple >= 1.35) || multiple >= 20.0) {
     return {
       type: 'TP2_RUNNER',
       sellFraction: 1.0,
@@ -1033,8 +1036,9 @@ export function evaluatePositionExits(
   // 3. Post-TP1 Protections: never let a de-risked runner round-trip into a deep loss
   if (pos.tp1Hit) {
     const peakPnl = pos.peakPnlPct ?? pnlPct;
-    // 3a. Peak-giveback profit lock when a runner pumped >= +160% then pulled back below 58% of peak
-    if (peakPnl >= 160 && pnlPct <= peakPnl * 0.58 && multiple > 1.15) {
+    // 3a. Peak-giveback profit lock adaptatif : 58% sous +350% de pic, puis 72% au-dessus pour sécuriser les gros runners
+    const givebackKeepRatio = peakPnl >= 350 ? 0.72 : 0.58;
+    if (peakPnl >= 160 && pnlPct <= peakPnl * givebackKeepRatio && multiple > 1.15) {
       return {
         type: 'TP2_RUNNER',
         sellFraction: 1.0,

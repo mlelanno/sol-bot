@@ -934,6 +934,46 @@ test('Strategy V2 exits protect Post-TP1 runners with Breakeven Stop, Peak Giveb
   assert.ok(dumpRes.reasons.some((r) => /Chute 5m/i.test(r)));
 });
 
+test('evaluatePositionExits laisse courir les moonbags au-delà de 5x et resserre le Profit Lock au-dessus de +350%', () => {
+  const now = Date.now();
+  const moonbag: ActivePosition = {
+    mint: 'MoonbagMint11111111111111111111111111111pump',
+    ticker: 'MOON',
+    name: 'Moonbag',
+    entryPriceUsd: 0.00001,
+    currentPriceUsd: 0.000058,
+    entryMcUsd: 10_000,
+    currentMcUsd: 58_000,
+    investedSol: 0.2,
+    remainingSol: 0.1,
+    pnlPct: 480,
+    peakPnlPct: 480,
+    tp1Hit: true,
+    botStopLossPct: -25,
+    score: 84,
+    kols: ['Alpha'],
+    openedAt: now - 4 * 60_000,
+    exitPlan: 'TP1 2x -> TP2 $120k',
+    tp2TargetMcUsd: 120_000,
+  };
+
+  // À 5.8x (+480%) sous TP2 $120k -> reste en position pour capter 10x+
+  const ride = evaluatePositionExits(moonbag, 0.000058, 58_000, now, DEFAULT_TRADER_CONFIG);
+  assert.equal(ride.type, 'NONE');
+
+  // Repli depuis +600% vers +420% (<= 600 * 0.72 = 432%) -> Profit Lock resserré
+  const lockHigh = evaluatePositionExits(
+    { ...moonbag, peakPnlPct: 600, pnlPct: 420 },
+    0.000052,
+    52_000,
+    now + 20_000,
+    DEFAULT_TRADER_CONFIG
+  );
+  assert.equal(lockHigh.type, 'TP2_RUNNER');
+  assert.match(lockHigh.reason, /Runner Profit Lock/);
+});
+
+
 
 
 

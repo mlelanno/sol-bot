@@ -14,6 +14,7 @@ import {
   computeMainnetReadiness,
   generateChallengerStrategies,
   parseAiProposedStrategy,
+  reconstructKolSignalsAt,
   runSelfLearningCycle,
   simulateStrategyOnReplaySamples,
   updateReplaySamples,
@@ -22,7 +23,7 @@ import {
 } from './selfLearningEngine';
 
 function buildReplaySample(overrides: Partial<TokenReplaySample> = {}): TokenReplaySample {
-  const t0 = 1_700_000_000_000;
+  const t0 = overrides.discoveredAt ?? 1_700_000_000_000;
   return {
     mint: 'ReplayMint111111111111111111111111111111pump',
     ticker: 'WINNER',
@@ -748,6 +749,137 @@ test('generateChallengerStrategies keeps strictOnly bonding-curve entries viable
   assert.equal(report.tradesCount, 1);
   assert.deepEqual(report.sampleTickers, ['NEWOK']);
 });
+
+test('Point 3 : updateReplaySamples capture kolArrivals, reconstructKolSignalsAt filtre sans fuite, et simulateStrategyOnReplaySamples gère 4 slots simultanés + drawdown corrélé', () => {
+  const t0 = 1_700_000_000_000;
+  const s1 = updateReplaySamples(
+    [],
+    [
+      {
+        mint: 'KolTrack11111111111111111111111111111111pump',
+        ticker: 'KTRK',
+        name: 'KOL Track',
+        launchpad: 'pump.fun',
+        ageMinutes: 2.0,
+        priceUsd: 0.00002,
+        marketCapUsd: 20_000,
+        liquidityUsd: 16_000,
+        volume5mUsd: 18_000,
+        buys5m: 60,
+        sells5m: 20,
+        top10HoldersPct: 14,
+        bundledWallets: 0,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        narrativeScore: 30,
+        kolSignals: [{ wallet: 'KolWalletA', name: 'A', solSpent: 1 }],
+        agentScore: 82,
+        discoveredAt: t0,
+        rugChecked: true,
+      },
+    ],
+    t0
+  );
+  assert.equal(s1[0].kolArrivals?.length, 1);
+  assert.deepEqual(s1[0].kolArrivals?.[0], { at: t0, wallet: 'KolWalletA' });
+
+  const s2 = updateReplaySamples(
+    s1,
+    [
+      {
+        mint: 'KolTrack11111111111111111111111111111111pump',
+        ticker: 'KTRK',
+        name: 'KOL Track',
+        launchpad: 'pump.fun',
+        ageMinutes: 3.0,
+        priceUsd: 0.00003,
+        marketCapUsd: 30_000,
+        liquidityUsd: 18_000,
+        volume5mUsd: 25_000,
+        buys5m: 80,
+        sells5m: 25,
+        top10HoldersPct: 14,
+        bundledWallets: 0,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        narrativeScore: 30,
+        kolSignals: [
+          { wallet: 'KolWalletA', name: 'A', solSpent: 1 },
+          { wallet: 'KolWalletB', name: 'B', solSpent: 1.5 },
+        ],
+        agentScore: 85,
+        discoveredAt: t0,
+        rugChecked: true,
+      },
+    ],
+    t0 + 25_000
+  );
+  assert.equal(s2[0].kolArrivals?.length, 2);
+  assert.equal(reconstructKolSignalsAt(s2[0], t0).length, 1);
+  assert.equal(reconstructKolSignalsAt(s2[0], t0 + 25_000).length, 2);
+
+  // Token sans activité buys5m (< 4) mais avec 1 KOL arrivé trop tard (t0 + 30s) ne doit PAS entrer à t0
+  const lateKolOnly = buildReplaySample({
+    mint: 'LateKol111111111111111111111111111111111pump',
+    ticker: 'LATEK',
+    buys5m: 2,
+    sells5m: 0,
+    kolCount: 1,
+    kolArrivals: [{ at: t0 + 30_000, wallet: 'LateWallet' }],
+    priceSamples: [
+      { t: t0, priceUsd: 0.00002, mcUsd: 20_000 },
+      { t: t0 + 60_000, priceUsd: 0.00005, mcUsd: 50_000 },
+    ],
+  });
+  const baseCand = generateChallengerStrategies(DEFAULT_TRADER_CONFIG, 0)[0];
+  const lateRes = simulateStrategyOnReplaySamples(baseCand, [lateKolOnly], 2.0, {
+    ...DEFAULT_TRADER_CONFIG.terminalFilters!,
+    strictOnly: false,
+  });
+  assert.equal(lateRes.tradesCount, 0);
+
+  // 5 tokens simultanés à t0 avec un creux simultané : max 4 positions ouvertes + drawdown corrélé > drawdown unitaire
+  const concurrentSamples: TokenReplaySample[] = Array.from({ length: 5 }, (_, idx) =>
+    buildReplaySample({
+      mint: `ConcMint${idx}1111111111111111111111111111pump`,
+      ticker: `C${idx}`,
+      discoveredAt: t0 + idx, // tous ouverts simultanément à t0
+      liquidityUsd: 25_000,
+      hasOfficialX: true,
+      kolCount: 2,
+      kolArrivals: [
+        { at: t0, wallet: `W${idx}a` },
+        { at: t0, wallet: `W${idx}b` },
+      ],
+      priceSamples: [
+        { t: t0, priceUsd: 0.00002, mcUsd: 20_000 },
+        { t: t0 + 20_000, priceUsd: 0.000016, mcUsd: 16_000 }, // -20% simultané (avant SL)
+        { t: t0 + 90_000, priceUsd: 0.000066, mcUsd: 66_000 }, // puis TP2 gagnant
+      ],
+    })
+  );
+
+  const singleReport = simulateStrategyOnReplaySamples(
+    baseCand,
+    [concurrentSamples[0]],
+    2.0,
+    DEFAULT_TRADER_CONFIG.terminalFilters
+  );
+  const multiReport = simulateStrategyOnReplaySamples(
+    baseCand,
+    concurrentSamples,
+    2.0,
+    DEFAULT_TRADER_CONFIG.terminalFilters
+  );
+
+  assert.equal(multiReport.tradesCount, 4); // plafonné à 4 positions simultanées
+  assert.ok(
+    multiReport.correlatedMaxDrawdownPct > singleReport.correlatedMaxDrawdownPct * 2.5,
+    `Expected correlatedMaxDrawdownPct (${multiReport.correlatedMaxDrawdownPct}%) to amplify concurrent drawdown vs single (${singleReport.correlatedMaxDrawdownPct}%)`
+  );
+  assert.equal(multiReport.maxDrawdownPct, multiReport.correlatedMaxDrawdownPct);
+});
+
 
 
 

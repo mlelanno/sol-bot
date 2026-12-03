@@ -1544,7 +1544,19 @@ export function startPumpPortalStream(options: {
     signature?: string;
   }) => void;
   onMigrationToken?: (ev: { mint: string; pool?: string; signature?: string }) => void;
-  onAccountTrade?: (ev: { wallet: string; mint: string; side: 'BUY' | 'SELL'; solAmount: number }) => void;
+  onAccountTrade?: (ev: { wallet: string; mint: string; side: 'BUY' | 'SELL'; solAmount: number; at: number }) => void;
+  onTokenTrade?: (ev: {
+    mint: string;
+    priceUsd: number;
+    marketCapUsd: number;
+    liquidityUsd: number;
+    side: 'BUY' | 'SELL';
+    traderPublicKey?: string;
+    solAmount: number;
+    at: number;
+  }) => void;
+  getSubscribedMints?: () => string[];
+  onStreamControls?: (ctrl: { syncTokenSubscriptions: (mints: string[]) => void }) => void;
   trackedKeys?: string[];
   pumpPortalApiKey?: string;
   connectTimeoutMs?: number;
@@ -1558,6 +1570,7 @@ export function startPumpPortalStream(options: {
   let watchdogTimer: ReturnType<typeof setInterval> | null = null;
   let lastMessageAt = Date.now();
   let reconnectAttempts = 0;
+  const activeTokenSubs = new Set<string>();
 
   const connectTimeoutMs = Math.max(500, options.connectTimeoutMs ?? 12_000);
   const reconnectBaseMs = Math.max(200, options.reconnectBaseMs ?? 8_000);
@@ -1652,6 +1665,13 @@ export function startPumpPortalStream(options: {
               );
             }
           }
+          activeTokenSubs.clear();
+          const initialMints = options.getSubscribedMints ? options.getSubscribedMints() : [];
+          if (initialMints.length > 0) {
+            const uniqueMints = Array.from(new Set(initialMints)).slice(0, 20);
+            socket.send(JSON.stringify({ method: 'subscribeTokenTrade', keys: uniqueMints }));
+            for (const m of uniqueMints) activeTokenSubs.add(m);
+          }
         } catch {
           // Will be caught by silence watchdog if stream fails
         }
@@ -1695,16 +1715,39 @@ export function startPumpPortalStream(options: {
             });
           } else if (
             (data.txType === 'buy' || data.txType === 'sell') &&
-            typeof data.mint === 'string' &&
-            typeof data.traderPublicKey === 'string' &&
-            options.onAccountTrade
+            typeof data.mint === 'string'
           ) {
-            options.onAccountTrade({
-              wallet: data.traderPublicKey,
-              mint: data.mint,
-              side: data.txType === 'buy' ? 'BUY' : 'SELL',
-              solAmount: Number(data.solAmount || 0),
-            });
+            const nowEv = Date.now();
+            const solAmount = Number(data.solAmount || 0);
+            const side: 'BUY' | 'SELL' = data.txType === 'buy' ? 'BUY' : 'SELL';
+            if (typeof data.traderPublicKey === 'string' && options.onAccountTrade) {
+              options.onAccountTrade({
+                wallet: data.traderPublicKey,
+                mint: data.mint,
+                side,
+                solAmount,
+                at: nowEv,
+              });
+            }
+            const mcSol = Number(data.marketCapSol || 0);
+            if (options.onTokenTrade && mcSol > 0) {
+              const solUsd = Number(process.env.SOL_PRICE_USD || 185) || 185;
+              const marketCapUsd = Math.round(mcSol * solUsd);
+              const priceUsd = marketCapUsd / 1_000_000_000;
+              const vSol = Number(data.vSolInBondingCurve || 0);
+              const liquidityUsd = vSol > 0 ? Math.round(vSol * solUsd) : Math.round(marketCapUsd * 0.25);
+              options.onTokenTrade({
+                mint: data.mint,
+                priceUsd,
+                marketCapUsd,
+                liquidityUsd,
+                side,
+                traderPublicKey:
+                  typeof data.traderPublicKey === 'string' ? data.traderPublicKey : undefined,
+                solAmount,
+                at: nowEv,
+              });
+            }
           }
         } catch {
           // Ignore malformed frame
@@ -1734,6 +1777,33 @@ export function startPumpPortalStream(options: {
       scheduleReconnect();
     }
   };
+
+  options.onStreamControls?.({
+    syncTokenSubscriptions: (mints: string[]) => {
+      if (!ws || ws.readyState !== 1) return;
+      const desired = new Set(mints.filter(Boolean).slice(0, 20));
+      const toAdd: string[] = [];
+      const toRemove: string[] = [];
+      for (const m of desired) {
+        if (!activeTokenSubs.has(m)) toAdd.push(m);
+      }
+      for (const m of activeTokenSubs) {
+        if (!desired.has(m)) toRemove.push(m);
+      }
+      try {
+        if (toRemove.length > 0) {
+          ws.send(JSON.stringify({ method: 'unsubscribeTokenTrade', keys: toRemove }));
+          for (const m of toRemove) activeTokenSubs.delete(m);
+        }
+        if (toAdd.length > 0) {
+          ws.send(JSON.stringify({ method: 'subscribeTokenTrade', keys: toAdd }));
+          for (const m of toAdd) activeTokenSubs.add(m);
+        }
+      } catch {
+        // Ignore transient WS send errors
+      }
+    },
+  });
 
   connect();
 

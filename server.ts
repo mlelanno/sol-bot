@@ -18,6 +18,7 @@ import {
   evaluatePositionExits,
   evaluateRiskGuard,
   isPumpEcosystemPool,
+  isTokenMigratedPool,
   parseTrackedWalletsImport,
   validatePositionPriceTick,
   type ActivePosition,
@@ -85,6 +86,27 @@ import {
   type BotSlotId,
   type PostMortemLesson,
 } from './src/lib/arenaEngine';
+import {
+  createApiAuthMiddleware,
+  createWebhookAuthMiddleware,
+  logSecurityEnvWarnings,
+} from './src/lib/apiAuth';
+import { scheduleSlippageCalibrationCheck } from './src/lib/slippageCalibration';
+import {
+  computeRollingWalletWinrates,
+  loadWalletRollingStatsFromDisk,
+  saveWalletRollingStatsToDisk,
+  type WalletRollingQuality,
+} from './src/lib/walletQuality';
+import {
+  checkJupiterRoundTrip,
+  type JupiterRoundTripResult,
+} from './src/lib/jupiterQuote';
+import { fetchOnChainBondingCurvePrices } from './src/lib/onChainPoolPrice';
+import {
+  evaluateFastCopyBuySignal,
+  evaluateMirrorSellTrigger,
+} from './src/lib/fastCopyTrade';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -97,6 +119,8 @@ const AUDIT_NARRATIVES_PATH = path.join(DATA_DIR, 'audit_narratives.json');
 const ML_WEIGHTS_PATH = path.join(DATA_DIR, 'ml_weights.json');
 const PERF_BASELINE_PATH = path.join(DATA_DIR, 'perf_baseline.json');
 const PAPER_LEDGER_PATH = path.join(DATA_DIR, 'paper_ledger.json');
+const SLIPPAGE_CALIBRATION_PATH = path.join(DATA_DIR, 'slippage_calibration.json');
+const WALLET_QUALITY_STATS_PATH = path.join(DATA_DIR, 'wallet_quality_stats.json');
 
 interface RawWallet {
   address?: string;
@@ -642,6 +666,397 @@ function updateMlBracketCalibration(mcUsd: number, netPnlSol: number): void {
   writeJsonSafe(ML_WEIGHTS_PATH, mlWeights);
 }
 
+function schedulePaperSellSlippageCalibration(params: {
+  botId: string;
+  mint: string;
+  ticker: string;
+  poolAddress?: string;
+  orderKind: 'AUTO_EXIT' | 'RUG_DEAD_POOL' | 'MANUAL_SELL';
+  exitReason: string;
+  soldSol: number;
+  liquidityUsd: number;
+  quotedPriceUsdAtOrder: number;
+  simulatedSlippagePct: number;
+  simulatedExitPriceUsd: number;
+}): void {
+  scheduleSlippageCalibrationCheck({
+    filePath: SLIPPAGE_CALIBRATION_PATH,
+    delayMs: 10_000,
+    order: params,
+    fetchQuote: async (mint, poolAddress) => {
+      const preferred = poolAddress ? new Map([[mint, poolAddress]]) : undefined;
+      const quotes = await fetchLiveTokenPrices([mint], preferred);
+      const live = quotes.get(mint);
+      if (!live || live.priceUsd <= 0) return null;
+      return { priceUsd: live.priceUsd, liquidityUsd: live.liquidityUsd };
+    },
+  });
+}
+
+let walletRollingStats = loadWalletRollingStatsFromDisk(WALLET_QUALITY_STATS_PATH);
+
+function refreshWalletRollingStats(persist = true): Map<string, WalletRollingQuality> {
+  const computed = computeRollingWalletWinrates({
+    wallets: Array.from(walletDirectory.values()),
+    botTradesList: BOT_COMPETITOR_IDS.map((id) => arenaBots[id].tradeHistory),
+    replaySamples,
+    signalsByMint: webhookSignalsByMint,
+    tapeEvents: walletTapeFeed,
+    windowSize: 20,
+  });
+  walletRollingStats = computed;
+  if (persist) {
+    saveWalletRollingStatsToDisk(WALLET_QUALITY_STATS_PATH, computed);
+  }
+  return computed;
+}
+
+const pumpPortalLiveQuotes = new Map<
+  string,
+  { priceUsd: number; marketCapUsd: number; liquidityUsd: number; at: number }
+>();
+let syncTokenTradeSubscriptions: ((mints: string[]) => void) | null = null;
+let lastDexExitPollMs = 0;
+const inFlightFastCopyMints = new Set<string>();
+
+function getOpenPositionMintsList(): string[] {
+  const mints = new Set<string>();
+  for (const id of BOT_COMPETITOR_IDS) {
+    for (const m of arenaBots[id].activePositions.keys()) {
+      mints.add(m);
+    }
+  }
+  return Array.from(mints);
+}
+
+function syncPumpPortalOpenPositionSubscriptions(): void {
+  syncTokenTradeSubscriptions?.(getOpenPositionMintsList());
+}
+
+function formatKolQualitySummary(signals: KolSignal[]): string | null {
+  if (!signals || signals.length === 0) return null;
+  const parts: string[] = [];
+  for (const sig of signals.slice(0, 3)) {
+    const q = walletRollingStats.get(sig.wallet);
+    if (q && q.rollingTradesCount > 0 && q.rollingWinratePct !== null) {
+      parts.push(`${sig.name} WR ${q.rollingWinratePct}%/${q.rollingTradesCount}t`);
+    } else {
+      parts.push(sig.name);
+    }
+  }
+  return parts.join(', ');
+}
+
+async function executeMirrorSellForKol(ev: {
+  wallet: string;
+  walletName: string;
+  mint: string;
+  solAmount: number;
+}): Promise<void> {
+  const solPriceUsd = Number(process.env.SOL_PRICE_USD || 185);
+  const nowMs = Date.now();
+  let matchingPositions = 0;
+  for (const id of BOT_COMPETITOR_IDS) {
+    if (arenaBots[id].activePositions.has(ev.mint)) {
+      matchingPositions += 1;
+    }
+  }
+  if (matchingPositions === 0) return;
+
+  const preferredPools = new Map<string, string>();
+  for (const id of BOT_COMPETITOR_IDS) {
+    const p = arenaBots[id].activePositions.get(ev.mint);
+    if (p?.poolAddress) {
+      preferredPools.set(ev.mint, p.poolAddress);
+      break;
+    }
+  }
+
+  let liveQuote: { priceUsd: number; marketCapUsd: number; liquidityUsd: number } | undefined;
+  const wsQuote = pumpPortalLiveQuotes.get(ev.mint);
+  if (wsQuote && nowMs - wsQuote.at <= 3_500 && wsQuote.priceUsd > 0) {
+    liveQuote = wsQuote;
+  } else {
+    const [onChainMap, dexMap] = await Promise.all([
+      fetchOnChainBondingCurvePrices([ev.mint], getSolanaRpcUrl(), solPriceUsd),
+      fetchLiveTokenPrices([ev.mint], preferredPools),
+    ]);
+    const chain = onChainMap.get(ev.mint);
+    const dex = dexMap.get(ev.mint);
+    if (chain && !chain.complete && chain.priceUsd > 0) {
+      liveQuote = chain;
+    } else if (dex && dex.priceUsd > 0) {
+      liveQuote = dex;
+    }
+  }
+
+  let anySold = false;
+  for (const id of BOT_COMPETITOR_IDS) {
+    const bot = arenaBots[id];
+    const pos = bot.activePositions.get(ev.mint);
+    if (!pos) continue;
+
+    const trigger = evaluateMirrorSellTrigger({
+      position: pos,
+      walletAddress: ev.wallet,
+      walletName: ev.walletName,
+      solSold: ev.solAmount,
+    });
+    if (!trigger.shouldSell || trigger.sellFraction <= 0) continue;
+
+    let sellPrice = pos.currentPriceUsd;
+    let sellMc = pos.currentMcUsd;
+    let sellLiq = pos.liquidityUsd || 4500;
+    if (liveQuote && liveQuote.priceUsd > 0) {
+      const check = validatePositionPriceTick(
+        pos,
+        { ...liveQuote, pairAddress: pos.poolAddress },
+        nowMs
+      );
+      if (check.valid) {
+        sellPrice = liveQuote.priceUsd;
+        sellMc = liveQuote.marketCapUsd > 0 ? liveQuote.marketCapUsd : sellMc;
+        sellLiq = liveQuote.liquidityUsd > 0 ? liveQuote.liquidityUsd : sellLiq;
+      }
+    }
+
+    const soldSol = Number((pos.remainingSol * trigger.sellFraction).toFixed(4));
+    if (soldSol <= 0) continue;
+
+    const sellCost = computeRealisticExecutionCost({
+      solAmount: soldSol,
+      liquidityUsd: sellLiq,
+      side: 'SELL',
+      isStopLossExit: sellPrice < pos.entryPriceUsd,
+      solPriceUsd,
+    });
+    const realizedExitPrice = sellPrice * sellCost.effectivePriceMult;
+    const netPct = ((realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd) * 100;
+    const pnlSol = Number((soldSol * (netPct / 100) - sellCost.totalFeeSol).toFixed(4));
+    const exitReason = `${trigger.reason} · Slip ${(sellCost.slippagePct * 100).toFixed(1)}% + 1% DEX`;
+
+    appendBotTradeRecord(bot, {
+      id: `msell-${bot.botId}-${Date.now()}-${ev.mint.slice(0, 4)}`,
+      timestamp: new Date().toISOString(),
+      action: 'SELL',
+      mint: ev.mint,
+      ticker: pos.ticker,
+      priceUsd: realizedExitPrice,
+      mcUsd: sellMc,
+      amountSol: soldSol,
+      pnlSol,
+      pnlPct: Number(netPct.toFixed(2)),
+      feesSol: Number(sellCost.totalFeeSol.toFixed(4)),
+      reason: exitReason,
+      kols: pos.kols,
+      terminalStage: pos.terminalStage,
+    });
+    if (bot.botId === 'baseline') {
+      updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
+    }
+    schedulePaperSellSlippageCalibration({
+      botId: bot.botId,
+      mint: ev.mint,
+      ticker: pos.ticker,
+      poolAddress: pos.poolAddress,
+      orderKind: 'AUTO_EXIT',
+      exitReason,
+      soldSol,
+      liquidityUsd: sellLiq,
+      quotedPriceUsdAtOrder: sellPrice,
+      simulatedSlippagePct: sellCost.slippagePct,
+      simulatedExitPriceUsd: realizedExitPrice,
+    });
+
+    if (trigger.sellFraction >= 0.99) {
+      bot.activePositions.delete(ev.mint);
+      if (BOT_COMPETITORS[bot.botId].hasPostMortem) {
+        void recordPostMortemLesson(bot, {
+          mint: ev.mint,
+          ticker: pos.ticker,
+          terminalStage: pos.terminalStage,
+          entryMcUsd: pos.entryMcUsd,
+          exitMcUsd: sellMc,
+          holdSeconds: Math.max(1, (nowMs - pos.openedAt) / 1000),
+          pnlSol,
+          pnlPct: Number(netPct.toFixed(2)),
+          exitReason,
+        });
+      }
+    } else {
+      pos.remainingSol = Number((pos.remainingSol - soldSol).toFixed(4));
+      pos.tp1Hit = true;
+    }
+    bot.lastDecisionNote = `Mirror Exit $${pos.ticker}: ${trigger.reason}`;
+    getBotPortfolioState(bot);
+    anySold = true;
+  }
+
+  if (anySold) {
+    syncPumpPortalOpenPositionSubscriptions();
+    persistPaperLedger();
+  }
+}
+
+async function triggerFastCopyBuyForMint(ev: {
+  mint: string;
+  wallet: string;
+  walletName: string;
+  isTier1: boolean;
+  solAmount: number;
+  signalTsMs: number;
+  signalPriceUsd?: number;
+}): Promise<void> {
+  if (!squadAutopilot || inFlightFastCopyMints.has(ev.mint)) return;
+  inFlightFastCopyMints.add(ev.mint);
+  try {
+    const signals = webhookSignalsByMint.get(ev.mint) || [
+      { wallet: ev.wallet, name: ev.walletName, solSpent: ev.solAmount, fromJ7Tracker: true },
+    ];
+    const fresh = await fetchSingleLiveToken(
+      ev.mint,
+      signals,
+      arenaBots.baseline.config.terminalFilters
+    );
+    if (!fresh || fresh.priceUsd <= 0) return;
+
+    const chaseCheck = evaluateFastCopyBuySignal({
+      mint: ev.mint,
+      walletAddress: ev.wallet,
+      walletName: ev.walletName,
+      isTier1: ev.isTier1,
+      solSpent: ev.solAmount,
+      signalTsMs: ev.signalTsMs,
+      nowMs: Date.now(),
+      signalPriceUsd: ev.signalPriceUsd,
+      currentPriceUsd: fresh.priceUsd,
+      walletQuality: walletRollingStats.get(ev.wallet) ?? null,
+    });
+    if (!chaseCheck.eligible) return;
+
+    const idx = trenchFeed.findIndex((t) => t.mint === fresh.mint);
+    if (idx !== -1) trenchFeed[idx] = fresh;
+    else {
+      trenchFeed.unshift(fresh);
+      if (trenchFeed.length > 80) trenchFeed.pop();
+    }
+
+    for (const id of BOT_COMPETITOR_IDS) {
+      const bot = arenaBots[id];
+      const { metrics } = getBotPortfolioState(bot);
+      const maxOpen = Math.max(1, bot.config.maxOpenPositions ?? 4);
+      if (
+        bot.config.botPaused ||
+        metrics.dailyKillSwitchTriggered ||
+        bot.activePositions.size >= maxOpen ||
+        bot.activePositions.has(fresh.mint) ||
+        hasBotBoughtMintInSession(bot, fresh.mint) ||
+        !isCandidateAllowedForBot(id, fresh, bot.config)
+      ) {
+        continue;
+      }
+      if (!BOT_COMPETITORS[id].usesAi) {
+        await evaluateBaselineBotCycle(bot, fresh);
+      } else if (freeLlmTracker.canAttempt() && (await checkFreeLlmCached())) {
+        await evaluateAiBotCycle(bot, fresh);
+      }
+    }
+  } catch (err) {
+    console.error('[FastCopyBuy]', err);
+  } finally {
+    inFlightFastCopyMints.delete(ev.mint);
+  }
+}
+
+async function handleKolTradeEvent(ev: {
+  wallet: string;
+  mint: string;
+  side: 'BUY' | 'SELL';
+  solAmount: number;
+  at: number;
+}): Promise<void> {
+  if (!ev.mint || IGNORED_MINTS.has(ev.mint)) return;
+  const known = walletDirectory.get(ev.wallet);
+  if (!known) return;
+  const isTier1 = tier1Wallets.some((w) => w.address === ev.wallet);
+  const existingToken = trenchFeed.find((x) => x.mint === ev.mint);
+
+  webhookTapeEvents.unshift({
+    id: `kol-${ev.at}-${ev.wallet.slice(0, 4)}`,
+    walletAddress: ev.wallet,
+    walletName: known.name,
+    side: ev.side,
+    solAmount: Number(ev.solAmount.toFixed(2)),
+    mint: ev.mint,
+    ticker: existingToken?.ticker || ev.mint.slice(0, 6),
+    mcUsd: existingToken?.marketCapUsd || 0,
+    ageMinutes: existingToken?.ageMinutes || 1.0,
+    timestamp: new Date(ev.at).toISOString(),
+    isTier1,
+  });
+  if (webhookTapeEvents.length > 30) webhookTapeEvents.pop();
+
+  if (ev.side === 'SELL') {
+    await executeMirrorSellForKol({
+      wallet: ev.wallet,
+      walletName: known.name,
+      mint: ev.mint,
+      solAmount: ev.solAmount,
+    });
+    return;
+  }
+
+  const list = webhookSignalsByMint.get(ev.mint) || [];
+  if (!list.some((s) => s.wallet === ev.wallet)) {
+    list.push({
+      wallet: ev.wallet,
+      name: known.name,
+      solSpent: Math.max(0.1, ev.solAmount),
+      fromJ7Tracker: true,
+    });
+    webhookSignalsByMint.set(ev.mint, list);
+    if (webhookSignalsByMint.size > 400) {
+      const oldestKey = webhookSignalsByMint.keys().next().value;
+      if (oldestKey) webhookSignalsByMint.delete(oldestKey);
+    }
+  }
+  if (existingToken) {
+    existingToken.kolSignals = list;
+    existingToken.agentScore = Math.min(100, existingToken.agentScore + 12);
+  }
+  const existingReplay = replaySamples.find((s) => s.mint === ev.mint);
+  if (existingReplay) {
+    existingReplay.kolArrivals = existingReplay.kolArrivals || [];
+    if (!existingReplay.kolArrivals.some((a) => a.wallet === ev.wallet)) {
+      existingReplay.kolArrivals.push({ at: ev.at, wallet: ev.wallet });
+    }
+  }
+
+  const decision = evaluateFastCopyBuySignal({
+    mint: ev.mint,
+    walletAddress: ev.wallet,
+    walletName: known.name,
+    isTier1,
+    solSpent: ev.solAmount,
+    signalTsMs: ev.at,
+    nowMs: Date.now(),
+    signalPriceUsd: existingToken?.priceUsd,
+    walletQuality: walletRollingStats.get(ev.wallet) ?? null,
+  });
+
+  if (decision.eligible) {
+    void triggerFastCopyBuyForMint({
+      mint: ev.mint,
+      wallet: ev.wallet,
+      walletName: known.name,
+      isTier1,
+      solAmount: ev.solAmount,
+      signalTsMs: ev.at,
+      signalPriceUsd: existingToken?.priceUsd,
+    });
+  }
+}
+
 function getBotPortfolioState(bot: ArenaBotRuntime) {
   const todayPrefix = new Date().toISOString().slice(0, 10);
   const positionsArr = Array.from(bot.activePositions.values());
@@ -895,9 +1310,61 @@ async function syncLivePositionPrices(): Promise<string[]> {
     const mints = Array.from(allMintsSet);
     if (mints.length === 0) return [];
 
-    const livePrices = await fetchLiveTokenPrices(mints, preferredPools);
     const nowMs = Date.now();
     const solPriceUsd = Number(process.env.SOL_PRICE_USD || 185);
+    const livePrices = new Map<
+      string,
+      { priceUsd: number; marketCapUsd: number; liquidityUsd: number; pairAddress?: string }
+    >();
+
+    // 1. Sub-second PumpPortal tokenTrade WS ticks (< 2.5s)
+    const needRpcOrDex: string[] = [];
+    for (const m of mints) {
+      const ws = pumpPortalLiveQuotes.get(m);
+      if (ws && nowMs - ws.at <= 2_500 && ws.priceUsd > 0) {
+        livePrices.set(m, {
+          priceUsd: ws.priceUsd,
+          marketCapUsd: ws.marketCapUsd,
+          liquidityUsd: ws.liquidityUsd,
+          pairAddress: preferredPools.get(m),
+        });
+      } else {
+        needRpcOrDex.push(m);
+      }
+    }
+
+    // 2. Direct Solana RPC Bonding Curve reserve decode (~200ms) for Pump.fun pools
+    const onChainQuotes =
+      needRpcOrDex.length > 0
+        ? await fetchOnChainBondingCurvePrices(needRpcOrDex, getSolanaRpcUrl(), solPriceUsd)
+        : new Map();
+    const needDexMints: string[] = [];
+    for (const m of needRpcOrDex) {
+      const chain = onChainQuotes.get(m);
+      if (chain && !chain.complete && chain.priceUsd > 0) {
+        livePrices.set(m, {
+          priceUsd: chain.priceUsd,
+          marketCapUsd: chain.marketCapUsd,
+          liquidityUsd: chain.liquidityUsd,
+          pairAddress: preferredPools.get(m),
+        });
+      } else {
+        needDexMints.push(m);
+      }
+    }
+
+    // 3. DexScreener REST fallback for graduated PumpSwap/Raydium/Meteora pools (throttled >= 4s when any exist)
+    const shouldPollDex =
+      needDexMints.length > 0 &&
+      (nowMs - lastDexExitPollMs >= 4_000 || needDexMints.some((m) => !onChainQuotes.has(m)));
+    if (shouldPollDex) {
+      lastDexExitPollMs = nowMs;
+      const dexPrices = await fetchLiveTokenPrices(needDexMints, preferredPools);
+      for (const [m, q] of dexPrices.entries()) {
+        livePrices.set(m, q);
+      }
+    }
+
     const events: string[] = [];
     const postMortemQueue: Array<{
       bot: ArenaBotRuntime;
@@ -963,7 +1430,21 @@ async function syncLivePositionPrices(): Promise<string[]> {
           if (bot.botId === 'baseline') {
             updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
           }
+          schedulePaperSellSlippageCalibration({
+            botId: bot.botId,
+            mint,
+            ticker: pos.ticker,
+            poolAddress: pos.poolAddress,
+            orderKind: 'RUG_DEAD_POOL',
+            exitReason: deadRug.reason,
+            soldSol,
+            liquidityUsd: Math.max(1500, (tickValid ? live?.liquidityUsd : pos.liquidityUsd) || 1500),
+            quotedPriceUsdAtOrder: deadRug.forcedPriceUsd,
+            simulatedSlippagePct: sellCost.slippagePct,
+            simulatedExitPriceUsd: realizedExitPrice,
+          });
           bot.activePositions.delete(mint);
+          syncPumpPortalOpenPositionSubscriptions();
           botHadEvent = true;
           events.push(`[${BOT_COMPETITORS[bot.botId].shortName}] ${pos.ticker}: ${deadRug.reason}`);
 
@@ -1049,9 +1530,23 @@ async function syncLivePositionPrices(): Promise<string[]> {
           if (bot.botId === 'baseline') {
             updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
           }
+          schedulePaperSellSlippageCalibration({
+            botId: bot.botId,
+            mint,
+            ticker: pos.ticker,
+            poolAddress: pos.poolAddress,
+            orderKind: 'AUTO_EXIT',
+            exitReason,
+            soldSol,
+            liquidityUsd: pos.liquidityUsd || 4500,
+            quotedPriceUsdAtOrder: newPrice,
+            simulatedSlippagePct: sellCost.slippagePct,
+            simulatedExitPriceUsd: realizedExitPrice,
+          });
 
           if (exit.sellFraction >= 0.99) {
             bot.activePositions.delete(mint);
+            syncPumpPortalOpenPositionSubscriptions();
             if (BOT_COMPETITORS[bot.botId].hasPostMortem) {
               postMortemQueue.push({
                 bot,
@@ -1242,8 +1737,9 @@ function findNextCandidateForBot(
 
 async function verifyCandidateLiveAndAntiSybil(
   bot: ArenaBotRuntime,
-  candidate: TrenchToken
-): Promise<{ ok: boolean; token: TrenchToken; reason?: string }> {
+  candidate: TrenchToken,
+  targetSolHint?: number
+): Promise<{ ok: boolean; token: TrenchToken; jupiter?: JupiterRoundTripResult; reason?: string }> {
   const fresh = await fetchSingleLiveToken(
     candidate.mint,
     candidate.kolSignals,
@@ -1289,7 +1785,21 @@ async function verifyCandidateLiveAndAntiSybil(
     };
   }
 
-  return { ok: true, token: fresh };
+  const jupiter = await checkJupiterRoundTrip({
+    mint: fresh.mint,
+    solAmount: Math.max(0.05, targetSolHint ?? (bot.config.initialCapitalSol * (bot.config.maxPositionPct / 100)) * 0.6),
+    isMigrated: isTokenMigratedPool(fresh),
+  });
+  if (jupiter.status === 'VETO') {
+    return {
+      ok: false,
+      token: fresh,
+      jupiter,
+      reason: jupiter.reason || 'Rejeté par simulation aller-retour Jupiter',
+    };
+  }
+
+  return { ok: true, token: fresh, jupiter };
 }
 
 async function evaluateBaselineBotCycle(
@@ -1313,9 +1823,11 @@ async function evaluateBaselineBotCycle(
   );
 
   let liveGuardVeto: string | null = null;
+  let liveJupiter: JupiterRoundTripResult | undefined;
   if (verdict.approved) {
-    const liveCheck = await verifyCandidateLiveAndAntiSybil(bot, effectiveCandidate);
+    const liveCheck = await verifyCandidateLiveAndAntiSybil(bot, effectiveCandidate, verdict.allocatedSol);
     effectiveCandidate = liveCheck.token;
+    liveJupiter = liveCheck.jupiter;
     effectiveStageInfo = classifyTerminalToken(effectiveCandidate, bot.config.terminalFilters);
     if (!liveCheck.ok) {
       liveGuardVeto = liveCheck.reason || 'Rejet vérification live/Sybil';
@@ -1350,7 +1862,11 @@ async function evaluateBaselineBotCycle(
       side: 'BUY',
       solPriceUsd: Number(process.env.SOL_PRICE_USD || 185),
     });
-    const execPrice = effectiveCandidate.priceUsd * buyCost.effectivePriceMult;
+    const effectiveSlippagePct =
+      liveJupiter?.status === 'OK'
+        ? Number(Math.max(buyCost.slippagePct, liveJupiter.buyPriceImpactPct / 100 + 0.008).toFixed(4))
+        : buyCost.slippagePct;
+    const execPrice = effectiveCandidate.priceUsd * (1 + effectiveSlippagePct);
     const netInvested = Number(Math.max(0.01, verdict.allocatedSol - buyCost.totalFeeSol).toFixed(4));
     const buyFeeRounded = Number(buyCost.totalFeeSol.toFixed(4));
     bot.activePositions.set(effectiveCandidate.mint, {
@@ -1370,10 +1886,13 @@ async function evaluateBaselineBotCycle(
       botStopLossPct: verdict.botStopLossPct,
       score: effectiveCandidate.agentScore,
       kols: effectiveCandidate.kolSignals.map((k) => k.name),
+      kolAddresses: effectiveCandidate.kolSignals.map((k) => k.wallet),
+      jupiterTokenAmountRaw: liveJupiter?.status === 'OK' ? liveJupiter.outTokenAmountRaw : undefined,
       openedAt: Date.now(),
       exitPlan: `TP1 ${bot.config.tp1Multiple}x (${bot.config.tp1SellPct}%) -> TP2 $${Math.round(bot.config.tp2TargetMcUsd / 1000)}k MC`,
       terminalStage: effectiveStageInfo.stage,
     });
+    syncPumpPortalOpenPositionSubscriptions();
     appendBotTradeRecord(bot, {
       id: `sq-buy-${bot.botId}-${Date.now()}`,
       timestamp: new Date().toISOString(),
@@ -1386,7 +1905,7 @@ async function evaluateBaselineBotCycle(
       pnlSol: 0,
       pnlPct: 0,
       feesSol: buyFeeRounded,
-      reason: `[${effectiveStageInfo.stage}] SQUAD_${verdict.convictionTier} (${verdict.allocationPct}% · Slip ${(buyCost.slippagePct * 100).toFixed(1)}% + 1% DEX · SL ${verdict.botStopLossPct}%)`,
+      reason: `[${effectiveStageInfo.stage}] SQUAD_${verdict.convictionTier} (${verdict.allocationPct}% · Slip ${(effectiveSlippagePct * 100).toFixed(1)}%${liveJupiter?.status === 'OK' ? ` [Jup A/R ${liveJupiter.roundTripLossPct.toFixed(1)}%]` : ''} + 1% DEX · SL ${verdict.botStopLossPct}%)`,
       kols: effectiveCandidate.kolSignals.map((k) => k.name),
       terminalStage: effectiveStageInfo.stage,
     });
@@ -1650,6 +2169,9 @@ async function evaluateAiBotCycle(
     recentTrades: bot.tradeHistory,
     metrics,
     ohlcv: ohlcvSummary,
+    jupiterRoundTripLossPct:
+      liveVerify.jupiter?.status === 'OK' ? liveVerify.jupiter.roundTripLossPct : null,
+    kolQualitySummary: formatKolQualitySummary(liveCandidate.kolSignals),
   });
   const chatRes = await enqueueFreeLlmTask(() =>
     requestFreeLlmChat(cfg, promptMessages, {
@@ -1821,7 +2343,16 @@ async function evaluateAiBotCycle(
         side: 'BUY',
         solPriceUsd: Number(process.env.SOL_PRICE_USD || 185),
       });
-      const execPrice = execCandidate.priceUsd * buyCost.effectivePriceMult;
+      const effectiveSlippagePct =
+        liveVerify.jupiter?.status === 'OK'
+          ? Number(
+              Math.max(
+                buyCost.slippagePct,
+                liveVerify.jupiter.buyPriceImpactPct / 100 + 0.008
+              ).toFixed(4)
+            )
+          : buyCost.slippagePct;
+      const execPrice = execCandidate.priceUsd * (1 + effectiveSlippagePct);
       const netInvested = Number(Math.max(0.01, allocatedSol - buyCost.totalFeeSol).toFixed(4));
       const buyFeeRounded = Number(buyCost.totalFeeSol.toFixed(4));
 
@@ -1846,10 +2377,14 @@ async function evaluateAiBotCycle(
         timeStopMinutes: parsed.timeStopMinutes,
         score: execCandidate.agentScore,
         kols: execCandidate.kolSignals.map((k) => k.name),
+        kolAddresses: execCandidate.kolSignals.map((k) => k.wallet),
+        jupiterTokenAmountRaw:
+          liveVerify.jupiter?.status === 'OK' ? liveVerify.jupiter.outTokenAmountRaw : undefined,
         openedAt: Date.now(),
         exitPlan: `IA TP1 ${parsed.tp1Multiple}x · TP2 $${Math.round(parsed.tp2TargetMcUsd / 1000)}k · SL ${parsed.stopLossPct}% · TS ${parsed.timeStopMinutes}m`,
         terminalStage: finalStage,
       });
+      syncPumpPortalOpenPositionSubscriptions();
       appendBotTradeRecord(bot, {
         id: `sq-buy-${bot.botId}-${Date.now()}`,
         timestamp: new Date().toISOString(),
@@ -2148,6 +2683,7 @@ async function executeSelfLearningTraining(
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
+app.use('/api', createApiAuthMiddleware(() => process.env.DASHBOARD_API_KEY));
 
 function resolveRequestedBotId(req: Request): BotSlotId {
   const q = typeof req.query.botId === 'string' ? req.query.botId : undefined;
@@ -2462,12 +2998,14 @@ app.post('/api/trenches/:mint/buy', async (req: Request, res: Response) => {
     botStopLossPct: decision.botStopLossPct,
     score: token.agentScore,
     kols: token.kolSignals.map((k) => k.name),
+    kolAddresses: token.kolSignals.map((k) => k.wallet),
     openedAt: Date.now(),
     exitPlan: `TP1 ${bot.config.tp1Multiple}x (${bot.config.tp1SellPct}%) -> TP2 $${Math.round(bot.config.tp2TargetMcUsd / 1000)}k MC`,
     terminalStage: stageInfo.stage,
   };
 
   bot.activePositions.set(token.mint, pos);
+  syncPumpPortalOpenPositionSubscriptions();
   appendBotTradeRecord(bot, {
     id: `buy-${bot.botId}-${Date.now()}`,
     timestamp: new Date().toISOString(),
@@ -2553,6 +3091,19 @@ app.post('/api/positions/:mint/sell', async (req: Request, res: Response) => {
   if (bot.botId === 'baseline') {
     updateMlBracketCalibration(pos.entryMcUsd, pnlSol);
   }
+  schedulePaperSellSlippageCalibration({
+    botId: bot.botId,
+    mint,
+    ticker: pos.ticker,
+    poolAddress: pos.poolAddress,
+    orderKind: 'MANUAL_SELL',
+    exitReason,
+    soldSol,
+    liquidityUsd: pos.liquidityUsd || 4500,
+    quotedPriceUsdAtOrder: pos.currentPriceUsd,
+    simulatedSlippagePct: sellCost.slippagePct,
+    simulatedExitPriceUsd: realizedExitPrice,
+  });
 
   if (ratio >= 0.99) {
     bot.activePositions.delete(mint);
@@ -2574,6 +3125,7 @@ app.post('/api/positions/:mint/sell', async (req: Request, res: Response) => {
     pos.tp1Hit = true;
   }
 
+  syncPumpPortalOpenPositionSubscriptions();
   getBotPortfolioState(bot);
   persistPaperLedger();
   res.json({ status: 'ok', pnlSol });
@@ -2636,8 +3188,24 @@ app.get('/api/wallet/:address', async (req: Request, res: Response) => {
     analysis.verdictReason = rpcRes.note;
   }
 
+  let rollingQuality = walletRollingStats.get(address);
+  if (!rollingQuality) {
+    const refreshed = refreshWalletRollingStats(false);
+    rollingQuality = refreshed.get(address);
+  }
+
   res.json({
     analysis,
+    rollingWinratePct: rollingQuality?.rollingWinratePct ?? null,
+    rollingQuality: rollingQuality ?? {
+      address,
+      name: label,
+      rollingWinratePct: null,
+      rollingTradesCount: 0,
+      rollingWinsCount: 0,
+      windowSize: 20,
+      updatedAt: new Date().toISOString(),
+    },
     solscanUrl: `https://solscan.io/account/${address}`,
     isTier1: tier1Wallets.some((w) => w.address === address),
   });
@@ -3301,7 +3869,10 @@ app.post('/api/judge/evaluate', async (req: Request, res: Response) => {
 });
 
 // Helius Webhook Ingestion (same contract as agents/helius_listener.py)
-app.post('/webhook', (req: Request, res: Response) => {
+app.post(
+  '/webhook',
+  createWebhookAuthMiddleware(() => process.env.HELIUS_WEBHOOK_SECRET),
+  (req: Request, res: Response) => {
   const events = Array.isArray(req.body) ? req.body : req.body ? [req.body] : [];
   let ingested = 0;
 
@@ -3317,34 +3888,22 @@ app.post('/webhook', (req: Request, res: Response) => {
       if (!tm || IGNORED_MINTS.has(tm)) continue;
       if (t.toUserAccount === feePayer) {
         ingested += 1;
-        const list = webhookSignalsByMint.get(tm) || [];
-        if (!list.some((s) => s.wallet === feePayer)) {
-          list.push({ wallet: feePayer, name: knownKol.name, solSpent: 1.0, fromJ7Tracker: true });
-          webhookSignalsByMint.set(tm, list);
-          if (webhookSignalsByMint.size > 400) {
-            const oldestKey = webhookSignalsByMint.keys().next().value;
-            if (oldestKey) webhookSignalsByMint.delete(oldestKey);
-          }
-        }
-        const existing = trenchFeed.find((x) => x.mint === tm);
-        if (existing) {
-          existing.kolSignals = list;
-          existing.agentScore = Math.min(100, existing.agentScore + 12);
-        }
-        webhookTapeEvents.unshift({
-          id: `wh-${Date.now()}-${feePayer.slice(0, 4)}`,
-          walletAddress: feePayer,
-          walletName: knownKol.name,
+        void handleKolTradeEvent({
+          wallet: feePayer,
+          mint: tm,
           side: 'BUY',
           solAmount: 1.0,
-          mint: tm,
-          ticker: existing?.ticker || tm.slice(0, 6),
-          mcUsd: existing?.marketCapUsd || 0,
-          ageMinutes: existing?.ageMinutes || 1.0,
-          timestamp: new Date().toISOString(),
-          isTier1: tier1Wallets.some((w) => w.address === feePayer),
+          at: Date.now(),
         });
-        if (webhookTapeEvents.length > 30) webhookTapeEvents.pop();
+      } else if (t.fromUserAccount === feePayer) {
+        ingested += 1;
+        void handleKolTradeEvent({
+          wallet: feePayer,
+          mint: tm,
+          side: 'SELL',
+          solAmount: 1.0,
+          at: Date.now(),
+        });
       }
     }
   }
@@ -3399,6 +3958,7 @@ async function startServer() {
     console.log(
       `TrenchDesk 4-Bot Arena live server on http://0.0.0.0:${PORT} (${walletDirectory.size} real KOL wallets)`
     );
+    logSecurityEnvWarnings();
 
     startPumpPortalStream({
       onStatusChange: (connected) => {
@@ -3435,22 +3995,24 @@ async function startServer() {
         }
       },
       onAccountTrade: (ev) => {
-        const known = walletDirectory.get(ev.wallet);
-        if (!known) return;
-        webhookTapeEvents.unshift({
-          id: `pp-${Date.now()}-${ev.wallet.slice(0, 4)}`,
-          walletAddress: ev.wallet,
-          walletName: known.name,
-          side: ev.side,
-          solAmount: Number(ev.solAmount.toFixed(2)),
-          mint: ev.mint,
-          ticker: ev.mint.slice(0, 6),
-          mcUsd: 0,
-          ageMinutes: 1.0,
-          timestamp: new Date().toISOString(),
-          isTier1: tier1Wallets.some((w) => w.address === ev.wallet),
+        void handleKolTradeEvent(ev);
+      },
+      onTokenTrade: (ev) => {
+        pumpPortalLiveQuotes.set(ev.mint, {
+          priceUsd: ev.priceUsd,
+          marketCapUsd: ev.marketCapUsd,
+          liquidityUsd: ev.liquidityUsd,
+          at: ev.at,
         });
-        if (webhookTapeEvents.length > 30) webhookTapeEvents.pop();
+        if (pumpPortalLiveQuotes.size > 200) {
+          const oldest = pumpPortalLiveQuotes.keys().next().value;
+          if (oldest) pumpPortalLiveQuotes.delete(oldest);
+        }
+      },
+      getSubscribedMints: getOpenPositionMintsList,
+      onStreamControls: (ctrl) => {
+        syncTokenTradeSubscriptions = ctrl.syncTokenSubscriptions;
+        syncPumpPortalOpenPositionSubscriptions();
       },
       trackedKeys: tier1Wallets.map((w) => w.address),
       pumpPortalApiKey: process.env.PUMPPORTAL_API_KEY,
@@ -3471,13 +4033,13 @@ async function startServer() {
       }
     })();
 
-    // 3. Fast 5s exit polling across all 4 isolated bots' open positions
+    // 3. Fast 2s exit polling (PumpPortal WS + on-chain RPC Bonding Curve + DexScreener fallback)
     setInterval(() => {
       const hasOpen = BOT_COMPETITOR_IDS.some((id) => arenaBots[id].activePositions.size > 0);
       if (hasOpen) {
         void syncLivePositionPrices().catch((err) => console.error('[PriceSyncLoop]', err));
       }
-    }, 5_000);
+    }, 2_000);
 
     // 4. Background live market scan & 4-Bot Parallel Arena Auto-Pilot every 24s
     setInterval(() => {
@@ -3501,6 +4063,16 @@ async function startServer() {
         );
       }
     }, 180_000);
+
+    // 6. Hourly rolling winrate calculation across last 20 trades initiated by each KOL wallet (no auto-removal)
+    refreshWalletRollingStats(true);
+    setInterval(() => {
+      try {
+        refreshWalletRollingStats(true);
+      } catch (err) {
+        console.error('[WalletQualityLoop]', err);
+      }
+    }, 3_600_000);
   });
 }
 

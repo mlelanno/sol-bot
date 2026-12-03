@@ -18,6 +18,10 @@ logs/
 data/active_positions.json
 data/paper_ledger.json
 data/paper_ledger.json.tmp
+data/slippage_calibration.json
+data/slippage_calibration.json.tmp
+data/wallet_quality_stats.json
+data/wallet_quality_stats.json.tmp
 data/*.tmp
 *.tmp
 

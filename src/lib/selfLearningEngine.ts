@@ -1,11 +1,14 @@
 import {
   DEFAULT_TERMINAL_FILTERS,
+  classifyConvictionTier,
   classifyTerminalToken,
   cloneTerminalFilters,
   computeBotDynamicStopLoss,
+  computeCapitalHierarchy,
   computeRealisticExecutionCost,
   evaluatePositionExits,
   type ActivePosition,
+  type KolSignal,
   type PortfolioMetrics,
   type SquadCycleReport,
   type TerminalFiltersConfig,
@@ -59,6 +62,7 @@ export interface TokenReplaySample {
   agentScore: number;
   hasOfficialX: boolean;
   kolCount: number;
+  kolArrivals?: Array<{ at: number; wallet: string }>;
   priceSamples: ReplayPricePoint[];
 }
 
@@ -98,6 +102,7 @@ export interface BacktestReport {
   expectancySol: number;
   profitFactor: number;
   maxDrawdownPct: number;
+  correlatedMaxDrawdownPct: number;
   scoreComposite: number;
   vsBaselineDeltaSol: number;
   sampleTickers: string[];
@@ -112,6 +117,7 @@ export interface BacktestReport {
   oosNetPnlSol: number;
   oosProfitFactor: number;
   oosMaxDrawdownPct: number;
+  oosCorrelatedMaxDrawdownPct?: number;
   oosVsBaselineDeltaSol: number;
 }
 
@@ -209,6 +215,9 @@ export function updateReplaySamples(
   for (const item of existing) {
     byMint.set(item.mint, {
       ...item,
+      kolArrivals: Array.isArray(item.kolArrivals)
+        ? item.kolArrivals.map((k) => ({ ...k }))
+        : [],
       priceSamples: [...item.priceSamples],
     });
   }
@@ -217,6 +226,14 @@ export function updateReplaySamples(
     if (!tok.mint || tok.priceUsd <= 0 || tok.marketCapUsd <= 0) continue;
     const prev = byMint.get(tok.mint);
     if (!prev) {
+      const initialArrivals: Array<{ at: number; wallet: string }> = [];
+      const seenWallets = new Set<string>();
+      for (const sig of tok.kolSignals || []) {
+        const wallet = (sig?.wallet || '').trim();
+        if (!wallet || seenWallets.has(wallet)) continue;
+        seenWallets.add(wallet);
+        initialArrivals.push({ at: nowMs, wallet });
+      }
       byMint.set(tok.mint, {
         mint: tok.mint,
         ticker: tok.ticker,
@@ -254,6 +271,7 @@ export function updateReplaySamples(
         agentScore: tok.agentScore,
         hasOfficialX: Boolean(tok.twitterPulse?.hasOfficialX),
         kolCount: tok.kolSignals.length,
+        kolArrivals: initialArrivals,
         priceSamples: [{ t: nowMs, priceUsd: tok.priceUsd, mcUsd: tok.marketCapUsd }],
       });
     } else {
@@ -271,6 +289,17 @@ export function updateReplaySamples(
         }
       }
       if (!tickValid) continue;
+
+      // Enregistre l'horodatage réel des nouveaux signaux KOL arrivés pendant la vie du token
+      const arrivals = prev.kolArrivals || [];
+      for (const sig of tok.kolSignals || []) {
+        const wallet = (sig?.wallet || '').trim();
+        if (!wallet) continue;
+        if (!arrivals.some((a) => a.wallet === wallet)) {
+          arrivals.push({ at: nowMs, wallet });
+        }
+      }
+      prev.kolArrivals = arrivals;
 
       prev.peakMcUsd = Math.max(prev.peakMcUsd, tok.marketCapUsd);
       prev.minMcUsd = Math.min(prev.minMcUsd, tok.marketCapUsd);
@@ -292,8 +321,39 @@ export function updateReplaySamples(
 }
 
 /**
- * Replays a strategy candidate across recorded real tokens using realistic
- * AMM price impact, 1% buy+sell DEX fees, Jito tips, and tiered TP/SL/Time-Stop exits.
+ * Reconstruit les signaux KOL connus à l'instant `atMs` (sans fuite du futur).
+ * Conserve un fallback compatible si un ancien échantillon ne contient pas encore `kolArrivals`.
+ */
+export function reconstructKolSignalsAt(sample: TokenReplaySample, atMs: number): KolSignal[] {
+  if (Array.isArray(sample.kolArrivals)) {
+    const seen = new Set<string>();
+    const signals: KolSignal[] = [];
+    for (const arrival of sample.kolArrivals) {
+      if (!arrival || typeof arrival.wallet !== 'string') continue;
+      const wallet = arrival.wallet.trim();
+      if (!wallet || arrival.at > atMs || seen.has(wallet)) continue;
+      seen.add(wallet);
+      signals.push({
+        wallet,
+        name: wallet.slice(0, 6),
+        solSpent: 1.0,
+      });
+    }
+    return signals;
+  }
+
+  const fallbackCount = Math.max(0, Math.round(sample.kolCount || 0));
+  return Array.from({ length: fallbackCount }, (_, idx) => ({
+    wallet: `legacy-kol-${idx + 1}`,
+    name: `KOL-${idx + 1}`,
+    solSpent: 1.0,
+  }));
+}
+
+/**
+ * Replays a strategy candidate chronologically across up to 4 simultaneous positions
+ * using Reserve Floor (computeCapitalHierarchy), classifyConvictionTier parity,
+ * time-gated kolArrivals, AMM slippage, 1% DEX fees, Jito tips, and correlated portfolio drawdown.
  */
 export function simulateStrategyOnReplaySamples(
   candidate: StrategyCandidate,
@@ -304,9 +364,9 @@ export function simulateStrategyOnReplaySamples(
   const p = candidate.params;
   const activeFilters = cloneTerminalFilters(terminalFilters ?? DEFAULT_TERMINAL_FILTERS);
   const strictTerminal = activeFilters.strictOnly !== false;
-  let equity = initialCapitalSol;
+  let realizedBalanceSol = initialCapitalSol;
   let peakEquity = initialCapitalSol;
-  let maxDrawdownPct = 0;
+  let correlatedMaxDrawdownPct = 0;
   let wins = 0;
   let tradesCount = 0;
   let grossProfit = 0;
@@ -338,187 +398,335 @@ export function simulateStrategyOnReplaySamples(
     ollamaModel: '',
   };
 
+  interface SimOpenPosition {
+    tok: TokenReplaySample;
+    syntheticToken: TrenchToken;
+    pos: ActivePosition;
+    tradePnlSol: number;
+  }
+
+  type TimelineEvent =
+    | {
+        kind: 'ENTRY';
+        t: number;
+        orderIdx: number;
+        tok: TokenReplaySample;
+        pts: ReplayPricePoint[];
+      }
+    | {
+        kind: 'TICK';
+        t: number;
+        orderIdx: number;
+        tok: TokenReplaySample;
+        pt: ReplayPricePoint;
+        isLastTick: boolean;
+      };
+
   const ordered = [...samples].sort((a, b) => a.discoveredAt - b.discoveredAt);
+  const timeline: TimelineEvent[] = [];
 
-  for (const tok of ordered) {
-    if (tok.priceSamples.length < 2) continue;
-    if (!tok.rugChecked || tok.mintAuthorityActive || tok.freezeAuthorityActive) continue;
-    if (tok.rugged || tok.lpUnlocked) continue;
-    if (tok.isMigrated && typeof tok.lpLockedPct === 'number' && tok.lpLockedPct < 80) continue;
-    if (tok.bundledWallets >= 4 || tok.top10HoldersPct > p.maxTop10Pct) continue;
+  ordered.forEach((tok, orderIdx) => {
+    if (tok.priceSamples.length < 2) return;
+    const pts = [...tok.priceSamples].sort((a, b) => a.t - b.t);
+    timeline.push({ kind: 'ENTRY', t: pts[0].t, orderIdx, tok, pts });
+    for (let i = 1; i < pts.length; i += 1) {
+      timeline.push({
+        kind: 'TICK',
+        t: pts[i].t,
+        orderIdx,
+        tok,
+        pt: pts[i],
+        isLastTick: i === pts.length - 1,
+      });
+    }
+  });
 
-    const effectiveVol5m = tok.volume5mUsd ?? tok.buys5m * 50;
-    const stageRes = classifyTerminalToken(
-      {
+  // Chronologie réelle : à timestamp égal, les sorties libèrent d'abord les slots/capital avant les nouvelles entrées
+  timeline.sort((a, b) => {
+    if (a.t !== b.t) return a.t - b.t;
+    if (a.kind !== b.kind) return a.kind === 'TICK' ? -1 : 1;
+    return a.orderIdx - b.orderIdx;
+  });
+
+  const openPositions = new Map<string, SimOpenPosition>();
+  const maxOpen = Math.max(1, simConfig.maxOpenPositions ?? 4);
+
+  const recordCorrelatedDrawdown = () => {
+    let unrealizedSol = 0;
+    for (const st of openPositions.values()) {
+      if (st.pos.entryPriceUsd > 0) {
+        const pct = (st.pos.currentPriceUsd - st.pos.entryPriceUsd) / st.pos.entryPriceUsd;
+        unrealizedSol += st.pos.remainingSol * pct;
+      }
+    }
+    const effectiveEquity = Math.max(0.05, realizedBalanceSol + unrealizedSol);
+    if (effectiveEquity > peakEquity) peakEquity = effectiveEquity;
+    const dd = peakEquity > 0 ? ((peakEquity - effectiveEquity) / peakEquity) * 100 : 0;
+    if (dd > correlatedMaxDrawdownPct) correlatedMaxDrawdownPct = dd;
+  };
+
+  const finalizeClosedTrade = (st: SimOpenPosition) => {
+    tradesCount += 1;
+    tickers.push(st.tok.ticker);
+    if (st.tradePnlSol > 0) {
+      wins += 1;
+      grossProfit += st.tradePnlSol;
+    } else {
+      grossLoss += Math.abs(st.tradePnlSol);
+    }
+    openPositions.delete(st.tok.mint);
+  };
+
+  for (const ev of timeline) {
+    if (ev.kind === 'ENTRY') {
+      const tok = ev.tok;
+      if (openPositions.has(tok.mint) || openPositions.size >= maxOpen) continue;
+      if (!tok.rugChecked || tok.mintAuthorityActive || tok.freezeAuthorityActive) continue;
+      if (tok.rugged || tok.lpUnlocked) continue;
+      if (tok.isMigrated && typeof tok.lpLockedPct === 'number' && tok.lpLockedPct < 80) continue;
+      if (tok.bundledWallets >= 4 || tok.top10HoldersPct > p.maxTop10Pct) continue;
+
+      const effectiveVol5m = tok.volume5mUsd ?? tok.buys5m * 50;
+      const stageRes = classifyTerminalToken(
+        {
+          mint: tok.mint,
+          launchpad: tok.launchpad,
+          ageMinutes: tok.ageMinutesAtDiscovery,
+          marketCapUsd: tok.initialMcUsd,
+          volume5mUsd: effectiveVol5m,
+          volume1hUsd: tok.volume1hUsd,
+          volume24hUsd: tok.volume24hUsd,
+          totalFeesSol: tok.totalFeesSol,
+          dexId: tok.dexId,
+          isMigrated: tok.isMigrated,
+          mayhemMode: tok.mayhemMode,
+          devHoldingPct: tok.devHoldingPct,
+          snipersHoldingPct: tok.snipersHoldingPct,
+          bundlesHoldingPct: tok.bundlesHoldingPct,
+          bundledWallets: tok.bundledWallets,
+        },
+        activeFilters
+      );
+
+      if (strictTerminal) {
+        if (!stageRes.matched) continue;
+      } else {
+        if (tok.ageMinutesAtDiscovery > p.maxTokenAgeMinutes) continue;
+        if (tok.initialMcUsd < 8000) continue;
+      }
+
+      const isBondingCurveStage = stageRes.stage === 'NEW' || stageRes.stage === 'SOON';
+      const effectiveMinLiq =
+        strictTerminal && p.minLiquidityUsd <= 4000
+          ? isBondingCurveStage
+            ? Math.min(p.minLiquidityUsd, 1500)
+            : stageRes.stage === 'MIGRATED'
+              ? Math.min(p.minLiquidityUsd, 2500)
+              : p.minLiquidityUsd
+          : p.minLiquidityUsd;
+      if (tok.liquidityUsd < effectiveMinLiq) continue;
+      if (tok.agentScore < p.minScore) continue;
+
+      const liqMcRatioPct = tok.initialMcUsd > 0 ? (tok.liquidityUsd / tok.initialMcUsd) * 100 : 0;
+      if (liqMcRatioPct < p.minLiqMcRatioPct) continue;
+      if (tok.isMigrated && tok.initialMcUsd > 0 && liqMcRatioPct > 115) continue;
+
+      const kolsAtEntry = reconstructKolSignalsAt(tok, ev.t);
+      const buySellRatio = tok.sells5m > 0 ? tok.buys5m / tok.sells5m : tok.buys5m;
+      if (tok.buys5m < 4 && kolsAtEntry.length === 0) continue;
+      if (tok.sells5m >= 5 && buySellRatio < p.minBuySellRatio) continue;
+
+      const syntheticToken: TrenchToken = {
         mint: tok.mint,
+        ticker: tok.ticker,
+        name: tok.name,
         launchpad: tok.launchpad,
         ageMinutes: tok.ageMinutesAtDiscovery,
+        priceUsd: tok.initialPriceUsd,
         marketCapUsd: tok.initialMcUsd,
-        volume5mUsd: effectiveVol5m,
-        volume1hUsd: tok.volume1hUsd,
-        volume24hUsd: tok.volume24hUsd,
-        totalFeesSol: tok.totalFeesSol,
-        dexId: tok.dexId,
-        isMigrated: tok.isMigrated,
-        mayhemMode: tok.mayhemMode,
-        devHoldingPct: tok.devHoldingPct,
-        snipersHoldingPct: tok.snipersHoldingPct,
-        bundlesHoldingPct: tok.bundlesHoldingPct,
+        liquidityUsd: tok.liquidityUsd,
+        volume5mUsd: tok.buys5m * 40,
+        buys5m: tok.buys5m,
+        sells5m: tok.sells5m,
+        top10HoldersPct: tok.top10HoldersPct,
         bundledWallets: tok.bundledWallets,
-      },
-      activeFilters
-    );
+        mintAuthorityActive: tok.mintAuthorityActive,
+        freezeAuthorityActive: tok.freezeAuthorityActive,
+        narrativeScore: tok.narrativeScore,
+        kolSignals: kolsAtEntry,
+        agentScore: tok.agentScore,
+        discoveredAt: tok.discoveredAt,
+        rugChecked: tok.rugChecked,
+        twitterPulse: {
+          hasOfficialX: tok.hasOfficialX,
+          caPosted: tok.hasOfficialX,
+          mentions5m: tok.hasOfficialX ? 35 : 15,
+          smartFollowers: tok.hasOfficialX ? 3 : 0,
+          catalystSummary: tok.hasOfficialX ? 'Replay social' : 'Replay organique',
+        },
+      };
 
-    if (strictTerminal) {
-      if (!stageRes.matched) continue;
+      const conviction = classifyConvictionTier(syntheticToken, simConfig, tok.narrativeScore);
+      if (conviction.tier === 'REJECTED' || conviction.allocationPct <= 0) continue;
+
+      const rawAllocSol = Number((realizedBalanceSol * (conviction.allocationPct / 100)).toFixed(4));
+      if (rawAllocSol < 0.025) continue;
+
+      const buyCost = computeRealisticExecutionCost({
+        solAmount: rawAllocSol,
+        liquidityUsd: tok.liquidityUsd,
+        side: 'BUY',
+      });
+      const maxDrag =
+        strictTerminal && (stageRes.stage === 'NEW' || stageRes.stage === 'SOON') ? 22 : 15;
+      if (buyCost.roundTripDragPct > maxDrag) continue;
+
+      let lockedSol = 0;
+      for (const openSt of openPositions.values()) {
+        lockedSol += openSt.pos.remainingSol;
+      }
+      const availableSol = Math.max(0, realizedBalanceSol - lockedSol);
+      const hierarchy = computeCapitalHierarchy(
+        {
+          solBalance: realizedBalanceSol,
+          availableSol,
+          lockedSol,
+        },
+        simConfig
+      );
+      if (
+        hierarchy.deployableSol < rawAllocSol ||
+        availableSol < rawAllocSol ||
+        rawAllocSol <= buyCost.totalFeeSol * 2
+      ) {
+        continue;
+      }
+
+      const entryPrice = tok.initialPriceUsd * buyCost.effectivePriceMult;
+      const netInvestedSol = Math.max(0.01, rawAllocSol - buyCost.totalFeeSol);
+      realizedBalanceSol = Math.max(0.05, realizedBalanceSol - buyCost.totalFeeSol);
+
+      const pos: ActivePosition = {
+        mint: tok.mint,
+        ticker: tok.ticker,
+        name: tok.name,
+        entryPriceUsd: entryPrice,
+        currentPriceUsd: entryPrice,
+        entryMcUsd: tok.initialMcUsd,
+        currentMcUsd: tok.initialMcUsd,
+        investedSol: netInvestedSol,
+        remainingSol: netInvestedSol,
+        liquidityUsd: tok.liquidityUsd,
+        pnlPct: 0,
+        peakPnlPct: 0,
+        tp1Hit: false,
+        botStopLossPct: computeBotDynamicStopLoss(syntheticToken, simConfig),
+        score: tok.agentScore,
+        kols: kolsAtEntry.map((k) => k.name || k.wallet.slice(0, 6)),
+        openedAt: ev.t,
+        exitPlan: 'Replay',
+      };
+
+      openPositions.set(tok.mint, {
+        tok,
+        syntheticToken,
+        pos,
+        tradePnlSol: -buyCost.totalFeeSol,
+      });
+      recordCorrelatedDrawdown();
     } else {
-      if (tok.ageMinutesAtDiscovery > p.maxTokenAgeMinutes) continue;
-      if (tok.initialMcUsd < 8000) continue;
-    }
+      const st = openPositions.get(ev.tok.mint);
+      if (!st) continue;
 
-    const isBondingCurveStage = stageRes.stage === 'NEW' || stageRes.stage === 'SOON';
-    const effectiveMinLiq =
-      strictTerminal && p.minLiquidityUsd <= 4000
-        ? isBondingCurveStage
-          ? Math.min(p.minLiquidityUsd, 1500)
-          : stageRes.stage === 'MIGRATED'
-            ? Math.min(p.minLiquidityUsd, 2500)
-            : p.minLiquidityUsd
-        : p.minLiquidityUsd;
-    if (tok.liquidityUsd < effectiveMinLiq) continue;
-    if (tok.agentScore < p.minScore) continue;
+      // Reconstruit les kolSignals réels disponibles à ce point priceSample (at <= pt.t)
+      const kolsAtPt = reconstructKolSignalsAt(st.tok, ev.pt.t);
+      st.syntheticToken.kolSignals = kolsAtPt;
+      st.syntheticToken.priceUsd = ev.pt.priceUsd;
+      st.syntheticToken.marketCapUsd = ev.pt.mcUsd;
+      st.pos.kols = kolsAtPt.map((k) => k.name || k.wallet.slice(0, 6));
 
-    const liqMcRatioPct = tok.initialMcUsd > 0 ? (tok.liquidityUsd / tok.initialMcUsd) * 100 : 0;
-    if (liqMcRatioPct < p.minLiqMcRatioPct) continue;
-    if (tok.isMigrated && tok.initialMcUsd > 0 && liqMcRatioPct > 115) continue;
+      const rawMult = st.pos.entryPriceUsd > 0 ? ev.pt.priceUsd / st.pos.entryPriceUsd : 1;
+      const rawPnlPct = Number(((rawMult - 1) * 100).toFixed(2));
+      st.pos.currentPriceUsd = ev.pt.priceUsd;
+      st.pos.currentMcUsd = ev.pt.mcUsd;
+      st.pos.pnlPct = rawPnlPct;
+      st.pos.peakPnlPct = Math.max(st.pos.peakPnlPct ?? rawPnlPct, rawPnlPct);
 
-    const buySellRatio = tok.sells5m > 0 ? tok.buys5m / tok.sells5m : tok.buys5m;
-    if (tok.buys5m < 4 && tok.kolCount === 0) continue;
-    if (tok.sells5m >= 5 && buySellRatio < p.minBuySellRatio) continue;
-
-    const allocPct = tok.agentScore >= 80 && tok.kolCount >= 1 ? 0.1 : tok.agentScore >= 68 ? 0.06 : 0.04;
-    const rawAllocSol = Number((equity * allocPct).toFixed(4));
-    if (rawAllocSol < 0.025) continue;
-
-    const buyCost = computeRealisticExecutionCost({
-      solAmount: rawAllocSol,
-      liquidityUsd: tok.liquidityUsd,
-      side: 'BUY',
-    });
-    const maxDrag =
-      strictTerminal && (stageRes.stage === 'NEW' || stageRes.stage === 'SOON') ? 22 : 15;
-    if (buyCost.roundTripDragPct > maxDrag) continue;
-
-    const entryPrice = tok.initialPriceUsd * buyCost.effectivePriceMult;
-    const netInvestedSol = Math.max(0.01, rawAllocSol - buyCost.totalFeeSol);
-
-    const syntheticToken: TrenchToken = {
-      mint: tok.mint,
-      ticker: tok.ticker,
-      name: tok.name,
-      launchpad: tok.launchpad,
-      ageMinutes: tok.ageMinutesAtDiscovery,
-      priceUsd: tok.initialPriceUsd,
-      marketCapUsd: tok.initialMcUsd,
-      liquidityUsd: tok.liquidityUsd,
-      volume5mUsd: tok.buys5m * 40,
-      buys5m: tok.buys5m,
-      sells5m: tok.sells5m,
-      top10HoldersPct: tok.top10HoldersPct,
-      bundledWallets: tok.bundledWallets,
-      mintAuthorityActive: tok.mintAuthorityActive,
-      freezeAuthorityActive: tok.freezeAuthorityActive,
-      narrativeScore: tok.narrativeScore,
-      kolSignals: [],
-      agentScore: tok.agentScore,
-      discoveredAt: tok.discoveredAt,
-      rugChecked: tok.rugChecked,
-    };
-
-    const pos: ActivePosition = {
-      mint: tok.mint,
-      ticker: tok.ticker,
-      name: tok.name,
-      entryPriceUsd: entryPrice,
-      currentPriceUsd: entryPrice,
-      entryMcUsd: tok.initialMcUsd,
-      currentMcUsd: tok.initialMcUsd,
-      investedSol: netInvestedSol,
-      remainingSol: netInvestedSol,
-      liquidityUsd: tok.liquidityUsd,
-      pnlPct: 0,
-      tp1Hit: false,
-      botStopLossPct: computeBotDynamicStopLoss(syntheticToken, simConfig),
-      score: tok.agentScore,
-      kols: [],
-      openedAt: tok.priceSamples[0].t,
-      exitPlan: 'Replay',
-    };
-
-    let tradePnlSol = -buyCost.totalFeeSol;
-
-    for (let i = 1; i < tok.priceSamples.length; i += 1) {
-      const pt = tok.priceSamples[i];
-      const action = evaluatePositionExits(pos, pt.priceUsd, pt.mcUsd, pt.t, simConfig);
+      const action = evaluatePositionExits(st.pos, ev.pt.priceUsd, ev.pt.mcUsd, ev.pt.t, simConfig);
       if (action.type !== 'NONE') {
-        const soldSol = pos.remainingSol * action.sellFraction;
+        const soldSol = st.pos.remainingSol * action.sellFraction;
         const sellCost = computeRealisticExecutionCost({
           solAmount: soldSol,
-          liquidityUsd: tok.liquidityUsd,
+          liquidityUsd: st.tok.liquidityUsd,
           side: 'SELL',
           isStopLossExit: action.type === 'BOT_STOP_LOSS',
         });
-        const realizedExitPrice = pt.priceUsd * sellCost.effectivePriceMult;
-        const exitPct = (realizedExitPrice - pos.entryPriceUsd) / pos.entryPriceUsd;
+        const realizedExitPrice = ev.pt.priceUsd * sellCost.effectivePriceMult;
+        const exitPct = (realizedExitPrice - st.pos.entryPriceUsd) / st.pos.entryPriceUsd;
         const legNetPnl = soldSol * exitPct - sellCost.totalFeeSol;
-        tradePnlSol += legNetPnl;
+        st.tradePnlSol += legNetPnl;
+        realizedBalanceSol = Math.max(0.05, realizedBalanceSol + legNetPnl);
 
         if (action.sellFraction >= 0.99) {
-          pos.remainingSol = 0;
-          break;
+          st.pos.remainingSol = 0;
+          finalizeClosedTrade(st);
         } else {
-          pos.remainingSol = Math.max(0, pos.remainingSol - soldSol);
-          pos.tp1Hit = true;
+          st.pos.remainingSol = Math.max(0, st.pos.remainingSol - soldSol);
+          st.pos.tp1Hit = true;
         }
       }
-    }
 
-    if (pos.remainingSol > 0.0005) {
-      const lastPt = tok.priceSamples[tok.priceSamples.length - 1];
-      const closeCost = computeRealisticExecutionCost({
-        solAmount: pos.remainingSol,
-        liquidityUsd: tok.liquidityUsd,
-        side: 'SELL',
-      });
-      const realizedPrice = lastPt.priceUsd * closeCost.effectivePriceMult;
-      const exitPct = (realizedPrice - pos.entryPriceUsd) / pos.entryPriceUsd;
-      tradePnlSol += pos.remainingSol * exitPct - closeCost.totalFeeSol;
-    }
+      if (ev.isLastTick && openPositions.has(ev.tok.mint)) {
+        if (st.pos.remainingSol > 0.0005) {
+          const closeCost = computeRealisticExecutionCost({
+            solAmount: st.pos.remainingSol,
+            liquidityUsd: st.tok.liquidityUsd,
+            side: 'SELL',
+          });
+          const realizedPrice = ev.pt.priceUsd * closeCost.effectivePriceMult;
+          const exitPct = (realizedPrice - st.pos.entryPriceUsd) / st.pos.entryPriceUsd;
+          const tailNetPnl = st.pos.remainingSol * exitPct - closeCost.totalFeeSol;
+          st.tradePnlSol += tailNetPnl;
+          realizedBalanceSol = Math.max(0.05, realizedBalanceSol + tailNetPnl);
+          st.pos.remainingSol = 0;
+        }
+        finalizeClosedTrade(st);
+      }
 
-    tradesCount += 1;
-    tickers.push(tok.ticker);
-    equity = Math.max(0.05, equity + tradePnlSol);
-    if (equity > peakEquity) peakEquity = equity;
-    const dd = peakEquity > 0 ? ((peakEquity - equity) / peakEquity) * 100 : 0;
-    if (dd > maxDrawdownPct) maxDrawdownPct = dd;
-
-    if (tradePnlSol > 0) {
-      wins += 1;
-      grossProfit += tradePnlSol;
-    } else {
-      grossLoss += Math.abs(tradePnlSol);
+      recordCorrelatedDrawdown();
     }
   }
 
-  const netPnlSol = Number((equity - initialCapitalSol).toFixed(4));
+  // Sécurité finale si un échantillon restait ouvert
+  for (const st of Array.from(openPositions.values())) {
+    if (st.pos.remainingSol > 0.0005) {
+      const lastPt = st.tok.priceSamples[st.tok.priceSamples.length - 1];
+      const closeCost = computeRealisticExecutionCost({
+        solAmount: st.pos.remainingSol,
+        liquidityUsd: st.tok.liquidityUsd,
+        side: 'SELL',
+      });
+      const realizedPrice = lastPt.priceUsd * closeCost.effectivePriceMult;
+      const exitPct = (realizedPrice - st.pos.entryPriceUsd) / st.pos.entryPriceUsd;
+      const tailNetPnl = st.pos.remainingSol * exitPct - closeCost.totalFeeSol;
+      st.tradePnlSol += tailNetPnl;
+      realizedBalanceSol = Math.max(0.05, realizedBalanceSol + tailNetPnl);
+      st.pos.remainingSol = 0;
+    }
+    finalizeClosedTrade(st);
+  }
+  recordCorrelatedDrawdown();
+
+  const netPnlSol = Number((realizedBalanceSol - initialCapitalSol).toFixed(4));
   const winratePct = tradesCount > 0 ? Number(((wins / tradesCount) * 100).toFixed(1)) : 0;
   const expectancySol = tradesCount > 0 ? Number((netPnlSol / tradesCount).toFixed(4)) : 0;
   const profitFactor =
     grossLoss > 0 ? Number((grossProfit / grossLoss).toFixed(2)) : grossProfit > 0 ? 99 : 0;
 
   const sampleWeight = Math.min(1, tradesCount / 8);
+  const roundedDd = Number(correlatedMaxDrawdownPct.toFixed(2));
   const scoreComposite = Number(
-    ((expectancySol * 100 + Math.min(3, profitFactor) * 8 - maxDrawdownPct * 0.45) * sampleWeight).toFixed(2)
+    ((expectancySol * 100 + Math.min(3, profitFactor) * 8 - roundedDd * 0.45) * sampleWeight).toFixed(2)
   );
 
   return {
@@ -533,7 +741,8 @@ export function simulateStrategyOnReplaySamples(
     netPnlSol,
     expectancySol,
     profitFactor,
-    maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
+    maxDrawdownPct: roundedDd,
+    correlatedMaxDrawdownPct: roundedDd,
     scoreComposite,
     vsBaselineDeltaSol: 0,
     sampleTickers: tickers.slice(-8),
@@ -548,6 +757,7 @@ export function simulateStrategyOnReplaySamples(
     oosNetPnlSol: 0,
     oosProfitFactor: 0,
     oosMaxDrawdownPct: 0,
+    oosCorrelatedMaxDrawdownPct: 0,
     oosVsBaselineDeltaSol: 0,
   };
 }
@@ -651,6 +861,25 @@ export function generateChallengerStrategies(
         botSlMaxPct: -38,
         tp2TargetMcUsd: 75000,
         timeStopMinutes: 10,
+      },
+    },
+    {
+      id: 'asymmetric_runner',
+      name: 'Runner Asymétrique (Liq $8k+ · TP2 $110k)',
+      description: 'Coupe les micros-pools à forte friction, exige B/S >= 1.35x et vise des runners $110k MC.',
+      source: 'quant-evolution',
+      params: {
+        ...base,
+        minScore: Math.max(66, base.minScore),
+        minLiquidityUsd: strictTerminal ? 5000 : 8000,
+        minLiqMcRatioPct: 14,
+        minBuySellRatio: 1.35,
+        botSlMinPct: -14,
+        botSlMaxPct: -28,
+        tp1Multiple: 2.0,
+        tp1SellPct: 50,
+        tp2TargetMcUsd: 110000,
+        timeStopMinutes: 7,
       },
     },
     {
@@ -1148,6 +1377,7 @@ export function runSelfLearningCycle(params: {
         expectancySol: canSplitOos ? oos.expectancySol : tr.expectancySol,
         profitFactor: canSplitOos ? oos.profitFactor : tr.profitFactor,
         maxDrawdownPct: canSplitOos ? oos.maxDrawdownPct : tr.maxDrawdownPct,
+        correlatedMaxDrawdownPct: canSplitOos ? oos.correlatedMaxDrawdownPct : tr.correlatedMaxDrawdownPct,
         vsBaselineDeltaSol: canSplitOos ? oosDelta : trainDelta,
         sampleTickers: canSplitOos && oos.sampleTickers.length > 0 ? oos.sampleTickers : tr.sampleTickers,
         trainTradesCount: tr.tradesCount,
@@ -1160,6 +1390,7 @@ export function runSelfLearningCycle(params: {
         oosNetPnlSol: canSplitOos ? oos.netPnlSol : 0,
         oosProfitFactor: canSplitOos ? oos.profitFactor : 0,
         oosMaxDrawdownPct: canSplitOos ? oos.maxDrawdownPct : 0,
+        oosCorrelatedMaxDrawdownPct: canSplitOos ? oos.correlatedMaxDrawdownPct : 0,
         oosVsBaselineDeltaSol: oosDelta,
       };
     })
