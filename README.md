@@ -5,12 +5,12 @@
 # TrenchDesk — Solana Autonomous Quant Fund
 
 **Terminal quantitatif autonome pour les micro-caps Pump.fun & PumpSwap sur Solana**  
-*Arène parallèle à 4 moteurs · Validation Jupiter Round-Trip · Décodage Bonding Curve on-chain · Copy-trading sub-seconde & Mirror Sell · Auto-apprentissage Walk-Forward 60/40 OOS*
+*Arène expérimentale multi-moteurs & stratégies · Validation Jupiter Round-Trip · Décodage Bonding Curve on-chain · Copy-trading sub-seconde & Mirror Sell · Auto-apprentissage Walk-Forward 60/40 OOS*
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](tsconfig.json)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](package.json)
 [![React 19](https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=black)](src/App.tsx)
-[![Tests](https://img.shields.io/badge/Tests_Unitaires-87_Pass%C3%A9s-10B981?style=for-the-badge)](src/lib)
+[![Tests](https://img.shields.io/badge/Tests_Unitaires-93_Pass%C3%A9s-10B981?style=for-the-badge)](src/lib)
 [![Mode](https://img.shields.io/badge/Ex%C3%A9cution-Paper_Trading_R%C3%A9aliste-F59E0B?style=for-the-badge)](#clause-de-simulation--s%C3%A9curit%C3%A9)
 
 </div>
@@ -26,21 +26,21 @@
 ## Sommaire
 
 1. [Vue d'ensemble & Captures de l'interface](#vue-densemble--captures-de-linterface)
-2. [Architecture & Pipeline Temps Réel](#architecture--pipeline-temps-r%C3%A9el)
-3. [L'Arène 4 Bots en Parallèle](#lar%C3%A8ne-4-bots-en-parall%C3%A8le)
+2. [Phase d'Expérimentation & Pages de Tests](#phase-dexp%C3%A9rimentation--pages-de-tests)
+3. [Architecture & Pipeline Temps Réel](#architecture--pipeline-temps-r%C3%A9el)
 4. [Moteur d'Exécution Réaliste, Anti-Honeypot & Capture des Runners](#moteur-dex%C3%A9cution-r%C3%A9aliste-anti-honeypot--capture-des-runners)
 5. [Copy-Trading Événementiel, Qualité KOL & Mirror Sell](#copy-trading-%C3%A9v%C3%A9nementiel-qualit%C3%A9-kol--mirror-sell)
 6. [Lab Auto-IA : Backtest Chronologique 60/40 OOS](#lab-auto-ia--backtest-chronologique-6040-oos)
 7. [Cartographie Complète des Modules](#cartographie-compl%C3%A8te-des-modules)
 8. [Installation, Configuration (`.env`) & Déploiement](#installation-configuration-env--d%C3%A9ploiement)
 9. [Référence Complète de l'API REST & Webhook](#r%C3%A9f%C3%A9rence-compl%C3%A8te-de-lapi-rest--webhook)
-10. [Sécurité, Tests (`87/87`) & Limites Actuelles](#s%C3%A9curit%C3%A9-tests-8787--limites-actuelles)
+10. [Sécurité, Tests (`93/93`) & Limites Actuelles](#s%C3%A9curit%C3%A9-tests-9393--limites-actuelles)
 
 ---
 
 ## Vue d'ensemble & Captures de l'interface
 
-TrenchDesk réunit dans un cockpit unique le suivi de **1 897+ wallets KOL Solana**, le filtrage multi-sources des lancements Pump.fun / PumpSwap (`New`, `Soon`, `Migrated`), une arène de compétition à **4 portefeuilles isolés** (`2.00 SOL` chacun par défaut), et un laboratoire d'auto-évolution quantitative.
+TrenchDesk réunit dans un cockpit unique le suivi de **1 897+ wallets KOL Solana**, le filtrage multi-sources des lancements Pump.fun / PumpSwap (`New`, `Soon`, `Migrated`), une arène de compétition à **portefeuilles isolés** (`2.00 SOL` chacun par défaut) pour tester moteurs et stratégies en parallèle, et un laboratoire d'auto-évolution quantitative.
 
 ### Arène 4 Bots — Classement Live, Équité & Tape KOL
 
@@ -69,6 +69,28 @@ TrenchDesk réunit dans un cockpit unique le suivi de **1 897+ wallets KOL Solan
 
 ---
 
+## Phase d'Expérimentation & Pages de Tests
+
+> [!NOTE]
+> **Projet en phase active de R&D :** aucune stratégie ni moteur définitif n'est encore retenu. TrenchDesk sert actuellement d'arène de test en paper-trading réaliste pour comparer plusieurs architectures et fenêtres de marché avant de sélectionner la meilleure combinaison.
+
+Pour garder ce `README` principal stable, chaque campagne de test dispose de sa propre fiche dédiée :
+
+| Campagne | Statut | Scope | Page dédiée |
+|---|---|---|---|
+| **Test #1 — Arène 4 Moteurs** | Terminé (`49h 13m`) | Comparaison initiale des 4 moteurs (`Baseline`, `IA+Post-Mortem`, `Veto IA`, `IA Libre`) sur profil commun + bilan des correctifs | [**Lire le bilan 4 Bots →**](docs/EXPERIMENT_4_BOTS.md) |
+| **Test #2 — Matrice 4×4 (`16` Bots)** | **En cours (`24h`)** | Croisement des **4 moteurs** × **4 stratégies** (`Migrated`, `Soon`, `Early Sniper <2.5m`, `Conviction Runner`) sur `16 × 2.00 SOL` | [**Voir le protocole 16 Bots (4×4) →**](docs/EXPERIMENT_16_BOTS_4X4.md) |
+
+En résumé, les 4 familles de moteurs comparées reposent toujours sur le même tronc commun :
+- **Bot 1 (`baseline`)** : 100 % déterministe sur les filtres Terminal et la hiérarchie de capital (`Tier S/A/B`).
+- **Bot 2 (`ai_postmortem`)** : décideur `FreeLLMAPI` enrichi par ses propres leçons post-mortem sanitizées.
+- **Bot 3 (`ai_terminal_veto`)** : A/B test pur ajoutant un veto et un sizing IA au-dessus des règles exactes de Bot 1.
+- **Bot 4 (`ai_pump_free`)** : exploration Pump.fun / PumpSwap hors verrou de stage strict, tout en conservant RugCheck, Anti-Sybil et Jupiter.
+
+*(Si `FreeLLMAPI` atteint un quota ou un `429`, `freeLlmTracker` active un backoff progressif et met équitablement les achats IA en pause sans bascule silencieuse vers du déterministe.)*
+
+---
+
 ## Architecture & Pipeline Temps Réel
 
 ```mermaid
@@ -86,7 +108,7 @@ flowchart LR
         SYB["Audit On-Chain / Sybil\nExclusion Meteora DYN2\nRatio Liq/MC <= 115%"]
     end
 
-    subgraph Arena["Arène 4 Moteurs Parallèles (4 x 2.00 SOL)"]
+    subgraph Arena["Arène Parallèle (Portefeuilles Isolés 2.00 SOL)"]
         B1["Bot 1 · Baseline\nDéterministe + ML Brackets"]
         B2["Bot 2 · IA + Post-Mortem\nLeçons réflexives"]
         B3["Bot 3 · Terminal + Veto IA\nJuge LLM + Sizing"]
@@ -117,22 +139,6 @@ flowchart LR
     EXIT --> Lab
     OOS -.->|"Promotion si OOS >= 30 trades"| B1
 ```
-
----
-
-## L'Arène 4 Bots en Parallèle
-
-Chaque candidat validé par le pipeline est évalué **au même instant et sur les mêmes données** par quatre stratégies indépendantes aux portefeuilles isolés (`2.00 SOL` chacun par défaut) :
-
-| Bot | Identifiant | Architecture | Filtres & Particularités |
-|---|---|---|---|
-| **Bot 1 · Actuel** | `baseline` | **100 % Déterministe** | Filtres Terminal stricts (`New <= 1.5m`, `Soon <= 45m`, `Migrated`), hiérarchie de capital (`Tier S / A / B`), calibration ML des tranches de Market Cap. |
-| **Bot 2 · IA + Post-Mortem** | `ai_postmortem` | **LLM + Mémoire Réflexive** | Injecte jusqu'à 8 leçons post-mortem générées après ses propres trades clôturés pour éviter de répéter les mêmes pièges. |
-| **Bot 3 · Terminal + Veto IA** | `ai_terminal_veto` | **Filtres Terminal + Juge IA** | Respecte les bornes du Terminal tout en laissant le LLM poser un veto, ajuster la taille (`maxPositionPct` jusqu'à `25 %`) et le Stop-Loss. |
-| **Bot 4 · IA Libre Pump** | `ai_pump_free` | **Exploration hors fenêtre** | Peut évaluer des tokens Pump.fun / PumpSwap hors fenêtre d'âge stricte du Terminal, tout en restant protégé par le Risk Guard, RugCheck et Jupiter. |
-
-> [!NOTE]
-> **Gestion propre des quotas LLM :** Si `FreeLLMAPI` atteint sa limite ou renvoie un HTTP 429, `freeLlmTracker` active un **backoff progressif (`6m → 12m → 24m → 60m`)**. Les 3 bots IA mettent leurs achats en pause sans basculer silencieusement sur du local, tandis que **Bot 1 (Baseline)** et la surveillance des positions ouvertes continuent `24/7`.
 
 ---
 
@@ -199,9 +205,9 @@ Le moteur `src/lib/selfLearningEngine.ts` rejoue les tokens réellement observé
 
 | Fichier | Responsabilité |
 |---|---|
-| `server.ts` | Serveur Express port `3000`, Vite dev / `dist/` prod, boucle scan `24s`, surveillance `2s`, Lab `3m`, arène 4 bots, webhook Helius |
+| `server.ts` | Serveur Express port `3000`, Vite dev / `dist/` prod, boucle scan `24s`, surveillance `2s`, Lab `3m`, arène parallèle, webhook Helius |
 | `src/lib/tradingEngine.ts` | Risk Guard, hiérarchie du capital (réserve `50 %`), `maxPositionPct`, SL dynamique, paliers TP1/TP2/Profit Lock `20x`, métriques portefeuille |
-| `src/lib/arenaEngine.ts` | Orchestration des 4 bots, prompts IA enrichis (coût Jupiter + winrate KOL), sanitisation anti-injection de prompt (`ticker` / `name`) |
+| `src/lib/arenaEngine.ts` | Orchestration de l'arène, configuration des moteurs/stratégies, prompts IA enrichis, sanitisation anti-injection de prompt (`ticker` / `name`) |
 | `src/lib/jupiterQuote.ts` | Cotation aller-retour `SOL -> Token -> SOL` via Jupiter API, détection honeypot & calcul du `priceImpactPct` réel |
 | `src/lib/onChainPoolPrice.ts` | Dérivation PDA Ed25519 pure JS/Node et décodage binaire `206B` des réserves Bonding Curve Pump.fun via RPC |
 | `src/lib/fastCopyTrade.ts` | Filtre sub-seconde (`Latency <= 12s`, `Anti-Chase <= +25%`, quality gate) et logique `Mirror KOL Sell` |
@@ -211,11 +217,11 @@ Le moteur `src/lib/selfLearningEngine.ts` rejoue les tokens réellement observé
 | `src/lib/slippageCalibration.ts` | Audit post-exécution à `+10 s` comparant slippage simulé et prix observé (`data/slippage_calibration.json`) |
 | `src/lib/llmJudge.ts` | Client unifié FreeLLMAPI / Ollama / Gemini / OpenRouter / xAI + backoff progressif automatique |
 | `src/lib/apiAuth.ts` | Middleware d'authentification `x-api-key` (`DASHBOARD_API_KEY`) et validation secret webhook (`HELIUS_WEBHOOK_SECRET`) |
-| `src/lib/ledgerPersistence.ts` | Chargement & écriture atomique de `data/paper_ledger.json` (positions, trades, equity, replay samples, arène 4 bots) |
+| `src/lib/ledgerPersistence.ts` | Chargement & écriture atomique de `data/paper_ledger.json` (positions, trades, equity, replay samples, arène) |
 
 ### Frontend (`src/App.tsx` & `src/components/`)
 
-- `ArenaView.tsx` — Classement live des 4 bots, courbe d'équité comparative, exports `.md` / `.json` & reset `4 × 2 SOL`
+- `ArenaView.tsx` — Classement live de l'arène, courbe d'équité comparative, exports `.md` / `.json` & reset des portefeuilles (`2.00 SOL` chacun)
 - `AgentSquadView.tsx` — Visualisation **Agent Orbit** (5 agents de décision connectés au cœur) & courbe de réserve `50 %`
 - `TrenchesView.tsx` — Scanner `New / Soon / Migrated`, détail audit holders/sybil, graphique `LiveCandleChart.tsx` & achat manuel paper
 - `PositionsView.tsx` — Positions ouvertes en temps réel (ticks `2s`), PnL net, paliers & ventes partielles/totales
@@ -291,7 +297,7 @@ Toutes les routes `/api/*` sont protégées par `DASHBOARD_API_KEY` (si définie
 | Méthode | Route | Description |
 |---|---|---|
 | `GET` | `/health` | Santé serveur, état PumpPortal WS, nombre de wallets trackés, statut LLM et persistance |
-| `GET` | `/api/state` | État complet (arène 4 bots, portefeuille actif, trenches live, positions, trades, Lab Auto-IA) |
+| `GET` | `/api/state` | État complet (arène complète, portefeuille actif, trenches live, positions, trades, Lab Auto-IA) |
 | `POST` | `/api/config` | Mise à jour des règles Risk Guard (`maxPositionPct` jusqu'à `25 %`, filtres Terminal, `botPaused`) |
 | `POST` | `/api/trenches/scan` | Déclenche un scan manuel GeckoTerminal + DexScreener + RugCheck |
 | `GET` | `/api/candles/:mint` | Bougies 1m GeckoTerminal + marqueurs d'exécution paper |
@@ -304,15 +310,15 @@ Toutes les routes `/api/*` sont protégées par `DASHBOARD_API_KEY` (si définie
 | `POST` | `/api/tape/refresh` | Rafraîchissement du flux des wallets suivis |
 | `POST` | `/api/ollama/test` | Test de connectivité Ollama |
 | `POST` | `/api/freellm/test` | Probe `/v1/models` FreeLLMAPI et réinitialisation du backoff si disponible |
-| `POST` | `/api/ledger/reset` | Réinitialisation complète du ledger paper (`4 × 2.00 SOL`) |
-| `GET` | `/api/session/export` | Export complet de session en Markdown ou JSON (4 bots + comparatif) |
+| `POST` | `/api/ledger/reset` | Réinitialisation complète du ledger paper (`2.00 SOL` par portefeuille) |
+| `GET` | `/api/session/export` | Export complet de session en Markdown ou JSON (par bot ou comparatif `arena`) |
 | `GET` | `/api/learning/report` | Rapport Markdown de la session du Lab Auto-IA |
 | `POST` | `/api/learning/train` | Déclenche un cycle d'entraînement 60/40 OOS |
 | `POST` | `/api/learning/apply` | Applique manuellement une stratégie challenger (`asymmetric_runner`, etc.) |
 | `POST` | `/api/learning/auto-evolve` | Active/désactive la promotion automatique OOS (`>= 30` trades requis) |
 | `POST` | `/api/j7tracker` | Gestion de la watchlist X ↔ Solana |
 | `POST` | `/api/squad/autopilot` | Active/met en pause la boucle autonome |
-| `POST` | `/api/arena/run-cycle` | Déclenche un cycle d'évaluation parallèle des 4 bots de l'arène |
+| `POST` | `/api/arena/run-cycle` | Déclenche un cycle d'évaluation parallèle de l'arène |
 | `POST` | `/api/squad/run-cycle` | Exécute un cycle 5-agents sur un bot spécifique |
 | `POST` | `/api/judge/evaluate` | Évaluation narrative IA ponctuelle d'un token |
 | `POST` | `/webhook` | Réception des événements Helius (`BUY` & `SELL` · protégé par `HELIUS_WEBHOOK_SECRET`) |
@@ -321,11 +327,11 @@ Toutes les routes `/api/*` sont protégées par `DASHBOARD_API_KEY` (si définie
 
 ---
 
-## Sécurité, Tests (`87/87`) & Limites Actuelles
+## Sécurité, Tests (`93/93`) & Limites Actuelles
 
 ### Tests & Qualité
 ```bash
-npm test        # 87/87 tests unitaires (node:test via tsx)
+npm test        # 93/93 tests unitaires (node:test via tsx)
 npm run lint    # Vérification TypeScript stricte (tsc --noEmit)
 npm run build   # Build Vite client + vérification TypeScript serveur
 ```
