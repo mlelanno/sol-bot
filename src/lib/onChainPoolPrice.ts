@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { getEffectiveSolPriceUsd } from './liveSolanaFeed';
 
 export const PUMP_PROGRAM_ID = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P';
 export const PUMP_BONDING_CURVE_DISC_HEX = '17b7f83760d8ac60';
@@ -170,7 +171,7 @@ export function decodePumpBondingCurveAccount(
     };
   }
 
-  const safeSolUsd = solPriceUsd > 0 ? solPriceUsd : 185;
+  const safeSolUsd = solPriceUsd > 0 ? solPriceUsd : getEffectiveSolPriceUsd();
   const vSol = Number(virtualSolReserves) / 1e9;
   const vTok = Number(virtualTokenReserves) / 1e6;
   const rSol = Number(realSolReserves) / 1e9;

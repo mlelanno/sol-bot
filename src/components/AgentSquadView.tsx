@@ -231,7 +231,7 @@ export const AgentSquadView: React.FC<AgentSquadViewProps> = ({
   onOpenPositionsTab,
   onOpenWalletsTab,
   busyAction,
-  activeBotId = 'baseline',
+  activeBotId = 'baseline__s1_migrated',
 }) => {
   const [selectedCycleId, setSelectedCycleId] = useState<string | null>(null);
   const [beamIndex, setBeamIndex] = useState<number>(0);

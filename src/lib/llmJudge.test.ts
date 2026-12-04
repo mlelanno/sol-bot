@@ -5,6 +5,7 @@ import {
   FreeLlmBackoffTracker,
   normalizeOpenAiBaseUrl,
   parseNarrativeJsonContent,
+  parseRetryAfterMs,
   requestFreeLlmChat,
 } from './llmJudge';
 
@@ -52,7 +53,7 @@ test('parseNarrativeJsonContent handles shill alias and invalid JSON gracefully'
   assert.deepEqual(broken.keywords, ['FALLBACK']);
 });
 
-test('FreeLlmBackoffTracker applies 6m -> 12m -> 24m -> 60m schedule and resets on success', () => {
+test('FreeLlmBackoffTracker applies 2m -> 6m -> 15m -> 45m schedule and resets on success', () => {
   const tracker = new FreeLlmBackoffTracker();
   const t0 = 1_700_000_000_000;
   assert.equal(tracker.getStatus(true, t0).state, 'offline');
@@ -119,4 +120,33 @@ test('requestFreeLlmChat enters backoff on mocked HTTP 429 and skips subsequent 
     globalThis.fetch = originalFetch;
   }
 });
+
+test('parseRetryAfterMs honors Retry-After numeric seconds on HTTP 429 instead of defaulting to long backoff', async () => {
+  assert.equal(parseRetryAfterMs('45'), 45_000);
+  assert.equal(parseRetryAfterMs('2'), 5_000); // clamped minimum 5s
+  assert.equal(parseRetryAfterMs('invalid'), null);
+
+  const tracker = new FreeLlmBackoffTracker();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ error: { message: 'Slow down' } }), {
+      status: 429,
+      headers: { 'Content-Type': 'application/json', 'Retry-After': '30' },
+    })) as typeof fetch;
+
+  try {
+    const res = await requestFreeLlmChat(
+      { baseUrl: 'https://freellmapi.com/v1', apiKey: 'test-key', model: 'auto' },
+      [{ role: 'user', content: 'ping' }],
+      { tracker }
+    );
+    assert.equal(res.ok, false);
+    const st = tracker.getStatus(true);
+    assert.equal(st.state, 'backoff');
+    assert.ok(st.nextRetryInSeconds > 0 && st.nextRetryInSeconds <= 31);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 

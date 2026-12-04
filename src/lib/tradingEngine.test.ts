@@ -11,7 +11,9 @@ import {
   evaluatePositionExits,
   evaluateRiskGuard,
   evaluateFiveAgentSquad,
+  hasRecentTickerTrade,
   isPumpEcosystemPool,
+  normalizeTickerKey,
   parseTrackedWalletsImport,
   validatePositionPriceTick,
   type ActivePosition,
@@ -972,6 +974,69 @@ test('evaluatePositionExits laisse courir les moonbags au-delà de 5x et resserr
   assert.equal(lockHigh.type, 'TP2_RUNNER');
   assert.match(lockHigh.reason, /Runner Profit Lock/);
 });
+
+test('validatePositionPriceTick bloque les spikes <12s même sans changement de pool, et hasRecentTickerTrade bloque les clones pendant 25m', () => {
+  const now = Date.now();
+  const crossSourceSpike = validatePositionPriceTick(
+    {
+      entryPriceUsd: 0.000018,
+      currentPriceUsd: 0.000019,
+      entryMcUsd: 18_000,
+      poolAddress: 'SamePumpPool111',
+      openedAt: now - 8_000,
+    },
+    {
+      priceUsd: 0.000046, // 2.55x en 8s sur même pool / cross-source
+      marketCapUsd: 46_000,
+      liquidityUsd: 12_000,
+      pairAddress: 'SamePumpPool111',
+    },
+    now
+  );
+  assert.equal(crossSourceSpike.valid, false);
+  assert.match(crossSourceSpike.reason || '', /cross-source spike|< 12s/i);
+
+  // Au-delà de 12s, un mouvement fort reste accepté (sinon on manquerait les vrais runners)
+  const genuinePump = validatePositionPriceTick(
+    {
+      entryPriceUsd: 0.000018,
+      currentPriceUsd: 0.000032,
+      entryMcUsd: 18_000,
+      poolAddress: 'SamePumpPool111',
+      openedAt: now - 20_000,
+    },
+    {
+      priceUsd: 0.000046,
+      marketCapUsd: 46_000,
+      liquidityUsd: 12_000,
+      pairAddress: 'SamePumpPool111',
+    },
+    now
+  );
+  assert.equal(genuinePump.valid, true);
+
+  assert.equal(normalizeTickerKey(' $CatWif! '), 'catwif');
+  const recentTrades: TradeRecord[] = [
+    {
+      id: 't1',
+      timestamp: new Date(now - 10 * 60_000).toISOString(),
+      mint: 'MintOriginal111',
+      ticker: '$BRAIN',
+      action: 'BUY',
+      amountSol: 0.1,
+      feesSol: 0.002,
+      kols: [],
+      priceUsd: 0.00002,
+      mcUsd: 20_000,
+      pnlSol: 0,
+      pnlPct: 0,
+      reason: 'Entry',
+    },
+  ];
+  assert.equal(hasRecentTickerTrade(recentTrades, [], 'BRAIN', now, 25 * 60_000), true);
+  assert.equal(hasRecentTickerTrade(recentTrades, [], 'BRAIN', now + 20 * 60_000, 25 * 60_000), false);
+});
+
 
 
 

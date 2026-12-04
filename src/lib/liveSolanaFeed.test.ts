@@ -5,11 +5,14 @@ import {
   analyzeRugCheckHolders,
   analyzeRugCheckTerminalMetrics,
   computeRealNarrativeAndScore,
+  extractRugCheckLpLockedPct,
   fetchLiveTokenPrices,
   fetchLiveWalletSwapsFromRpc,
   fetchPoolOhlcvCandles,
   fetchRugCheckReport,
+  getEffectiveSolPriceUsd,
   mapDexAndGeckoToTrenchToken,
+  setCachedLiveSolPriceUsd,
   startPumpPortalStream,
 } from './liveSolanaFeed';
 
@@ -650,6 +653,37 @@ test('fetchPoolOhlcvCandles deduplicates concurrent fetches, negative-caches emp
     globalThis.fetch = originalFetch;
   }
 });
+
+test('extractRugCheckLpLockedPct évite les faux vetos PumpSwap LP 0% et getEffectiveSolPriceUsd reste calibré en temps réel', () => {
+  // PumpSwap rapporte lpLockedPct=0 sans risque "LP Unlocked" -> undefined (pas de faux veto)
+  assert.equal(
+    extractRugCheckLpLockedPct([{ marketType: 'pump_fun_amm', lp: { lpLockedPct: 0 } }], false),
+    undefined
+  );
+
+  // PumpSwap avec risque explicite "LP Unlocked" -> 0 (rejeté)
+  assert.equal(
+    extractRugCheckLpLockedPct([{ marketType: 'pump_fun_amm', lp: { lpLockedPct: 0 } }], true),
+    0
+  );
+
+  // Raydium / Meteora avec 0% -> 0 (rejeté)
+  assert.equal(
+    extractRugCheckLpLockedPct([{ marketType: 'raydium', lp: { lpLockedPct: 0 } }], false),
+    0
+  );
+
+  const prevPrice = getEffectiveSolPriceUsd();
+  try {
+    setCachedLiveSolPriceUsd(92.4);
+    assert.equal(getEffectiveSolPriceUsd(), 92.4);
+    setCachedLiveSolPriceUsd(NaN);
+    assert.equal(getEffectiveSolPriceUsd(), 92.4);
+  } finally {
+    setCachedLiveSolPriceUsd(prevPrice);
+  }
+});
+
 
 
 

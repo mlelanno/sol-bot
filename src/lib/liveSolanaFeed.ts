@@ -11,6 +11,81 @@ import {
 
 export const SOL_MINT = 'So11111111111111111111111111111111111111112';
 
+const DEFAULT_FALLBACK_SOL_USD = 85;
+let cachedLiveSolUsd: { price: number; fetchedAt: number } | null = null;
+let inFlightSolPriceFetch: Promise<number> | null = null;
+
+export function setCachedLiveSolPriceUsd(price: number, nowMs = Date.now()): void {
+  if (Number.isFinite(price) && price >= 10 && price <= 1000) {
+    cachedLiveSolUsd = { price: Number(price.toFixed(2)), fetchedAt: nowMs };
+  }
+}
+
+export function getEffectiveSolPriceUsd(): number {
+  const envVal = Number(process.env.SOL_PRICE_USD || 0);
+  if (Number.isFinite(envVal) && envVal >= 10 && envVal <= 1000) {
+    return envVal;
+  }
+  if (cachedLiveSolUsd && cachedLiveSolUsd.price >= 10 && cachedLiveSolUsd.price <= 1000) {
+    return cachedLiveSolUsd.price;
+  }
+  return DEFAULT_FALLBACK_SOL_USD;
+}
+
+export async function refreshLiveSolUsdPrice(force = false): Promise<number> {
+  const envVal = Number(process.env.SOL_PRICE_USD || 0);
+  if (Number.isFinite(envVal) && envVal >= 10 && envVal <= 1000) {
+    return envVal;
+  }
+  const now = Date.now();
+  if (!force && cachedLiveSolUsd && now - cachedLiveSolUsd.fetchedAt < 60_000) {
+    return cachedLiveSolUsd.price;
+  }
+  if (inFlightSolPriceFetch) {
+    return inFlightSolPriceFetch;
+  }
+  inFlightSolPriceFetch = (async () => {
+    try {
+      const pairs = await fetchJsonWithTimeout<DexPairRaw[]>(
+        `https://api.dexscreener.com/tokens/v1/solana/${SOL_MINT}`,
+        3500
+      );
+      if (Array.isArray(pairs) && pairs.length > 0) {
+        const stableSolPairs = pairs
+          .filter((p) => {
+            const sym = (p.quoteToken?.symbol || '').toUpperCase();
+            const px = Number(p.priceUsd || 0);
+            const liq = Number(p.liquidity?.usd || 0);
+            return (
+              p.baseToken?.address === SOL_MINT &&
+              (sym === 'USDC' || sym === 'USDT' || sym === 'USD1' || sym === 'PYUSD') &&
+              Number.isFinite(px) &&
+              px >= 10 &&
+              px <= 1000 &&
+              liq >= 100_000
+            );
+          })
+          .sort((a, b) => Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0));
+        const best = stableSolPairs[0] || pairs.find((p) => {
+          const px = Number(p.priceUsd || 0);
+          return p.baseToken?.address === SOL_MINT && Number.isFinite(px) && px >= 10 && px <= 1000;
+        });
+        if (best) {
+          const px = Number(best.priceUsd || 0);
+          setCachedLiveSolPriceUsd(px, Date.now());
+          return px;
+        }
+      }
+    } catch {
+      // Keep cached/fallback value if upstream times out
+    }
+    return getEffectiveSolPriceUsd();
+  })().finally(() => {
+    inFlightSolPriceFetch = null;
+  });
+  return inFlightSolPriceFetch;
+}
+
 export const IGNORED_MINTS = new Set([
   SOL_MINT,
   'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
@@ -165,6 +240,7 @@ export interface DexPairRaw {
   url?: string;
   pairAddress?: string;
   baseToken?: { address?: string; name?: string; symbol?: string };
+  quoteToken?: { address?: string; name?: string; symbol?: string };
   priceUsd?: string;
   priceChange?: { m5?: number; h1?: number };
   txns?: { m5?: { buys?: number; sells?: number } };
@@ -361,7 +437,7 @@ export function parseGeckoSwapTrade(
     solAmount = Number(attr.to_token_amount || 0);
   } else {
     const volUsd = Number(attr.volume_in_usd || 0);
-    const defaultSolUsd = Number(process.env.SOL_PRICE_USD || 185) || 185;
+    const defaultSolUsd = getEffectiveSolPriceUsd();
     const solPrice = Number(attr.price_to_in_usd || attr.price_from_in_usd || defaultSolUsd);
     solAmount = solPrice > 10 ? volUsd / solPrice : volUsd / defaultSolUsd;
   }
@@ -495,7 +571,7 @@ export function mapDexAndGeckoToTrenchToken(params: {
   const volume24hUsd = Math.round(
     Number(pair?.volume?.h24 || ga?.volume_usd?.h24 || pair?.volume?.h6 || ga?.volume_usd?.h6 || volume1hUsd)
   );
-  const solUsd = Number(process.env.SOL_PRICE_USD || 185) || 185;
+  const solUsd = getEffectiveSolPriceUsd();
   const totalFeesSol = Number(
     ((Math.max(volume24hUsd, volume1hUsd, vol5mUsd) * 0.01) / solUsd).toFixed(2)
   );
@@ -543,8 +619,12 @@ export function mapDexAndGeckoToTrenchToken(params: {
   const freezeAuthorityActive = rug ? rug.freezeAuthorityActive : true;
   const rugged = Boolean(rug?.rugged);
   const lpLockedPct = rug?.lpLockedPct;
+  const isPumpSwapPool = /pumpswap|pump_fun_amm/i.test(dexLower);
   const lpUnlocked = Boolean(
-    rug?.lpUnlocked || (isMigrated && typeof lpLockedPct === 'number' && lpLockedPct < 80)
+    rug?.lpUnlocked ||
+      (isMigrated &&
+        typeof lpLockedPct === 'number' &&
+        (isPumpSwapPool ? lpLockedPct > 0 && lpLockedPct < 80 : lpLockedPct < 80))
   );
   const mayhemMode = Boolean(
     rug?.risks?.some((r) => /mayhem/i.test(r)) || /mayhem/i.test(dexLower)
@@ -673,6 +753,36 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 5000): Promise<T
   }
 }
 
+export function extractRugCheckLpLockedPct(
+  markets: Array<{ marketType?: string; lp?: { lpLockedPct?: number } }>,
+  lpUnlockedFlag = false
+): number | undefined {
+  if (!Array.isArray(markets) || markets.length === 0) return undefined;
+  const nonZeroPcts: number[] = [];
+  const externalZeroExists = markets.some((m) => {
+    const pct = Number(m?.lp?.lpLockedPct);
+    const mType = String(m?.marketType || '').toLowerCase();
+    const isPumpNative = /pump_fun|pumpfun|pumpswap/.test(mType);
+    return Number.isFinite(pct) && pct === 0 && !isPumpNative;
+  });
+  for (const m of markets) {
+    const pct = Number(m?.lp?.lpLockedPct);
+    if (!Number.isFinite(pct) || pct < 0) continue;
+    const mType = String(m?.marketType || '').toLowerCase();
+    const isPumpNative = /pump_fun|pumpfun|pumpswap/.test(mType);
+    // Pump.fun bonding curves & PumpSwap AMM lock/burn LP natively without Raydium lockers,
+    // so RugCheck frequently emits lpLockedPct: 0 unless LP is genuinely flagged unlocked in risks.
+    if (isPumpNative && pct === 0 && !lpUnlockedFlag) {
+      continue;
+    }
+    nonZeroPcts.push(pct);
+  }
+  if (nonZeroPcts.length === 0) {
+    return externalZeroExists || lpUnlockedFlag ? 0 : undefined;
+  }
+  return Number(Math.min(...nonZeroPcts).toFixed(1));
+}
+
 export async function fetchRugCheckReport(mint: string): Promise<RugCheckSummary | null> {
   const cached = rugCache.get(mint);
   if (cached && Date.now() - cached.fetchedAt < 90_000) {
@@ -705,11 +815,9 @@ export async function fetchRugCheckReport(mint: string): Promise<RugCheckSummary
     data.creator,
     data.insiderNetworks
   );
-  const lpPcts = (data.markets || [])
-    .map((m) => Number(m?.lp?.lpLockedPct))
-    .filter((v) => Number.isFinite(v) && v >= 0);
-  const lpLockedPct = lpPcts.length > 0 ? Number(Math.min(...lpPcts).toFixed(1)) : undefined;
   const risksList = (data.risks || []).map((r) => String(r.name || '')).filter(Boolean);
+  const lpUnlocked = risksList.some((r) => /lp\s*unlocked|unlocked\s*lp/i.test(r));
+  const lpLockedPct = extractRugCheckLpLockedPct(data.markets || [], lpUnlocked);
   const dangerRisks = (data.risks || [])
     .filter((r) => {
       const lvl = String(r.level || '').toLowerCase();
@@ -722,7 +830,6 @@ export async function fetchRugCheckReport(mint: string): Promise<RugCheckSummary
     .map((r) => String(r.name || ''))
     .filter(Boolean)
     .slice(0, 6);
-  const lpUnlocked = risksList.some((r) => /lp\s*unlocked|unlocked\s*lp/i.test(r));
 
   const summary: RugCheckSummary = {
     mintAuthorityActive: Boolean(data.mintAuthority),
@@ -1070,6 +1177,7 @@ export async function fetchLiveMarketSnapshot(params: {
       'https://api.dexscreener.com/token-boosts/latest/v1',
       5000
     ),
+    refreshLiveSolUsdPrice(false),
   ]);
 
   if (freshPools.length > 0) {
@@ -1550,11 +1658,14 @@ export function startPumpPortalStream(options: {
     priceUsd: number;
     marketCapUsd: number;
     liquidityUsd: number;
+    marketCapSol?: number;
+    vSolInBondingCurve?: number;
     side: 'BUY' | 'SELL';
     traderPublicKey?: string;
     solAmount: number;
     at: number;
   }) => void;
+  getSolPriceUsd?: () => number;
   getSubscribedMints?: () => string[];
   onStreamControls?: (ctrl: { syncTokenSubscriptions: (mints: string[]) => void }) => void;
   trackedKeys?: string[];
@@ -1668,7 +1779,7 @@ export function startPumpPortalStream(options: {
           activeTokenSubs.clear();
           const initialMints = options.getSubscribedMints ? options.getSubscribedMints() : [];
           if (initialMints.length > 0) {
-            const uniqueMints = Array.from(new Set(initialMints)).slice(0, 20);
+            const uniqueMints = Array.from(new Set(initialMints)).slice(0, 64);
             socket.send(JSON.stringify({ method: 'subscribeTokenTrade', keys: uniqueMints }));
             for (const m of uniqueMints) activeTokenSubs.add(m);
           }
@@ -1692,7 +1803,7 @@ export function startPumpPortalStream(options: {
           const data = JSON.parse(String(event.data || '{}')) as Record<string, unknown>;
           if (data.txType === 'create' && typeof data.mint === 'string') {
             const mcSol = Number(data.marketCapSol || 28);
-            const solUsd = Number(process.env.SOL_PRICE_USD || 185) || 185;
+            const solUsd = options.getSolPriceUsd?.() ?? getEffectiveSolPriceUsd();
             const entry = {
               mint: data.mint,
               ticker: String(data.symbol || data.mint.slice(0, 6)),
@@ -1731,7 +1842,7 @@ export function startPumpPortalStream(options: {
             }
             const mcSol = Number(data.marketCapSol || 0);
             if (options.onTokenTrade && mcSol > 0) {
-              const solUsd = Number(process.env.SOL_PRICE_USD || 185) || 185;
+              const solUsd = options.getSolPriceUsd?.() ?? getEffectiveSolPriceUsd();
               const marketCapUsd = Math.round(mcSol * solUsd);
               const priceUsd = marketCapUsd / 1_000_000_000;
               const vSol = Number(data.vSolInBondingCurve || 0);
@@ -1741,6 +1852,8 @@ export function startPumpPortalStream(options: {
                 priceUsd,
                 marketCapUsd,
                 liquidityUsd,
+                marketCapSol: mcSol,
+                vSolInBondingCurve: vSol > 0 ? vSol : undefined,
                 side,
                 traderPublicKey:
                   typeof data.traderPublicKey === 'string' ? data.traderPublicKey : undefined,
@@ -1781,7 +1894,7 @@ export function startPumpPortalStream(options: {
   options.onStreamControls?.({
     syncTokenSubscriptions: (mints: string[]) => {
       if (!ws || ws.readyState !== 1) return;
-      const desired = new Set(mints.filter(Boolean).slice(0, 20));
+      const desired = new Set(mints.filter(Boolean).slice(0, 64));
       const toAdd: string[] = [];
       const toRemove: string[] = [];
       for (const m of desired) {

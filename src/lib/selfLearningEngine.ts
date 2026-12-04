@@ -316,7 +316,12 @@ export function updateReplaySamples(
   }
 
   return Array.from(byMint.values())
-    .sort((a, b) => b.discoveredAt - a.discoveredAt)
+    .sort((a, b) => {
+      const aQuality = a.rugChecked && a.liquidityUsd >= 1500 ? 1 : 0;
+      const bQuality = b.rugChecked && b.liquidityUsd >= 1500 ? 1 : 0;
+      if (bQuality !== aQuality) return bQuality - aQuality;
+      return b.discoveredAt - a.discoveredAt;
+    })
     .slice(0, maxTokens);
 }
 
@@ -725,9 +730,12 @@ export function simulateStrategyOnReplaySamples(
 
   const sampleWeight = Math.min(1, tradesCount / 8);
   const roundedDd = Number(correlatedMaxDrawdownPct.toFixed(2));
-  const scoreComposite = Number(
-    ((expectancySol * 100 + Math.min(3, profitFactor) * 8 - roundedDd * 0.45) * sampleWeight).toFixed(2)
-  );
+  const scoreComposite =
+    tradesCount === 0
+      ? -999
+      : Number(
+          ((expectancySol * 100 + Math.min(3, profitFactor) * 8 - roundedDd * 0.45) * sampleWeight).toFixed(2)
+        );
 
   return {
     strategyId: candidate.id,
@@ -802,14 +810,14 @@ export function generateChallengerStrategies(
     },
     {
       id: 'liq_shield',
-      name: 'Bouclier Liquidité ($12k+ · Liq/MC >= 15%)',
+      name: `Bouclier Liquidité (${strictTerminal ? '$6.5k+' : '$10k+'} · Liq/MC >= 14%)`,
       description: 'Évite les pools illiquides qui mangent 10%+ en slippage et exige Top10 <= 18%.',
       source: 'quant-evolution',
       params: {
         ...base,
-        minLiquidityUsd: 12000,
+        minLiquidityUsd: strictTerminal ? 6500 : 10000,
         maxTop10Pct: 18,
-        minLiqMcRatioPct: 15,
+        minLiqMcRatioPct: 14,
         minBuySellRatio: 1.3,
         botSlMinPct: -18,
         botSlMaxPct: -32,
@@ -817,18 +825,18 @@ export function generateChallengerStrategies(
     },
     {
       id: 'grad_velocity',
-      name: 'Vélocité Organique / Graduation ($15k+)',
-      description: 'Inspiré des bots Raydium/PumpSwap : forte vélocité d’achat (1.5x) et profondeur >= 14% MC.',
+      name: `Vélocité Organique / Graduation (${strictTerminal ? '$8k+' : '$12k+'})`,
+      description: 'Inspiré des bots Raydium/PumpSwap : forte vélocité d’achat (1.5x) et profondeur >= 10% MC.',
       source: 'quant-evolution',
       params: {
         ...base,
-        maxTokenAgeMinutes: 8,
-        minScore: 68,
-        minLiquidityUsd: 15000,
-        minLiqMcRatioPct: 14,
-        minBuySellRatio: 1.5,
+        maxTokenAgeMinutes: 12,
+        minScore: 66,
+        minLiquidityUsd: strictTerminal ? 8000 : 12000,
+        minLiqMcRatioPct: 10,
+        minBuySellRatio: 1.4,
         maxTop10Pct: 20,
-        tp1Multiple: 1.9,
+        tp1Multiple: 1.85,
         tp1SellPct: 55,
         tp2TargetMcUsd: 80000,
       },
@@ -999,7 +1007,8 @@ export function computeMainnetReadiness(
   closedSells: TradeRecord[],
   baselineReport: BacktestReport | null,
   totalBuyFeesSol = 0,
-  initialCapitalSol = 2.0
+  initialCapitalSol = 2.0,
+  chronologicalTrades?: TradeRecord[]
 ): {
   readinessScore: number;
   isViableForMainnet: boolean;
@@ -1012,21 +1021,39 @@ export function computeMainnetReadiness(
   let grossLoss = 0;
   let netPnl = -Math.max(0, totalBuyFeesSol);
   const startCap = initialCapitalSol > 0 ? initialCapitalSol : 2.0;
-  let equity = startCap - Math.max(0, totalBuyFeesSol);
-  let peak = Math.max(0.01, equity);
-  let maxDd = 0;
 
   for (const t of closedSells) {
     netPnl += t.pnlSol;
-    equity += t.pnlSol;
-    if (equity > peak) peak = equity;
-    const dd = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
-    if (dd > maxDd) maxDd = dd;
     if (t.pnlSol > 0) {
       wins += 1;
       grossProfit += t.pnlSol;
     } else if (t.pnlSol < 0) {
       grossLoss += Math.abs(t.pnlSol);
+    }
+  }
+
+  let maxDd = 0;
+  if (chronologicalTrades && chronologicalTrades.length > 0) {
+    let equity = startCap;
+    let peak = Math.max(0.01, startCap);
+    for (const t of chronologicalTrades) {
+      if (t.action === 'BUY') {
+        equity -= t.feesSol || 0;
+      } else if (t.action === 'SELL') {
+        equity += t.pnlSol || 0;
+        if (equity > peak) peak = equity;
+      }
+      const dd = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
+      if (dd > maxDd) maxDd = dd;
+    }
+  } else {
+    let equity = startCap - Math.max(0, totalBuyFeesSol);
+    let peak = Math.max(0.01, equity);
+    for (const t of closedSells) {
+      equity += t.pnlSol;
+      if (equity > peak) peak = equity;
+      const dd = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
+      if (dd > maxDd) maxDd = dd;
     }
   }
 
@@ -1394,15 +1421,28 @@ export function runSelfLearningCycle(params: {
         oosVsBaselineDeltaSol: oosDelta,
       };
     })
-    .sort((a, b) => b.trainScoreComposite - a.trainScoreComposite);
+    .sort((a, b) => {
+      const aEligible = a.trainTradesCount >= 2 && (!canSplitOos || a.oosTradesCount >= 2);
+      const bEligible = b.trainTradesCount >= 2 && (!canSplitOos || b.oosTradesCount >= 2);
+      if (aEligible !== bEligible) return aEligible ? -1 : 1;
+      const aHasTrades = a.trainTradesCount > 0;
+      const bHasTrades = b.trainTradesCount > 0;
+      if (aHasTrades !== bHasTrades) return aHasTrades ? -1 : 1;
+      return b.trainScoreComposite - a.trainScoreComposite;
+    });
 
   const baselineReport = mergedReports.find((r) => r.strategyId === 'baseline') || mergedReports[0] || null;
-  const bestStrategy = mergedReports[0] || null;
+  const minOosRequired = Math.min(5, Math.max(2, Math.floor(oosSamples.length * 0.4)));
+  const bestEligibleCandidate = mergedReports.find((c) =>
+    canSplitOos ? c.oosTradesCount >= minOosRequired : c.trainTradesCount >= 2
+  );
+  const bestStrategy = bestEligibleCandidate || baselineReport;
   const readiness = computeMainnetReadiness(
     closedSells,
     baselineReport,
     totalBuyFeesSol,
-    params.activeConfig.initialCapitalSol
+    params.activeConfig.initialCapitalSol,
+    params.trades
   );
   const bracketInsights = computeBracketInsights(closedSells);
   const totalPricePoints = params.replaySamples.reduce((s, r) => s + r.priceSamples.length, 0);

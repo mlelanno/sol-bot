@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_TRADER_CONFIG,
+  computePortfolioMetrics,
   computeRealisticExecutionCost,
   evaluateDeadPoolRugExit,
   evaluateRiskGuard,
@@ -879,6 +880,123 @@ test('Point 3 : updateReplaySamples capture kolArrivals, reconstructKolSignalsAt
   );
   assert.equal(multiReport.maxDrawdownPct, multiReport.correlatedMaxDrawdownPct);
 });
+
+test('Lab Auto-IA : pénalise 0T à -999, préserve les tokens $1.5k+ du replay devant les spam $0, et aligne le drawdown chronologique', () => {
+  const t0 = 1_700_000_000_000;
+  // 1. Stratégie 0 trade reçoit scoreComposite = -999 et ne peut pas battre un challenger actif
+  const activeCandidate = generateChallengerStrategies(DEFAULT_TRADER_CONFIG, 0)[0];
+  const zeroTradesReport = simulateStrategyOnReplaySamples(activeCandidate, [], 2.0);
+  assert.equal(zeroTradesReport.tradesCount, 0);
+  assert.equal(zeroTradesReport.scoreComposite, -999);
+
+  // 2. updateReplaySamples garde les tokens audités $1.5k+ quand la fenêtre > 240 reçoit du spam $0
+  const goodToken: import('./tradingEngine').TrenchToken = {
+    mint: 'AuditedGood1111111111111111111111111111pump',
+    ticker: 'GOOD',
+    name: 'Good Audited',
+    launchpad: 'pump.fun',
+    ageMinutes: 2,
+    priceUsd: 0.00002,
+    marketCapUsd: 22_000,
+    liquidityUsd: 14_000,
+    volume5mUsd: 16_000,
+    buys5m: 60,
+    sells5m: 20,
+    top10HoldersPct: 14,
+    bundledWallets: 0,
+    mintAuthorityActive: false,
+    freezeAuthorityActive: false,
+    narrativeScore: 30,
+    kolSignals: [],
+    agentScore: 80,
+    discoveredAt: t0,
+    rugChecked: true,
+  };
+  let samples = updateReplaySamples([], [goodToken], t0);
+  const spamBatch: Array<import('./tradingEngine').TrenchToken> = Array.from({ length: 260 }, (_, idx) => ({
+    ...goodToken,
+    mint: `SpamZero${idx}1111111111111111111111111111pump`,
+    ticker: `SPAM${idx}`,
+    liquidityUsd: 0,
+    marketCapUsd: 4_000,
+    rugChecked: false,
+    discoveredAt: t0 + 1000 + idx,
+  }));
+  samples = updateReplaySamples(samples, spamBatch, t0 + 5_000);
+  assert.ok(samples.some((s) => s.mint === goodToken.mint), 'Audited $14k liq token should survive spam eviction');
+
+  // 3. computeMainnetReadiness calcule le maxDrawdown chronologiquement comme computePortfolioMetrics
+  const chronologicalTrades: TradeRecord[] = [
+    {
+      id: 'b1',
+      timestamp: new Date(t0 + 10_000).toISOString(),
+      mint: 'M1',
+      ticker: 'M1',
+      action: 'BUY',
+      amountSol: 0.2,
+      feesSol: 0,
+      kols: [],
+      priceUsd: 0.00002,
+      mcUsd: 20_000,
+      pnlSol: 0,
+      pnlPct: 0,
+      reason: 'Entry',
+    },
+    {
+      id: 's1',
+      timestamp: new Date(t0 + 20_000).toISOString(),
+      mint: 'M1',
+      ticker: 'M1',
+      action: 'SELL',
+      amountSol: 0.1,
+      feesSol: 0,
+      kols: [],
+      priceUsd: 0.00001,
+      mcUsd: 10_000,
+      pnlSol: -0.1,
+      pnlPct: -50,
+      reason: 'SL',
+    },
+    ...[2, 3, 4, 5].map((i) => ({
+      id: `s${i}`,
+      timestamp: new Date(t0 + (20 + i * 10) * 1000).toISOString(),
+      mint: `M${i}`,
+      ticker: `M${i}`,
+      action: 'SELL' as const,
+      amountSol: 0.3,
+      feesSol: 0,
+      kols: [],
+      priceUsd: 0.00004,
+      mcUsd: 40_000,
+      pnlSol: 0.1,
+      pnlPct: 50,
+      reason: 'TP1',
+    })),
+  ];
+  const reversedSellsNewestFirst = chronologicalTrades
+    .filter((t) => t.action === 'SELL')
+    .reverse();
+  const todayPrefix = new Date(t0).toISOString().slice(0, 10);
+  const portfolioMetrics = computePortfolioMetrics(
+    chronologicalTrades,
+    [],
+    DEFAULT_TRADER_CONFIG,
+    todayPrefix
+  );
+  const readiness = computeMainnetReadiness(
+    reversedSellsNewestFirst,
+    null,
+    0,
+    DEFAULT_TRADER_CONFIG.initialCapitalSol,
+    chronologicalTrades
+  );
+  const ddCriterion = readiness.readinessCriteria.find((c) => c.id === 'drawdown');
+  assert.ok(ddCriterion);
+  // Avec chronologie correcte (-0.1 sur 2.0 => 5.0%), aligné avec computePortfolioMetrics
+  assert.equal(portfolioMetrics.maxDrawdownPct, 5);
+  assert.equal(ddCriterion.actual, '-5.0%');
+});
+
 
 
 

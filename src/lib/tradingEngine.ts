@@ -305,7 +305,7 @@ export function classifyTerminalToken(
 ): TerminalStageClassification {
   const filters = cloneTerminalFilters(rawFilters);
   const effectiveVolumeUsd = Math.max(token.volume5mUsd || 0, token.volume1hUsd || 0);
-  const solUsd = 185;
+  const solUsd = 85;
   const effectiveFeesSol =
     typeof token.totalFeesSol === 'number' && Number.isFinite(token.totalFeesSol)
       ? token.totalFeesSol
@@ -532,7 +532,10 @@ export interface PriceTickValidation {
  * while Market Cap drops or remains flat).
  */
 export function validatePositionPriceTick(
-  pos: Pick<ActivePosition, 'entryPriceUsd' | 'entryMcUsd' | 'poolAddress'> & { openedAt?: number },
+  pos: Pick<ActivePosition, 'entryPriceUsd' | 'entryMcUsd' | 'poolAddress'> & {
+    openedAt?: number;
+    currentPriceUsd?: number;
+  },
   live: LivePriceQuote,
   nowMs = Date.now()
 ): PriceTickValidation {
@@ -577,6 +580,19 @@ export function validatePositionPriceTick(
         reason: `Anomalous early pool-switch spike (${priceRatio.toFixed(2)}x in ${Math.round(heldSeconds)}s)`,
       };
     }
+  }
+
+  const prevPriceRef =
+    typeof pos.currentPriceUsd === 'number' && pos.currentPriceUsd > 0
+      ? pos.currentPriceUsd
+      : pos.entryPriceUsd;
+  const stepRatio = prevPriceRef > 0 ? live.priceUsd / prevPriceRef : 1;
+
+  if (heldSeconds !== null && heldSeconds < 12 && priceRatio >= 2.25 && stepRatio >= 2.0) {
+    return {
+      valid: false,
+      reason: `Unverified instant cross-source spike (${priceRatio.toFixed(2)}x in ${Math.round(heldSeconds)}s)`,
+    };
   }
 
   if (heldSeconds !== null && heldSeconds < 25 && priceRatio > 5.0) {
@@ -813,6 +829,39 @@ export function computeBotDynamicStopLoss(token: TrenchToken, config: TraderConf
 
   const dynamicSl = minSl - spread * allowance;
   return Number(dynamicSl.toFixed(1));
+}
+
+export function normalizeTickerKey(ticker: string): string {
+  return String(ticker || '')
+    .trim()
+    .replace(/^\$+/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+export function hasRecentTickerTrade(
+  trades: ReadonlyArray<Pick<TradeRecord, 'action' | 'ticker' | 'timestamp'>>,
+  activePositions: Iterable<Pick<ActivePosition, 'ticker'>>,
+  ticker: string,
+  nowMs = Date.now(),
+  cooldownMs = 25 * 60_000
+): boolean {
+  const key = normalizeTickerKey(ticker);
+  if (!key) return false;
+  for (const pos of activePositions) {
+    if (normalizeTickerKey(pos.ticker) === key) {
+      return true;
+    }
+  }
+  for (let i = trades.length - 1; i >= 0; i -= 1) {
+    const tr = trades[i];
+    if (!tr || normalizeTickerKey(tr.ticker) !== key) continue;
+    const ts = Date.parse(tr.timestamp);
+    if (Number.isFinite(ts) && nowMs - ts <= cooldownMs) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function evaluateRiskGuard(

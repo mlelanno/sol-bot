@@ -27,9 +27,14 @@ import type {
   StrategyParams,
 } from './lib/selfLearningEngine';
 import type {
+  AnyBotId,
   ArenaBotSummary,
   BotCompetitorMeta,
+  BotEngineId,
+  BotEngineMeta,
   BotSlotId,
+  BotStrategyId,
+  BotStrategyMeta,
   PostMortemLesson,
 } from './lib/arenaEngine';
 
@@ -58,9 +63,14 @@ export type {
   LearningState,
   ReadinessCriterion,
   StrategyParams,
+  AnyBotId,
   ArenaBotSummary,
   BotCompetitorMeta,
+  BotEngineId,
+  BotEngineMeta,
   BotSlotId,
+  BotStrategyId,
+  BotStrategyMeta,
   PostMortemLesson,
 };
 

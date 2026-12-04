@@ -20,14 +20,23 @@ import {
 } from './tradingEngine';
 import type { OhlcvMomentumSummary } from './liveSolanaFeed';
 
-export type BotSlotId =
+export type BotEngineId =
   | 'baseline'
   | 'ai_postmortem'
   | 'ai_terminal_veto'
   | 'ai_pump_free';
 
-export interface BotCompetitorMeta {
-  id: BotSlotId;
+export type BotStrategyId =
+  | 's1_migrated'
+  | 's2_soon_breakout'
+  | 's3_early_sniper'
+  | 's4_conv_runner';
+
+export type BotSlotId = `${BotEngineId}__${BotStrategyId}`;
+export type AnyBotId = BotSlotId | BotEngineId;
+
+export interface BotEngineMeta {
+  id: BotEngineId;
   shortName: string;
   name: string;
   modeLabel: string;
@@ -38,21 +47,55 @@ export interface BotCompetitorMeta {
   colorHex: string;
 }
 
-export const BOT_COMPETITOR_IDS: BotSlotId[] = [
+export interface BotStrategyMeta {
+  id: BotStrategyId;
+  shortName: string;
+  name: string;
+  badge: string;
+  description: string;
+  colorHex: string;
+  freeAiMinMcUsd: number;
+  freeAiMinLiqUsd: number;
+  freeAiPromptRule: string;
+}
+
+export interface BotCompetitorMeta {
+  id: BotSlotId;
+  engineId: BotEngineId;
+  strategyId: BotStrategyId;
+  shortName: string;
+  name: string;
+  modeLabel: string;
+  strategyLabel: string;
+  description: string;
+  usesAi: boolean;
+  respectsTerminalFilters: boolean;
+  hasPostMortem: boolean;
+  colorHex: string;
+}
+
+export const BOT_ENGINE_IDS: BotEngineId[] = [
   'baseline',
   'ai_postmortem',
   'ai_terminal_veto',
   'ai_pump_free',
 ];
 
-export const BOT_COMPETITORS: Record<BotSlotId, BotCompetitorMeta> = {
+export const BOT_STRATEGY_IDS: BotStrategyId[] = [
+  's1_migrated',
+  's2_soon_breakout',
+  's3_early_sniper',
+  's4_conv_runner',
+];
+
+export const BOT_ENGINES: Record<BotEngineId, BotEngineMeta> = {
   baseline: {
     id: 'baseline',
-    shortName: 'Bot 1 · Actuel',
+    shortName: 'Bot 1 · Quant',
     name: 'Bot 1 · Moteur Actuel (Quant Terminal)',
     modeLabel: 'Déterministe · Filtres Terminal',
     description:
-      'Moteur témoin actuel : filtres Terminal stricts (New/Soon/Migrated Pump.fun/PumpSwap), RugCheck fail-closed et paliers TP/SL fixes sans veto IA.',
+      'Moteur témoin déterministe : filtres de stratégie stricts, RugCheck fail-closed et paliers TP/SL fixes sans veto IA.',
     usesAi: false,
     respectsTerminalFilters: true,
     hasPostMortem: false,
@@ -60,11 +103,11 @@ export const BOT_COMPETITORS: Record<BotSlotId, BotCompetitorMeta> = {
   },
   ai_postmortem: {
     id: 'ai_postmortem',
-    shortName: 'Bot 2 · IA + Post-Mortem',
+    shortName: 'Bot 2 · IA + PM',
     name: 'Bot 2 · Décideur IA + Journal Post-Mortem',
     modeLabel: 'FreeLLMAPI · Mémoire Réflexive',
     description:
-      'Mêmes filtres Terminal & anti-rug, piloté par FreeLLMAPI avec un journal post-mortem persistant : analyse chaque clôture et réinjecte ses leçons dans les trades suivants.',
+      'Mêmes filtres de stratégie & anti-rug, piloté par FreeLLMAPI avec journal post-mortem persistant par slot.',
     usesAi: true,
     respectsTerminalFilters: true,
     hasPostMortem: true,
@@ -72,11 +115,11 @@ export const BOT_COMPETITORS: Record<BotSlotId, BotCompetitorMeta> = {
   },
   ai_terminal_veto: {
     id: 'ai_terminal_veto',
-    shortName: 'Bot 3 · Terminal + Veto IA',
-    name: 'Bot 3 · Filtres Terminal + Veto & Sizing IA',
-    modeLabel: 'FreeLLMAPI · Juge & Sizing',
+    shortName: 'Bot 3 · Veto IA',
+    name: 'Bot 3 · Stratégie + Veto & Sizing IA',
+    modeLabel: 'FreeLLMAPI · Juge A/B',
     description:
-      'Reçoit exactement les mêmes candidats Terminal validés que le Bot 1, puis FreeLLMAPI tranche en juge final (APPROVE/VETO, taille 2–10% et TP/SL adaptés).',
+      'Reçoit exactement les mêmes candidats validés que Bot 1 sur la même stratégie, puis FreeLLMAPI tranche (BUY/VETO, sizing, TP/SL).',
     usesAi: true,
     respectsTerminalFilters: true,
     hasPostMortem: false,
@@ -84,11 +127,11 @@ export const BOT_COMPETITORS: Record<BotSlotId, BotCompetitorMeta> = {
   },
   ai_pump_free: {
     id: 'ai_pump_free',
-    shortName: 'Bot 4 · IA Libre Pump',
+    shortName: 'Bot 4 · IA Libre',
     name: 'Bot 4 · IA Libre Pump.fun / PumpSwap',
-    modeLabel: 'FreeLLMAPI · Sans Fenêtre Terminal',
+    modeLabel: 'FreeLLMAPI · Sans Verrou Stage',
     description:
-      'Évalue librement tout token Pump.fun / PumpSwap audité RugCheck sans restriction d’âge/MC/volume Terminal, avec journal post-mortem et protection anti-rug intacte.',
+      'Évalue librement tout token Pump.fun / PumpSwap audité RugCheck sans verrou strict d’âge/stage, guidé par le mandat de sa stratégie et son journal post-mortem.',
     usesAi: true,
     respectsTerminalFilters: false,
     hasPostMortem: true,
@@ -96,10 +139,126 @@ export const BOT_COMPETITORS: Record<BotSlotId, BotCompetitorMeta> = {
   },
 };
 
+export const BOT_STRATEGIES: Record<BotStrategyId, BotStrategyMeta> = {
+  s1_migrated: {
+    id: 's1_migrated',
+    shortName: 'S1 · Migrated',
+    name: 'S1 · Migrated Momentum',
+    badge: 'MIGRATED',
+    description:
+      'Pools PumpSwap/Raydium migrées >= $20k MC, Liq >= $10k, B/S >= 1.25x. TP1 1.75x (55%), TP2 $120k, SL [-15%,-26%], TimeStop 10m.',
+    colorHex: '#0284c7',
+    freeAiMinMcUsd: 18_000,
+    freeAiMinLiqUsd: 7_000,
+    freeAiPromptRule:
+      'Mandat S1 Migrated Momentum : privilégier la continuité après migration (>= $18k MC, liquidité épaisse) et viser TP2 $120k.',
+  },
+  s2_soon_breakout: {
+    id: 's2_soon_breakout',
+    shortName: 'S2 · Soon',
+    name: 'S2 · Soon Breakout',
+    badge: 'SOON',
+    description:
+      'Courbe pré-migration 2–35m, MC >= $14k, Liq >= $6k, B/S >= 1.35x, Top10 <= 21%. TP1 1.70x (60%), TP2 $65k, SL [-14%,-24%], 5m.',
+    colorHex: '#7c3aed',
+    freeAiMinMcUsd: 12_000,
+    freeAiMinLiqUsd: 5_000,
+    freeAiPromptRule:
+      'Mandat S2 Soon Breakout : cibler les cassures pré-migration (>= $12k MC, B/S >= 1.35x, Top10 <= 21%) avec sortie disciplinée 5m.',
+  },
+  s3_early_sniper: {
+    id: 's3_early_sniper',
+    shortName: 'S3 · Sniper',
+    name: 'S3 · Early Sniper',
+    badge: 'NEW <2.5m',
+    description:
+      'Ultra-early <= 2.5m, MC >= $10k, Liq >= $4.5k, Vol >= $5k, B/S >= 1.65x, Top10 <= 19%. TP1 1.55x (65%), TP2 $55k, SL [-12%,-19%], 3m.',
+    colorHex: '#dc2626',
+    freeAiMinMcUsd: 8_000,
+    freeAiMinLiqUsd: 4_000,
+    freeAiPromptRule:
+      'Mandat S3 Early Sniper : capturer l’impulsion initiale nette (B/S >= 1.65x, Liq >= $4.5k) et sécuriser TP1 rapide 1.55x (65%) sous 3 minutes.',
+  },
+  s4_conv_runner: {
+    id: 's4_conv_runner',
+    shortName: 'S4 · Runner',
+    name: 'S4 · Conviction Runner',
+    badge: 'RUNNER',
+    description:
+      'Multi-stages sélectif Top10 <= 18%, Score >= 68, Liq >= $8k. TP1 2.00x (50%), TP2 $150k, SL [-18%,-30%], 12m.',
+    colorHex: '#0d9488',
+    freeAiMinMcUsd: 14_000,
+    freeAiMinLiqUsd: 6_500,
+    freeAiPromptRule:
+      'Mandat S4 Conviction Runner : exiger distribution propre (Top10 <= 18%) et laisser courir les vrais runners jusqu’à TP2 $150k.',
+  },
+};
+
+export function makeBotSlotId(engineId: BotEngineId, strategyId: BotStrategyId): BotSlotId {
+  return `${engineId}__${strategyId}`;
+}
+
+export const BOT_COMPETITOR_IDS: BotSlotId[] = BOT_ENGINE_IDS.flatMap((engineId) =>
+  BOT_STRATEGY_IDS.map((strategyId) => makeBotSlotId(engineId, strategyId))
+);
+
+const STRATEGY_SHADES: Record<BotEngineId, Record<BotStrategyId, string>> = {
+  baseline: {
+    s1_migrated: '#0f172a',
+    s2_soon_breakout: '#334155',
+    s3_early_sniper: '#475569',
+    s4_conv_runner: '#64748b',
+  },
+  ai_postmortem: {
+    s1_migrated: '#1d4ed8',
+    s2_soon_breakout: '#2563eb',
+    s3_early_sniper: '#3b82f6',
+    s4_conv_runner: '#60a5fa',
+  },
+  ai_terminal_veto: {
+    s1_migrated: '#047857',
+    s2_soon_breakout: '#059669',
+    s3_early_sniper: '#10b981',
+    s4_conv_runner: '#34d399',
+  },
+  ai_pump_free: {
+    s1_migrated: '#b45309',
+    s2_soon_breakout: '#d97706',
+    s3_early_sniper: '#f59e0b',
+    s4_conv_runner: '#fbbf24',
+  },
+};
+
+export const BOT_COMPETITORS: Record<BotSlotId, BotCompetitorMeta> = Object.fromEntries(
+  BOT_ENGINE_IDS.flatMap((engineId) => {
+    const engine = BOT_ENGINES[engineId];
+    const engineNum = BOT_ENGINE_IDS.indexOf(engineId) + 1;
+    return BOT_STRATEGY_IDS.map((strategyId) => {
+      const strat = BOT_STRATEGIES[strategyId];
+      const id = makeBotSlotId(engineId, strategyId);
+      const meta: BotCompetitorMeta = {
+        id,
+        engineId,
+        strategyId,
+        shortName: `B${engineNum} · ${strat.shortName}`,
+        name: `${engine.name} × ${strat.name}`,
+        modeLabel: `${engine.modeLabel} · ${strat.badge}`,
+        strategyLabel: strat.name,
+        description: `${engine.description} | ${strat.description}`,
+        usesAi: engine.usesAi,
+        respectsTerminalFilters: engine.respectsTerminalFilters,
+        hasPostMortem: engine.hasPostMortem,
+        colorHex: STRATEGY_SHADES[engineId][strategyId],
+      };
+      return [id, meta];
+    });
+  })
+) as Record<BotSlotId, BotCompetitorMeta>;
+
 export interface PostMortemLesson {
   id: string;
   timestamp: string;
-  botId: BotSlotId;
+  botId: AnyBotId;
   mint: string;
   ticker: string;
   terminalStage?: TerminalStage;
@@ -128,8 +287,8 @@ export interface AiTradeDecision {
 }
 
 export interface ArenaBotSummary {
-  botId: BotSlotId;
-  meta: BotCompetitorMeta;
+  botId: AnyBotId;
+  meta: BotCompetitorMeta | BotEngineMeta;
   status: 'ACTIVE' | 'PAUSED_API_LIMIT' | 'KILL_SWITCH' | 'PAUSED_USER';
   solBalance: number;
   unrealizedPnlSol: number;
@@ -158,13 +317,43 @@ export interface ArenaBotSummary {
   rejectedCount: number;
 }
 
-export function isBotCompetitorId(val: string | undefined | null): val is BotSlotId {
+export function isBotEngineId(val: string | undefined | null): val is BotEngineId {
   return (
     val === 'baseline' ||
     val === 'ai_postmortem' ||
     val === 'ai_terminal_veto' ||
     val === 'ai_pump_free'
   );
+}
+
+export function isBotStrategyId(val: string | undefined | null): val is BotStrategyId {
+  return (
+    val === 's1_migrated' ||
+    val === 's2_soon_breakout' ||
+    val === 's3_early_sniper' ||
+    val === 's4_conv_runner'
+  );
+}
+
+export function isBotCompetitorId(val: string | undefined | null): val is BotSlotId {
+  return typeof val === 'string' && Object.prototype.hasOwnProperty.call(BOT_COMPETITORS, val);
+}
+
+export function resolveBotEngineId(botId: string | undefined | null): BotEngineId {
+  if (isBotCompetitorId(botId)) return BOT_COMPETITORS[botId].engineId;
+  if (isBotEngineId(botId)) return botId;
+  return 'baseline';
+}
+
+export function resolveBotStrategyId(botId: string | undefined | null): BotStrategyId {
+  if (isBotCompetitorId(botId)) return BOT_COMPETITORS[botId].strategyId;
+  return 's1_migrated';
+}
+
+export function resolveBotSlotId(botId: string | undefined | null): BotSlotId {
+  if (isBotCompetitorId(botId)) return botId;
+  if (isBotEngineId(botId)) return makeBotSlotId(botId, 's1_migrated');
+  return 'baseline__s1_migrated';
 }
 
 /**
@@ -174,7 +363,164 @@ export function isBotCompetitorId(val: string | undefined | null): val is BotSlo
  * - Tightens SL band to [-15%, -28%] and stagnant time-stop to 6m
  * - Bot 3 shares exact baseline config for clean A/B comparison
  */
-export function createArenaV2Config(botId?: BotSlotId): TraderConfig {
+export function createMatrixBotConfig(
+  engineId: BotEngineId,
+  strategyId: BotStrategyId
+): TraderConfig {
+  const defaultNewPairs = { maxAgeMinutes: 3, minVolumeUsd: 4000, minMarketCapUsd: 9000 };
+  const defaultSoon = {
+    maxAgeMinutes: 35,
+    maxDevHoldingPct: 12,
+    maxSnipersHoldingPct: 25,
+    maxBundlesHoldingPct: 20,
+    minVolumeUsd: 8000,
+    minMarketCapUsd: 14000,
+  };
+  const defaultMigrated = {
+    minMarketCapUsd: 20000,
+    maxMarketCapUsd: 400000,
+    minTotalFeesSol: 3,
+  };
+
+  let filters: TerminalFiltersConfig;
+  let overrides: Partial<TraderConfig>;
+
+  switch (strategyId) {
+    case 's1_migrated':
+      filters = {
+        strictOnly: true,
+        hideMayhemMode: true,
+        pumpOnly: true,
+        enabledStages: { newPairs: false, soon: false, migrated: true },
+        newPairs: { ...defaultNewPairs },
+        soon: { ...defaultSoon },
+        migrated: { ...defaultMigrated, minMarketCapUsd: 20_000, minTotalFeesSol: 3 },
+      };
+      overrides = {
+        maxTokenAgeMinutes: 180,
+        minScore: engineId === 'ai_pump_free' ? 60 : 64,
+        minLiquidityUsd: 10_000,
+        minBuySellRatio: 1.25,
+        maxTop10Pct: 22,
+        minLiqMcRatioPct: 12,
+        tp1Multiple: 1.75,
+        tp1SellPct: 55,
+        tp2TargetMcUsd: 120_000,
+        botSlMinPct: -15,
+        botSlMaxPct: -26,
+        timeStopMinutes: 10,
+      };
+      break;
+    case 's2_soon_breakout':
+      filters = {
+        strictOnly: true,
+        hideMayhemMode: true,
+        pumpOnly: true,
+        enabledStages: { newPairs: false, soon: true, migrated: false },
+        newPairs: { ...defaultNewPairs },
+        soon: { ...defaultSoon },
+        migrated: { ...defaultMigrated },
+      };
+      overrides = {
+        maxTokenAgeMinutes: 35,
+        minScore: engineId === 'ai_pump_free' ? 60 : 64,
+        minLiquidityUsd: 6_000,
+        minBuySellRatio: 1.35,
+        maxTop10Pct: 21,
+        minLiqMcRatioPct: 12,
+        tp1Multiple: 1.7,
+        tp1SellPct: 60,
+        tp2TargetMcUsd: 65_000,
+        botSlMinPct: -14,
+        botSlMaxPct: -24,
+        timeStopMinutes: 5,
+      };
+      break;
+    case 's3_early_sniper':
+      filters = {
+        strictOnly: true,
+        hideMayhemMode: true,
+        pumpOnly: true,
+        enabledStages: { newPairs: true, soon: false, migrated: false },
+        newPairs: { maxAgeMinutes: 2.5, minVolumeUsd: 5_000, minMarketCapUsd: 10_000 },
+        soon: { ...defaultSoon },
+        migrated: { ...defaultMigrated },
+      };
+      overrides = {
+        maxTokenAgeMinutes: 2.5,
+        minScore: engineId === 'ai_pump_free' ? 62 : 66,
+        minLiquidityUsd: 4_500,
+        minBuySellRatio: 1.65,
+        maxTop10Pct: 19,
+        minLiqMcRatioPct: 12,
+        tp1Multiple: 1.55,
+        tp1SellPct: 65,
+        tp2TargetMcUsd: 55_000,
+        botSlMinPct: -12,
+        botSlMaxPct: -19,
+        timeStopMinutes: 3,
+      };
+      break;
+    case 's4_conv_runner':
+      filters = {
+        strictOnly: true,
+        hideMayhemMode: true,
+        pumpOnly: true,
+        enabledStages: { newPairs: true, soon: true, migrated: true },
+        newPairs: { maxAgeMinutes: 2.5, minVolumeUsd: 6_000, minMarketCapUsd: 12_000 },
+        soon: {
+          maxAgeMinutes: 35,
+          maxDevHoldingPct: 10,
+          maxSnipersHoldingPct: 20,
+          maxBundlesHoldingPct: 15,
+          minVolumeUsd: 10_000,
+          minMarketCapUsd: 16_000,
+        },
+        migrated: {
+          minMarketCapUsd: 22_000,
+          maxMarketCapUsd: 450_000,
+          minTotalFeesSol: 4,
+        },
+      };
+      overrides = {
+        maxTokenAgeMinutes: 45,
+        minScore: engineId === 'ai_pump_free' ? 62 : 68,
+        minLiquidityUsd: 8_000,
+        minBuySellRatio: 1.3,
+        maxTop10Pct: 18,
+        minLiqMcRatioPct: 12,
+        tp1Multiple: 2.0,
+        tp1SellPct: 50,
+        tp2TargetMcUsd: 150_000,
+        botSlMinPct: -18,
+        botSlMaxPct: -30,
+        timeStopMinutes: 12,
+      };
+      break;
+  }
+
+  return {
+    ...DEFAULT_TRADER_CONFIG,
+    botPaused: false,
+    initialCapitalSol: 2.0,
+    maxPositionPct: 10,
+    reserveFloorPct: 50,
+    maxOpenPositions: 4,
+    dailyKillSwitchPct: -30,
+    ...overrides,
+    terminalFilters: cloneTerminalFilters(filters),
+    useTrailingStop: false,
+  };
+}
+
+export function createArenaV2Config(botId?: AnyBotId): TraderConfig {
+  if (botId && isBotCompetitorId(botId)) {
+    return createMatrixBotConfig(
+      BOT_COMPETITORS[botId].engineId,
+      BOT_COMPETITORS[botId].strategyId
+    );
+  }
+
   const baseFilters: TerminalFiltersConfig = {
     strictOnly: true,
     hideMayhemMode: true,
@@ -213,7 +559,7 @@ export function createArenaV2Config(botId?: BotSlotId): TraderConfig {
     maxOpenPositions: 4,
     dailyKillSwitchPct: -30,
     maxTokenAgeMinutes: 45,
-    minScore: botId === 'ai_pump_free' ? 60 : 64,
+    minScore: resolveBotEngineId(botId) === 'ai_pump_free' ? 60 : 64,
     tp1Multiple: 1.75,
     tp1SellPct: 60,
     tp2TargetMcUsd: 55_000,
@@ -232,7 +578,9 @@ export function createArenaV2Config(botId?: BotSlotId): TraderConfig {
 const ARBITRARY_MC_RULE_PATTERNS: RegExp[] = [
   /(?:mc|market\s*cap|capitalisation)\s*(?:>=|>|min(?:imal|imum)?|sup[eé]rieur(?:e)?\s*[aà]|d['’]au\s+moins)?\s*\$?\s*(?:2[5-9]|[3-9]\d|\d{3,})(?:\s*k|,?000)/i,
   /(?:[eé]viter|rejeter|veto|bloquer|interdire|ignorer)[^.]{0,60}(?:mc|market\s*cap)\s*(?:<|<=|sous|inf[eé]rieur(?:e)?\s*[aà])?\s*\$?\s*(?:2[5-9]|[3-9]\d|\d{3,})(?:\s*k|,?000)/i,
-  /(?:liquidit[eé]|liq)\s*(?:>=|>|min(?:imal|imum)?|<|<=)\s*\$?\s*(?:1[2-9]|[2-9]\d|\d{3,})(?:\s*k|,?000)/i,
+  /(?:liquidit[eé]|liq)\s*(?:>=|>|min(?:imal|imum)?|sup[eé]rieur(?:e)?\s*[aà])\s*\$?\s*(?:1[2-9]|[2-9]\d|\d{3,})(?:\s*k|,?000)/i,
+  /(?:liquidit[eé]|liq)\s*(?:<|<=|sous|inf[eé]rieur(?:e)?\s*[aà])\s*\$?\s*\d+/i,
+  /pumpl\.fun|flux\s+5m\s+d[eé]passe\s+\d+%\s+du\s+mc/i,
   /\bsl\s*(?:[aà=:]|\s)\s*0\.[1-9]\s*x\b/i,
 ];
 
@@ -298,8 +646,9 @@ export function parseAiArenaDecision(
     const maxSlAllowed = Math.min(-12, Math.max(minSlAllowed, config.botSlMinPct ?? -15));
     const fallbackSl = Math.max(minSlAllowed, Math.min(maxSlAllowed, -24));
     const stopLossPct = Math.round(clamp(parsed.stopLossPct, minSlAllowed, maxSlAllowed, fallbackSl));
+    const minTsAllowed = Math.min(4, Math.max(3, config.timeStopMinutes || 4));
     const timeStopMinutes = Math.round(
-      clamp(parsed.timeStopMinutes, 4, 15, config.timeStopMinutes)
+      clamp(parsed.timeStopMinutes, minTsAllowed, 15, config.timeStopMinutes)
     );
 
     const reasoning =
@@ -328,7 +677,7 @@ export function parseAiArenaDecision(
 export function parseAiPostMortemLesson(
   rawText: string,
   context: {
-    botId: BotSlotId;
+    botId: AnyBotId;
     mint: string;
     ticker: string;
     terminalStage?: TerminalStage;
@@ -404,7 +753,7 @@ export function parseAiPostMortemLesson(
 }
 
 export function evaluateAiBotPreSafetyGate(params: {
-  botId: BotSlotId;
+  botId: AnyBotId;
   token: TrenchToken;
   config: TraderConfig;
   metrics: Pick<PortfolioMetrics, 'solBalance' | 'availableSol' | 'dailyDrawdownPct'> & {
@@ -419,6 +768,10 @@ export function evaluateAiBotPreSafetyGate(params: {
   stage: TerminalStage;
 } {
   const { token, config, metrics, alreadyOpen, respectsTerminalFilters } = params;
+  const engineId = resolveBotEngineId(params.botId);
+  const matrixStrat = isBotCompetitorId(params.botId)
+    ? BOT_STRATEGIES[BOT_COMPETITORS[params.botId].strategyId]
+    : null;
   const reasons: string[] = [];
   const filters: TerminalFiltersConfig = cloneTerminalFilters(config.terminalFilters);
   const stageCheck = classifyTerminalToken(token, filters);
@@ -519,13 +872,19 @@ export function evaluateAiBotPreSafetyGate(params: {
     reasons.push(`Chute 5m brutale (${token.priceChange5mPct.toFixed(1)}% <= -25%)`);
   }
 
-  // Anti-junk activity floor for Bot 4 AI Libre (free of Terminal age/MC brackets, never buys dead micro-illiquid dust or capitulating dumps)
+  // Anti-junk & strategy-aligned floor for Bot 4 AI Libre (free of Terminal age/MC stage locks, respects strategy mandate)
   if (!respectsTerminalFilters) {
-    if (token.marketCapUsd < 6000) {
-      reasons.push(`MC trop faible pour IA Libre ($${Math.round(token.marketCapUsd)} < $6,000)`);
+    const minMcFloor = matrixStrat ? matrixStrat.freeAiMinMcUsd : 6000;
+    const minLiqFloor = matrixStrat ? matrixStrat.freeAiMinLiqUsd : 3000;
+    if (token.marketCapUsd < minMcFloor) {
+      reasons.push(
+        `MC trop faible pour IA Libre ($${Math.round(token.marketCapUsd)} < $${minMcFloor.toLocaleString()})`
+      );
     }
-    if (token.liquidityUsd < 3000) {
-      reasons.push(`Liquidité trop faible pour IA Libre ($${Math.round(token.liquidityUsd)} < $3,000)`);
+    if (token.liquidityUsd < minLiqFloor) {
+      reasons.push(
+        `Liquidité trop faible pour IA Libre ($${Math.round(token.liquidityUsd)} < $${minLiqFloor.toLocaleString()})`
+      );
     }
     if (token.buys5m < 8 && token.kolSignals.length === 0) {
       reasons.push(`Activité 5m trop faible (${token.buys5m} buys < 8)`);
@@ -539,8 +898,8 @@ export function evaluateAiBotPreSafetyGate(params: {
     }
   }
 
-  // Bot 3 (Terminal + Veto IA) shares exact Bot 1 RiskGuard baseline for clean A/B testing
-  if (params.botId === 'ai_terminal_veto') {
+  // Bot 3 (Terminal + Veto IA) shares exact Bot 1 RiskGuard baseline for clean A/B testing per strategy
+  if (engineId === 'ai_terminal_veto') {
     const rg = evaluateRiskGuard(
       token,
       config,
@@ -675,8 +1034,90 @@ export function sanitizePromptTokenText(raw: string | undefined | null, maxLen =
   return cleaned.replace(/\s+/g, ' ').trim().slice(0, maxLen);
 }
 
+export function adaptSharedEngineAiDecision(
+  baseDecision: AiTradeDecision,
+  config: TraderConfig
+): AiTradeDecision {
+  const maxAlloc = Math.min(25, Math.max(2, config.maxPositionPct || 10));
+  const allocationPct = Number(
+    Math.min(maxAlloc, Math.max(2, baseDecision.allocationPct)).toFixed(1)
+  );
+  const minSlAllowed = Math.min(-12, Math.max(-40, config.botSlMaxPct ?? -28));
+  const maxSlAllowed = Math.min(-10, Math.max(minSlAllowed, config.botSlMinPct ?? -15));
+  const stopLossPct = Math.round(
+    Math.min(maxSlAllowed, Math.max(minSlAllowed, baseDecision.stopLossPct))
+  );
+  const minTs = Math.max(3, Math.min(config.timeStopMinutes, 12));
+  const maxTs = Math.max(minTs, Math.min(15, config.timeStopMinutes + 2));
+  const timeStopMinutes = Math.round(
+    Math.min(maxTs, Math.max(minTs, baseDecision.timeStopMinutes))
+  );
+  const minTp1 = Math.max(1.4, Number((config.tp1Multiple - 0.15).toFixed(2)));
+  const maxTp1 = Math.min(3.8, Number((config.tp1Multiple + 0.35).toFixed(2)));
+  const tp1Multiple = Number(
+    Math.min(maxTp1, Math.max(minTp1, baseDecision.tp1Multiple)).toFixed(2)
+  );
+  const minTp2 = Math.max(25_000, Math.round(config.tp2TargetMcUsd * 0.7));
+  const maxTp2 = Math.max(minTp2, Math.round(config.tp2TargetMcUsd * 1.35));
+  const tp2TargetMcUsd = Math.round(
+    Math.min(maxTp2, Math.max(minTp2, baseDecision.tp2TargetMcUsd))
+  );
+  return {
+    ...baseDecision,
+    allocationPct,
+    tp1Multiple,
+    tp2TargetMcUsd,
+    stopLossPct,
+    timeStopMinutes,
+  };
+}
+
+export function buildMatrixDiscoveryTerminalFilters(
+  baseFilters?: Partial<TerminalFiltersConfig> | null
+): TerminalFiltersConfig {
+  const base = cloneTerminalFilters(baseFilters);
+  return cloneTerminalFilters({
+    strictOnly: base.strictOnly,
+    hideMayhemMode: base.hideMayhemMode,
+    pumpOnly: base.pumpOnly,
+    enabledStages: {
+      newPairs: true,
+      soon: true,
+      migrated: true,
+    },
+    newPairs: {
+      maxAgeMinutes: 2.5,
+      minVolumeUsd: 5_000,
+      minMarketCapUsd: 10_000,
+    },
+    soon: {
+      maxAgeMinutes: 35,
+      maxDevHoldingPct: 12,
+      maxSnipersHoldingPct: 25,
+      maxBundlesHoldingPct: 20,
+      minVolumeUsd: 8_000,
+      minMarketCapUsd: 14_000,
+    },
+    migrated: {
+      minMarketCapUsd: 20_000,
+      maxMarketCapUsd: 450_000,
+      minTotalFeesSol: 3,
+    },
+  });
+}
+
+export function shouldQueryPostMortemLlm(params: {
+  pnlSol: number;
+  pnlPct: number;
+  exitReason: string;
+}): boolean {
+  if (params.pnlSol <= -0.004 || params.pnlPct <= -12) return true;
+  if (params.pnlPct >= 35 || params.pnlSol >= 0.025) return true;
+  return false;
+}
+
 export function buildArenaBotPrompt(params: {
-  botId: BotSlotId;
+  botId: AnyBotId;
   token: TrenchToken;
   stage: TerminalStage;
   lessons: PostMortemLesson[];
@@ -685,8 +1126,18 @@ export function buildArenaBotPrompt(params: {
   ohlcv?: OhlcvMomentumSummary | null;
   jupiterRoundTripLossPct?: number | null;
   kolQualitySummary?: string | null;
+  config?: TraderConfig;
 }): Array<{ role: 'system' | 'user'; content: string }> {
-  const { botId, token, stage, lessons, recentTrades, metrics, ohlcv, jupiterRoundTripLossPct, kolQualitySummary } = params;
+  const { botId, token, stage, lessons, recentTrades, metrics, ohlcv, jupiterRoundTripLossPct, kolQualitySummary, config } = params;
+  const engineId = resolveBotEngineId(botId);
+  const strategyId = isBotCompetitorId(botId) ? BOT_COMPETITORS[botId].strategyId : null;
+  const strategyMeta = strategyId ? BOT_STRATEGIES[strategyId] : null;
+  const maxAllocPct = Math.min(25, Math.max(2, config?.maxPositionPct ?? 10));
+  const minSl = Math.min(-15, Math.max(-40, config?.botSlMaxPct ?? -28));
+  const maxSl = Math.min(-10, Math.max(minSl, config?.botSlMinPct ?? -15));
+  const minTs = Math.max(3, Math.min(12, config?.timeStopMinutes ?? 4));
+  const maxTs = Math.max(minTs + 2, 12);
+
   const bsRatio =
     token.sells5m > 0 ? (token.buys5m / token.sells5m).toFixed(2) : `${token.buys5m}.00`;
   const liqMcRatio =
@@ -694,36 +1145,40 @@ export function buildArenaBotPrompt(params: {
 
   const recentClosed = recentTrades
     .filter((t) => t.action === 'SELL')
-    .slice(-5)
+    .slice(-3)
     .map(
       (t) =>
-        `${sanitizePromptTokenText(t.ticker)}: ${t.pnlSol >= 0 ? '+' : ''}${t.pnlSol.toFixed(4)} SOL (${t.pnlPct.toFixed(1)}%, ${t.reason})`
+        `$${sanitizePromptTokenText(t.ticker)}:${t.pnlSol >= 0 ? '+' : ''}${t.pnlSol.toFixed(3)}SOL(${t.pnlPct.toFixed(0)}%)`
     )
     .join(' | ');
 
   const lessonsBlock =
     lessons.length > 0
       ? sanitizePostMortemLessons(lessons)
-          .slice(0, 6)
+          .slice(0, 3)
           .map(
             (l, i) =>
-              `${i + 1}. [${l.outcome}] $${sanitizePromptTokenText(l.ticker)} (${l.pnlSol >= 0 ? '+' : ''}${l.pnlSol.toFixed(4)} SOL, ${l.holdSeconds}s): ${l.cause} -> Règle: ${l.nextRule}`
+              `${i + 1}.[${l.outcome}] $${sanitizePromptTokenText(l.ticker)} (${l.pnlPct.toFixed(0)}%,${l.holdSeconds}s): ${l.nextRule}`
           )
           .join('\n')
-      : 'Aucune leçon post-mortem enregistrée pour le moment.';
+      : 'Aucune.';
 
   const roleDesc =
-    botId === 'ai_postmortem'
-      ? 'Tu es le Bot 2 (Décideur IA Autonome avec Journal Post-Mortem). Le candidat a déjà passé les filtres Terminal Pump.fun/PumpSwap et RugCheck. Évalue la dynamique 5m/1m OHLCV et tes leçons pour décider BUY ou VETO, le sizing (2-10%), et des TP/SL réalistes (TP1 1.6x–2.2x recommande).'
-      : botId === 'ai_terminal_veto'
-        ? 'Tu es le Bot 3 (Juge Veto & Sizing IA en test A/B sur Bot 1). Le candidat a déjà validé TOUS les filtres Terminal + RiskGuard du Bot 1. Approuve les setups avec vrai momentum acheteur (B/S >= 1.25x, bougies 1m saines) et veto les faux départs ou distributions.'
-        : 'Tu es le Bot 4 (IA Libre Pump.fun / PumpSwap). Aucune fenêtre Terminal fixe (âge/MC) ne te bride : évalue librement ce token audité RugCheck (>= $6k MC, >= $3k Liq) sur son flux B/S, ses bougies 1m OHLCV et ton journal post-mortem.';
+    engineId === 'ai_postmortem'
+      ? 'Bot 2 (IA+Post-Mortem) : évalue momentum B/S, bougies 1m et leçons -> BUY ou VETO.'
+      : engineId === 'ai_terminal_veto'
+        ? 'Bot 3 (Veto IA A/B sur Bot 1) : filtre faux départs/distributions, garde le vrai momentum acheteur.'
+        : 'Bot 4 (IA Libre Pump) : sans verrou stage, évalue B/S, bougies 1m et leçons selon ton mandat.';
+
+  const strategyLine = strategyMeta
+    ? ` ${strategyMeta.name}: TP1 ${config?.tp1Multiple ?? 1.75}x, TP2 $${Math.round((config?.tp2TargetMcUsd ?? 65000) / 1000)}k, SL [${maxSl}%,${minSl}%], TS ${config?.timeStopMinutes ?? 6}m.`
+    : '';
 
   const systemContent =
-    `${roleDesc}\n` +
-    'IMPORTANT : Les filtres de sécurité RugCheck, anti-Sybil et planchers MC/Liq sont DÉJÀ validés en amont. NE JAMAIS mettre VETO uniquement parce que la MC est < $50k ou < $35k — concentre-toi sur le ratio B/S 5m, la tendance des bougies 1m (évite les chutes libres) et la concentration holders.\n' +
-    'Réponds UNIQUEMENT en JSON strict (zéro markdown) : ' +
-    '{"decision":"BUY"|"VETO","allocationPct":2-10,"tp1Multiple":1.5-3.5,"tp2TargetMcUsd":35000-250000,"stopLossPct":-28 à -15,"timeStopMinutes":4-12,"reasoning":"1-2 phrases en français expliquant ton choix et le lien avec le flux/bougies ou tes leçons"}.';
+    `${roleDesc}${strategyLine}\n` +
+    'RugCheck/anti-Sybil/planchers déjà validés : ne VETO pas juste pour MC < $50k. Base-toi sur B/S 5m, bougies 1m et holders.\n' +
+    'JSON strict UNIQUEMENT (zéro markdown) : ' +
+    `{"decision":"BUY"|"VETO","allocationPct":2-${maxAllocPct},"tp1Multiple":1.5-3.5,"tp2TargetMcUsd":35000-250000,"stopLossPct":${minSl} à ${maxSl},"timeStopMinutes":${minTs}-${maxTs},"reasoning":"1 phrase FR concise"}.`;
 
   const ohlcvLine = ohlcv ? `\n- Bougies 1m OHLCV: ${ohlcv.summary}` : '';
   const delta5mText =
@@ -735,20 +1190,20 @@ export function buildArenaBotPrompt(params: {
   const safeName = sanitizePromptTokenText(token.name);
   const jupLine =
     typeof jupiterRoundTripLossPct === 'number'
-      ? ` | Coût A/R Jupiter: ${jupiterRoundTripLossPct.toFixed(1)}%`
+      ? ` | JupA/R:${jupiterRoundTripLossPct.toFixed(1)}%`
       : '';
-  const kolQualLine = kolQualitySummary ? ` (${sanitizePromptTokenText(kolQualitySummary, 80)})` : '';
+  const kolQualLine = kolQualitySummary ? ` (${sanitizePromptTokenText(kolQualitySummary, 60)})` : '';
 
   const userContent =
-    `Portefeuille actuel: ${metrics.solBalance.toFixed(4)} SOL · Winrate ${metrics.winratePct.toFixed(1)}% · PnL ${metrics.totalPnlSol >= 0 ? '+' : ''}${metrics.totalPnlSol.toFixed(4)} SOL.\n` +
-    `Candidat $${safeTicker} (${safeName}) | Stage: ${stage} | DEX: ${token.dexId || token.launchpad}\n` +
-    `- Âge: ${token.ageMinutes.toFixed(1)}m | MC: $${Math.round(token.marketCapUsd).toLocaleString()} | Liq: $${Math.round(token.liquidityUsd).toLocaleString()} (Liq/MC ${liqMcRatio}%${jupLine})\n` +
-    `- Flux 5m: Vol $${Math.round(token.volume5mUsd).toLocaleString()} | Buys/Sells: ${token.buys5m}/${token.sells5m} (B/S ${bsRatio}x)${delta5mText}${ohlcvLine}\n` +
-    `- Sécurité RugCheck: Top10 ${token.top10HoldersPct.toFixed(1)}% | Dev ${token.devHoldingPct ?? 0}% | Snipers ${token.snipersHoldingPct ?? 0}% | Bundles ${token.bundlesHoldingPct ?? 0}% | LP Locked ${token.lpLockedPct ?? 'N/A'}%\n` +
-    `- Score Quant ${token.agentScore}/100 | KOLs: ${token.kolSignals.length}${kolQualLine} | X: ${token.twitterPulse?.xUrl || 'aucun'}\n` +
-    `Derniers trades: ${recentClosed || 'aucun trade fermé'}.\n` +
-    (botId === 'ai_postmortem' || botId === 'ai_pump_free'
-      ? `Journal Post-Mortem (leçons à retenir):\n${lessonsBlock}`
+    `Wallet: ${metrics.solBalance.toFixed(3)} SOL | WR ${metrics.winratePct.toFixed(0)}% | PnL ${metrics.totalPnlSol >= 0 ? '+' : ''}${metrics.totalPnlSol.toFixed(3)} SOL${strategyMeta ? ` | ${strategyMeta.shortName}` : ''}\n` +
+    `Candidat $${safeTicker} (${safeName}) | Stage: ${stage} | ${token.dexId || token.launchpad}\n` +
+    `- Âge ${token.ageMinutes.toFixed(1)}m | MC $${Math.round(token.marketCapUsd).toLocaleString()} | Liq $${Math.round(token.liquidityUsd).toLocaleString()} (${liqMcRatio}%${jupLine})\n` +
+    `- 5m: Vol $${Math.round(token.volume5mUsd).toLocaleString()} | B/S ${token.buys5m}/${token.sells5m} (${bsRatio}x)${delta5mText}${ohlcvLine}\n` +
+    `- RugCheck: Top10 ${token.top10HoldersPct.toFixed(1)}% | Dev ${token.devHoldingPct ?? 0}% | Snipers ${token.snipersHoldingPct ?? 0}% | Bundles ${token.bundlesHoldingPct ?? 0}% | LP ${token.lpLockedPct ?? 'N/A'}%\n` +
+    `- Score ${token.agentScore}/100 | KOLs ${token.kolSignals.length}${kolQualLine} | X ${token.twitterPulse?.xUrl ? 'oui' : 'non'}\n` +
+    `Trades récents: ${recentClosed || 'aucun'}.\n` +
+    (engineId === 'ai_postmortem' || engineId === 'ai_pump_free'
+      ? `Post-Mortem:\n${lessonsBlock}`
       : '');
 
   return [
@@ -758,7 +1213,7 @@ export function buildArenaBotPrompt(params: {
 }
 
 export function buildPostMortemPrompt(params: {
-  botId: BotSlotId;
+  botId: AnyBotId;
   ticker: string;
   stage?: TerminalStage;
   dexId?: string;
@@ -775,18 +1230,16 @@ export function buildPostMortemPrompt(params: {
     {
       role: 'system',
       content:
-        'Tu es un trader Solana auto-critique qui tient un journal post-mortem. Analyse ce trade fermé et réponds UNIQUEMENT en JSON strict : ' +
-        '{"cause":"1 phrase précise expliquant pourquoi tu as gagné ou perdu","pattern":"pattern chiffré MC/durée/DEX observé","nextRule":"règle actionnable pour le prochain trade"}. ' +
-        'INTERDICTION absolue d’inventer des seuils irréalistes de MC ou liquidité (ex: "MC > $50k", "MC > $80k", "Liq > $20k") : formule ta nextRule sur le ratio B/S, la structure des bougies 1m OHLCV, la concentration holders ou le TP/SL.',
+        'Trader Solana post-mortem. JSON strict uniquement : ' +
+        '{"cause":"1 phrase","pattern":"MC/durée","nextRule":"règle B/S, bougies 1m, holders ou TP/SL"}. ' +
+        'Interdit d’inventer des seuils MC > $50k ou Liq > $15k.',
     },
     {
       role: 'user',
       content:
-        `Bot: ${params.botId} | Résultat: ${outcome} (${params.pnlSol >= 0 ? '+' : ''}${params.pnlSol.toFixed(4)} SOL / ${params.pnlPct >= 0 ? '+' : ''}${params.pnlPct.toFixed(1)}%)\n` +
-        `Token: $${sanitizePromptTokenText(params.ticker)} | Stage: ${params.stage || 'N/A'} | DEX: ${params.dexId || 'pump'}\n` +
-        `MC Entrée: $${Math.round(params.entryMcUsd).toLocaleString()} -> MC Sortie: $${Math.round(params.exitMcUsd).toLocaleString()} | Durée: ${Math.round(params.holdSeconds)}s\n` +
-        `Motif sortie: ${params.exitReason}\n` +
-        `Raison d'entrée initiale: ${params.entryReasoning || 'Non précisée'}`,
+        `${params.botId} | ${outcome} ${params.pnlSol >= 0 ? '+' : ''}${params.pnlSol.toFixed(4)} SOL (${params.pnlPct >= 0 ? '+' : ''}${params.pnlPct.toFixed(1)}%)\n` +
+        `$${sanitizePromptTokenText(params.ticker)} (${params.stage || 'N/A'}/${params.dexId || 'pump'}) MC $${Math.round(params.entryMcUsd)}->$${Math.round(params.exitMcUsd)} en ${Math.round(params.holdSeconds)}s\n` +
+        `Sortie: ${params.exitReason} | Entrée: ${(params.entryReasoning || 'N/A').slice(0, 120)}`,
     },
   ];
 }
@@ -841,13 +1294,56 @@ export function buildArenaComparativeMarkdown(input: {
   const bestBot = ranked[0];
   const cleanCell = (val: string) => val.replace(/\|/g, '/').replace(/\r?\n/g, ' ').trim();
 
+  const isMatrixMode = input.bots.length > 4;
+  const title = isMatrixMode
+    ? '# Rapport Comparatif 24h — Arène Matrix 4×4 (16 Concurrents TrenchDesk)'
+    : '# Rapport Comparatif 24h — Arène Concurrente 4 Moteurs TrenchDesk';
+
+  const matrixSectionLines: string[] = [];
+  if (isMatrixMode) {
+    const bySlot = new Map(input.bots.map((b) => [b.botId, b]));
+    matrixSectionLines.push(
+      '## 1. Matrice 4 Moteurs × 4 Stratégies (Équité Effective / PnL %)',
+      `| Moteur \\ Stratégie | ${BOT_STRATEGY_IDS.map((sid) => BOT_STRATEGIES[sid].shortName).join(' | ')} | Moy. Moteur |`,
+      `| --- | ${BOT_STRATEGY_IDS.map(() => '---:').join(' | ')} | ---: |`
+    );
+    for (const eid of BOT_ENGINE_IDS) {
+      const rowBots = BOT_STRATEGY_IDS.map((sid) => bySlot.get(makeBotSlotId(eid, sid))).filter(
+        (b): b is ArenaBotSummary => Boolean(b)
+      );
+      const avgPnlPct =
+        rowBots.length > 0 ? rowBots.reduce((s, b) => s + b.totalPnlPct, 0) / rowBots.length : 0;
+      const cells = BOT_STRATEGY_IDS.map((sid) => {
+        const b = bySlot.get(makeBotSlotId(eid, sid));
+        if (!b) return '—';
+        const sign = b.totalPnlPct >= 0 ? '+' : '';
+        return `${b.effectiveEquitySol.toFixed(4)} (${sign}${b.totalPnlPct.toFixed(1)}% · ${b.closedTradesCount}T)`;
+      });
+      matrixSectionLines.push(
+        `| ${cleanCell(BOT_ENGINES[eid].shortName)} | ${cells.join(' | ')} | ${avgPnlPct >= 0 ? '+' : ''}${avgPnlPct.toFixed(2)}% |`
+      );
+    }
+    const stratAvgs = BOT_STRATEGY_IDS.map((sid) => {
+      const colBots = BOT_ENGINE_IDS.map((eid) => bySlot.get(makeBotSlotId(eid, sid))).filter(
+        (b): b is ArenaBotSummary => Boolean(b)
+      );
+      const avg =
+        colBots.length > 0 ? colBots.reduce((s, b) => s + b.totalPnlPct, 0) / colBots.length : 0;
+      return `${avg >= 0 ? '+' : ''}${avg.toFixed(2)}%`;
+    });
+    matrixSectionLines.push(`| **Moy. Stratégie** | ${stratAvgs.join(' | ')} | — |`, '');
+  }
+
   const lines: string[] = [
-    '# Rapport Comparatif 24h — Arène Concurrente 4 Moteurs TrenchDesk',
+    title,
     '',
     `> **Session** : Début ${new Date(input.sessionStartedAt).toISOString()} · Export ${generatedAt} · **Durée** : ${hrs}h ${String(mins).padStart(2, '0')}m`,
     `> **LLM Concurrents** : FreeLLMAPI (\`${input.freeLlmModel}\`, état \`${input.freeLlmState}\`) · **Règle d'équité** : pause automatique des achats IA en cas d'indisponibilité API, portefeuilles isolés de **2.0000 SOL** chacun.`,
     '',
-    '## 1. Classement Final des 4 Concurrents',
+    ...matrixSectionLines,
+    isMatrixMode
+      ? '## 2. Classement Final des 16 Concurrents'
+      : '## 1. Classement Final des 4 Concurrents',
     '| Rang | Moteur | Statut | Équité Effective | Solde Réalisé | PnL % | Achats | Fermés (W/L) | Winrate | PF | Max DD | Frais | Pause API |',
     '| ---: | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |',
     ...ranked.map((b, idx) => {
@@ -855,7 +1351,9 @@ export function buildArenaComparativeMarkdown(input: {
       return `| #${idx + 1} | ${cleanCell(b.meta.name)} | ${b.status} | ${b.effectiveEquitySol.toFixed(4)} SOL | ${b.solBalance.toFixed(4)} SOL | ${b.totalPnlPct >= 0 ? '+' : ''}${b.totalPnlPct.toFixed(2)}% | ${b.totalBuysCount} | ${b.closedTradesCount} (${b.winsCount}W/${b.lossesCount}L) | ${b.winratePct.toFixed(1)}% | ${pfStr} | -${b.maxDrawdownPct.toFixed(1)}% | ${b.totalFeesPaidSol.toFixed(4)} | ${b.apiPausedMinutesApprox}m |`;
     }),
     '',
-    '## 2. Bons Points & Mauvais Points par Modèle',
+    isMatrixMode
+      ? '## 3. Bons Points & Mauvais Points par Concurrent'
+      : '## 2. Bons Points & Mauvais Points par Modèle',
   ];
 
   for (const b of ranked) {
@@ -910,7 +1408,9 @@ export function buildArenaComparativeMarkdown(input: {
   const hasSignificantWinner = Boolean(bestBot && bestBot.closedTradesCount >= MIN_SIGNIFICANT_TRADES);
 
   lines.push(
-    '## 3. Verdict : Meilleur Modèle de la Session',
+    isMatrixMode
+      ? '## 4. Verdict : Meilleur Duo Moteur × Stratégie de la Session'
+      : '## 3. Verdict : Meilleur Modèle de la Session',
     !bestBot
       ? '- Aucun concurrent évalué.'
       : hasSignificantWinner

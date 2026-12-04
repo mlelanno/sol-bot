@@ -1,21 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BOT_COMPETITOR_IDS,
   BOT_COMPETITORS,
+  BOT_ENGINES,
+  BOT_ENGINE_IDS,
+  BOT_STRATEGIES,
+  BOT_STRATEGY_IDS,
+  adaptSharedEngineAiDecision,
   buildArenaBotPrompt,
   buildArenaComparativeMarkdown,
+  buildMatrixDiscoveryTerminalFilters,
   createArenaV2Config,
+  createMatrixBotConfig,
   evaluateAiBotPreSafetyGate,
+  makeBotSlotId,
   parseAiArenaDecision,
   parseAiPostMortemLesson,
   resolveAiDecisionSizing,
+  resolveBotSlotId,
   sanitizePostMortemLessons,
   sanitizePostMortemRule,
+  shouldQueryPostMortemLlm,
   type ArenaBotSummary,
+  type BotSlotId,
   type PostMortemLesson,
 } from './arenaEngine';
 import {
   DEFAULT_TRADER_CONFIG,
+  classifyTerminalToken,
   computeCapitalHierarchy,
   validatePositionPriceTick,
   type PortfolioMetrics,
@@ -105,7 +118,7 @@ test('evaluateAiBotPreSafetyGate differentiates Bot 3 Terminal vs Bot 4 IA Libre
     config: DEFAULT_TRADER_CONFIG,
     metrics: baseMetrics,
     alreadyOpen: false,
-    respectsTerminalFilters: BOT_COMPETITORS.ai_terminal_veto.respectsTerminalFilters,
+    respectsTerminalFilters: BOT_ENGINES.ai_terminal_veto.respectsTerminalFilters,
   });
   assert.equal(bot3Gate.passed, false);
   assert.ok(bot3Gate.reasons.some((r) => r.includes('Hors filtres Terminal')));
@@ -116,7 +129,7 @@ test('evaluateAiBotPreSafetyGate differentiates Bot 3 Terminal vs Bot 4 IA Libre
     config: DEFAULT_TRADER_CONFIG,
     metrics: baseMetrics,
     alreadyOpen: false,
-    respectsTerminalFilters: BOT_COMPETITORS.ai_pump_free.respectsTerminalFilters,
+    respectsTerminalFilters: BOT_ENGINES.ai_pump_free.respectsTerminalFilters,
   });
   assert.equal(bot4Gate.passed, true);
 
@@ -215,7 +228,7 @@ test('buildArenaComparativeMarkdown and buildFullSessionExportMarkdown generate 
   const lesson: PostMortemLesson = {
     id: 'pm-1',
     timestamp: '2026-12-02T12:00:00.000Z',
-    botId: 'ai_postmortem',
+    botId: 'ai_postmortem__s1_migrated',
     mint: validPumpToken.mint,
     ticker: 'ARENA',
     entryMcUsd: 18000,
@@ -231,7 +244,7 @@ test('buildArenaComparativeMarkdown and buildFullSessionExportMarkdown generate 
     provider: 'FreeLLMAPI',
   };
 
-  const makeSummary = (botId: ArenaBotSummary['botId'], eq: number, paused = 0): ArenaBotSummary => ({
+  const makeSummary = (botId: BotSlotId, eq: number, paused = 0): ArenaBotSummary => ({
     botId,
     meta: BOT_COMPETITORS[botId],
     status: paused > 0 ? 'PAUSED_API_LIMIT' : 'ACTIVE',
@@ -252,10 +265,10 @@ test('buildArenaComparativeMarkdown and buildFullSessionExportMarkdown generate 
     totalFeesPaidSol: 0.015,
     apiPausedCycles: paused,
     apiPausedMinutesApprox: Math.round((paused * 24) / 60),
-    postMortemCount: botId === 'ai_postmortem' ? 1 : 0,
+    postMortemCount: botId.startsWith('ai_postmortem') ? 1 : 0,
     lastDecisionNote: 'Cycle ok',
     equityHistory: [{ time: '2026-12-02T10:00:00.000Z', balanceSol: eq, pnlPct: 0 }],
-    recentLessons: botId === 'ai_postmortem' ? [lesson] : [],
+    recentLessons: botId.startsWith('ai_postmortem') ? [lesson] : [],
     metrics: { ...baseMetrics, solBalance: eq },
     positions: [],
     trades: [],
@@ -266,10 +279,10 @@ test('buildArenaComparativeMarkdown and buildFullSessionExportMarkdown generate 
     sessionStartedAt: Date.parse('2026-12-02T10:00:00.000Z'),
     generatedAt: '2026-12-02T14:00:00.000Z',
     bots: [
-      makeSummary('baseline', 2.05),
-      makeSummary('ai_postmortem', 2.24, 2),
-      makeSummary('ai_terminal_veto', 2.11, 2),
-      makeSummary('ai_pump_free', 1.92, 2),
+      makeSummary('baseline__s1_migrated', 2.05),
+      makeSummary('ai_postmortem__s1_migrated', 2.24, 2),
+      makeSummary('ai_terminal_veto__s1_migrated', 2.11, 2),
+      makeSummary('ai_pump_free__s1_migrated', 1.92, 2),
     ],
     freeLlmModel: 'apifreellm',
     freeLlmState: 'online',
@@ -286,15 +299,18 @@ test('buildArenaComparativeMarkdown and buildFullSessionExportMarkdown generate 
     sessionStartedAt: Date.parse('2026-12-02T10:00:00.000Z'),
     generatedAt: '2026-12-03T10:00:00.000Z',
     bots: [
-      { ...makeSummary('baseline', 2.05), closedTradesCount: 31, totalBuysCount: 31 },
-      { ...makeSummary('ai_postmortem', 2.38, 1), closedTradesCount: 32, totalBuysCount: 32 },
-      { ...makeSummary('ai_terminal_veto', 2.11, 1), closedTradesCount: 30, totalBuysCount: 30 },
-      { ...makeSummary('ai_pump_free', 1.92, 1), closedTradesCount: 28, totalBuysCount: 28 },
+      { ...makeSummary('baseline__s1_migrated', 2.05), closedTradesCount: 31, totalBuysCount: 31 },
+      { ...makeSummary('ai_postmortem__s1_migrated', 2.38, 1), closedTradesCount: 32, totalBuysCount: 32 },
+      { ...makeSummary('ai_terminal_veto__s1_migrated', 2.11, 1), closedTradesCount: 30, totalBuysCount: 30 },
+      { ...makeSummary('ai_pump_free__s1_migrated', 1.92, 1), closedTradesCount: 28, totalBuysCount: 28 },
     ],
     freeLlmModel: 'apifreellm',
     freeLlmState: 'online',
   });
-  assert.match(mdArenaSignificant, /\*\*Vainqueur\*\* : \*\*Bot 2 · Décideur IA \+ Journal Post-Mortem\*\*/);
+  assert.match(
+    mdArenaSignificant,
+    /\*\*Vainqueur\*\* : \*\*Bot 2 · Décideur IA \+ Journal Post-Mortem × S1 · Migrated Momentum\*\*/
+  );
   assert.doesNotMatch(mdArenaSignificant, /écart non significatif/);
 
   const learningState = runSelfLearningCycle({
@@ -318,9 +334,9 @@ test('buildArenaComparativeMarkdown and buildFullSessionExportMarkdown generate 
     rejectedTokens: [],
     equityHistory: [],
     learningState,
-    botId: 'ai_postmortem',
-    botName: BOT_COMPETITORS.ai_postmortem.name,
-    botDescription: BOT_COMPETITORS.ai_postmortem.description,
+    botId: 'ai_postmortem__s1_migrated',
+    botName: BOT_COMPETITORS.ai_postmortem__s1_migrated.name,
+    botDescription: BOT_COMPETITORS.ai_postmortem__s1_migrated.description,
     apiPausedCycles: 2,
     apiPausedMinutesApprox: 1,
     postMortemLessons: [lesson],
@@ -495,7 +511,7 @@ test('Strategy V2 audit fixes clamp AI SL to config ceiling, block -25% 5m dumps
       config: v2,
       metrics: baseMetrics,
       alreadyOpen: false,
-      respectsTerminalFilters: BOT_COMPETITORS[botId].respectsTerminalFilters,
+      respectsTerminalFilters: BOT_ENGINES[botId].respectsTerminalFilters,
     });
     assert.equal(gate.passed, false, `Expected ${botId} to block -28.4% 5m dump`);
     assert.ok(gate.reasons.some((r) => /Chute 5m/i.test(r)));
@@ -594,4 +610,180 @@ test('maxPositionPct à 20 se répercute sur parseAiArenaDecision, resolveAiDeci
   );
   assert.equal(hierarchy.tierSSol, 1.0);
 });
+
+test('Matrice 4x4 (16 bots) : 4 moteurs x 4 stratégies isolés, configs distinctes, Bot 4 stratifié et sanitizePostMortemRule durci', () => {
+  assert.equal(BOT_ENGINE_IDS.length, 4);
+  assert.equal(BOT_STRATEGY_IDS.length, 4);
+  assert.equal(BOT_COMPETITOR_IDS.length, 16);
+  assert.equal(new Set(BOT_COMPETITOR_IDS).size, 16);
+
+  // Rétro-compatibilité des IDs 4 bots historiques
+  assert.equal(resolveBotSlotId('baseline'), 'baseline__s1_migrated');
+  assert.equal(resolveBotSlotId('ai_postmortem'), 'ai_postmortem__s1_migrated');
+  assert.equal(resolveBotSlotId('ai_pump_free__s3_early_sniper'), 'ai_pump_free__s3_early_sniper');
+
+  // Configs distinctes par stratégie
+  const cS1 = createMatrixBotConfig('baseline', 's1_migrated');
+  const cS2 = createMatrixBotConfig('baseline', 's2_soon_breakout');
+  const cS3 = createMatrixBotConfig('baseline', 's3_early_sniper');
+  const cS4 = createMatrixBotConfig('baseline', 's4_conv_runner');
+  assert.deepEqual(cS1.terminalFilters?.enabledStages, { newPairs: false, soon: false, migrated: true });
+  assert.deepEqual(cS2.terminalFilters?.enabledStages, { newPairs: false, soon: true, migrated: false });
+  assert.deepEqual(cS3.terminalFilters?.enabledStages, { newPairs: true, soon: false, migrated: false });
+  assert.equal(cS4.maxTop10Pct, 18);
+  assert.equal(cS4.tp2TargetMcUsd, 150_000);
+
+  // Bot 4 IA Libre différencie bien S1 (MC >= $18k) vs S3 (MC >= $6k)
+  const smallPumpToken: TrenchToken = {
+    ...validPumpToken,
+    ageMinutes: 1.5,
+    marketCapUsd: 9_000,
+    liquidityUsd: 4_500,
+    buys5m: 32,
+    sells5m: 10,
+  };
+  const gateS1 = evaluateAiBotPreSafetyGate({
+    botId: 'ai_pump_free__s1_migrated',
+    token: smallPumpToken,
+    config: createArenaV2Config('ai_pump_free__s1_migrated'),
+    metrics: baseMetrics,
+    alreadyOpen: false,
+    respectsTerminalFilters: false,
+  });
+  const gateS3 = evaluateAiBotPreSafetyGate({
+    botId: 'ai_pump_free__s3_early_sniper',
+    token: smallPumpToken,
+    config: createArenaV2Config('ai_pump_free__s3_early_sniper'),
+    metrics: baseMetrics,
+    alreadyOpen: false,
+    respectsTerminalFilters: false,
+  });
+  assert.equal(gateS1.passed, false);
+  assert.equal(gateS3.passed, true);
+
+  // Sanitization post-mortem bloque les hallucinations relevées dans l'audit 49h
+  const invertedLiq = sanitizePostMortemRule('Exiger une liquidité < 12k$ avant entrée', 'LOSS');
+  assert.doesNotMatch(invertedLiq, /12k/i);
+  const typoPump = sanitizePostMortemRule('Sur Pumpl.fun si le flux 5m dépasse 15% du MC vendre', 'LOSS');
+  assert.doesNotMatch(typoPump, /Pumpl\.fun/i);
+  const brokenSl = sanitizePostMortemRule('Placer SL à 0.7x du prix d’entrée', 'LOSS');
+  assert.doesNotMatch(brokenSl, /0\.7x/i);
+
+  // Rapport comparatif 16 bots inclut la matrice 4x4 et les moyennes ligne/colonne
+  const sixteenBots: ArenaBotSummary[] = BOT_COMPETITOR_IDS.map((slotId, idx) => {
+    const eq = Number((2.0 + (idx % 5) * 0.04).toFixed(4));
+    return {
+      botId: slotId,
+      meta: BOT_COMPETITORS[slotId],
+      status: 'ACTIVE',
+      solBalance: eq,
+      unrealizedPnlSol: 0,
+      effectiveEquitySol: eq,
+      totalPnlSol: Number((eq - 2.0).toFixed(4)),
+      totalPnlPct: Number((((eq - 2.0) / 2.0) * 100).toFixed(2)),
+      dailyDrawdownPct: 0,
+      winratePct: 55,
+      profitFactor: 1.4,
+      maxDrawdownPct: 4.5,
+      closedTradesCount: 12,
+      winsCount: 7,
+      lossesCount: 5,
+      totalBuysCount: 12,
+      activePositionsCount: 0,
+      totalFeesPaidSol: 0.02,
+      apiPausedCycles: 0,
+      apiPausedMinutesApprox: 0,
+      postMortemCount: 0,
+      lastDecisionNote: 'OK',
+      equityHistory: [],
+      recentLessons: [],
+      metrics: { ...baseMetrics, solBalance: eq },
+      positions: [],
+      trades: [],
+      rejectedCount: 1,
+    };
+  });
+  const mdMatrix = buildArenaComparativeMarkdown({
+    sessionStartedAt: Date.parse('2026-12-03T10:00:00.000Z'),
+    generatedAt: '2026-12-04T10:00:00.000Z',
+    bots: sixteenBots,
+    freeLlmModel: 'apifreellm',
+    freeLlmState: 'online',
+  });
+  assert.match(mdMatrix, /Arène Matrix 4×4 \(16 Concurrents TrenchDesk\)/);
+  assert.match(mdMatrix, /Matrice 4 Moteurs × 4 Stratégies/);
+  assert.match(mdMatrix, /Moy\. Moteur/);
+  assert.match(mdMatrix, /Moy\. Stratégie/);
+  assert.match(mdMatrix, /Classement Final des 16 Concurrents/);
+  assert.ok(BOT_STRATEGIES.s1_migrated.freeAiMinMcUsd === 18_000);
+  assert.equal(makeBotSlotId('baseline', 's2_soon_breakout'), 'baseline__s2_soon_breakout');
+});
+
+test('Économie requêtes FreeLLMAPI : adaptSharedEngineAiDecision reclamp S1->S3, shouldQueryPostMortemLlm filtre les micro-sorties, et S3 est calibré serré', () => {
+  const s3Cfg = createMatrixBotConfig('ai_postmortem', 's3_early_sniper');
+  assert.equal(s3Cfg.maxTokenAgeMinutes, 2.5);
+  assert.equal(s3Cfg.minLiquidityUsd, 4_500);
+  assert.equal(s3Cfg.minBuySellRatio, 1.65);
+  assert.equal(s3Cfg.tp1Multiple, 1.55);
+  assert.equal(s3Cfg.botSlMinPct, -12);
+  assert.equal(s3Cfg.botSlMaxPct, -19);
+  assert.equal(s3Cfg.timeStopMinutes, 3);
+
+  // Décision issue d'un appel S1 (SL -26%, TS 10m, TP1 2.2x) réadaptée en local sur S3 sans appel LLM supplémentaire
+  const adaptedForS3 = adaptSharedEngineAiDecision(
+    {
+      approved: true,
+      allocationPct: 8,
+      tp1Multiple: 2.8,
+      tp2TargetMcUsd: 160_000,
+      stopLossPct: -26,
+      timeStopMinutes: 10,
+      reasoning: 'Momentum fort',
+    },
+    s3Cfg
+  );
+  assert.equal(adaptedForS3.stopLossPct, -19);
+  assert.equal(adaptedForS3.timeStopMinutes, 5);
+  assert.ok(adaptedForS3.tp1Multiple <= 1.9);
+  assert.ok(adaptedForS3.tp2TargetMcUsd <= 74_250);
+
+  // Post-mortem LLM appelé uniquement sur vraie perte ou fort runner, pas sur micro-sortie neutre
+  assert.equal(shouldQueryPostMortemLlm({ pnlSol: -0.025, pnlPct: -20, exitReason: 'SL' }), true);
+  assert.equal(shouldQueryPostMortemLlm({ pnlSol: 0.04, pnlPct: 45, exitReason: 'TP2' }), true);
+  assert.equal(shouldQueryPostMortemLlm({ pnlSol: 0.002, pnlPct: 3, exitReason: 'BREAKEVEN' }), false);
+  assert.equal(shouldQueryPostMortemLlm({ pnlSol: -0.001, pnlPct: -2, exitReason: 'Scratch' }), false);
+
+  // Union discovery filters cover S1 (MIGRATED), S2 (SOON), and S3 (NEW) simultaneously
+  const unionFilters = buildMatrixDiscoveryTerminalFilters(
+    createMatrixBotConfig('baseline', 's1_migrated').terminalFilters
+  );
+  const newToken: TrenchToken = {
+    ...validPumpToken,
+    ageMinutes: 1.5,
+    marketCapUsd: 11_000,
+    liquidityUsd: 5_000,
+    volume5mUsd: 6_000,
+  };
+  const soonToken: TrenchToken = {
+    ...validPumpToken,
+    ageMinutes: 12,
+    marketCapUsd: 16_000,
+    liquidityUsd: 7_500,
+    volume5mUsd: 9_000,
+  };
+  const migratedToken: TrenchToken = {
+    ...validPumpToken,
+    dexId: 'pumpswap',
+    isMigrated: true,
+    ageMinutes: 45,
+    marketCapUsd: 42_000,
+    liquidityUsd: 18_000,
+    totalFeesSol: 6,
+  };
+  assert.equal(classifyTerminalToken(newToken, unionFilters).stage, 'NEW');
+  assert.equal(classifyTerminalToken(soonToken, unionFilters).stage, 'SOON');
+  assert.equal(classifyTerminalToken(migratedToken, unionFilters).stage, 'MIGRATED');
+});
+
+
 

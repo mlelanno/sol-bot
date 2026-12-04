@@ -93,15 +93,30 @@ export interface FreeLlmBackoffStatus {
 }
 
 export const FREE_LLM_BACKOFF_SCHEDULE_MS = [
+  2 * 60_000,
   6 * 60_000,
-  12 * 60_000,
-  24 * 60_000,
-  60 * 60_000,
+  15 * 60_000,
+  45 * 60_000,
 ];
+
+export function parseRetryAfterMs(headerValue: string | null | undefined, nowMs = Date.now()): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  const numericSec = Number(trimmed);
+  if (Number.isFinite(numericSec) && numericSec > 0) {
+    return Math.min(45 * 60_000, Math.max(5_000, Math.round(numericSec * 1000)));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs) && dateMs > nowMs) {
+    return Math.min(45 * 60_000, Math.max(5_000, dateMs - nowMs));
+  }
+  return null;
+}
 
 /**
  * Tracks FreeLLMAPI failures (HTTP 429, 5xx, timeouts, network errors) and enforces
- * progressive backoff (6m -> 12m -> 24m -> 60m) while resetting immediately on success.
+ * progressive backoff (2m -> 6m -> 15m -> 45m) while honoring Retry-After and resetting on success.
  */
 export class FreeLlmBackoffTracker {
   private consecutiveFailures = 0;
@@ -130,10 +145,18 @@ export class FreeLlmBackoffTracker {
     this.lastSuccessAt = iso;
   }
 
-  recordFailure(error: string, statusCode: number | null = null, nowMs = Date.now()): number {
+  recordFailure(
+    error: string,
+    statusCode: number | null = null,
+    nowMs = Date.now(),
+    retryAfterMs: number | null = null
+  ): number {
     this.consecutiveFailures += 1;
     const idx = Math.min(this.consecutiveFailures - 1, FREE_LLM_BACKOFF_SCHEDULE_MS.length - 1);
-    const delayMs = FREE_LLM_BACKOFF_SCHEDULE_MS[idx];
+    const delayMs =
+      retryAfterMs && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+        ? Math.min(45 * 60_000, Math.max(5_000, retryAfterMs))
+        : FREE_LLM_BACKOFF_SCHEDULE_MS[idx];
     this.backoffUntil = nowMs + delayMs;
     this.reachable = false;
     this.lastError = error || 'FreeLLMAPI error';
@@ -271,8 +294,9 @@ export async function requestFreeLlmChat(
     });
 
     if (!r.ok) {
+      const retryAfterMs = parseRetryAfterMs(r.headers?.get?.('retry-after'));
       const errMsg = r.status === 429 ? 'Rate limit HTTP 429 (FreeLLMAPI)' : `HTTP ${r.status} sur /chat/completions`;
-      tracker?.recordFailure(errMsg, r.status);
+      tracker?.recordFailure(errMsg, r.status, Date.now(), retryAfterMs);
       return { ok: false, statusCode: r.status, error: errMsg };
     }
 

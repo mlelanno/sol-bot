@@ -8,7 +8,7 @@ import {
   type TraderConfig,
 } from './tradingEngine';
 import type { EvolutionEvent, LearningState, TokenReplaySample } from './selfLearningEngine';
-import type { BotSlotId, PostMortemLesson } from './arenaEngine';
+import { BOT_COMPETITOR_IDS, isBotCompetitorId, type BotSlotId, type PostMortemLesson } from './arenaEngine';
 
 export interface BotSlotSnapshot {
   botId: BotSlotId;
@@ -193,7 +193,8 @@ export function sanitizeLoadedLedger(
     : undefined;
 
   if (arenaBotsRaw && arenaBots) {
-    for (const key of ['baseline', 'ai_postmortem', 'ai_terminal_veto', 'ai_pump_free'] as const) {
+    for (const key of BOT_COMPETITOR_IDS) {
+      if (!isBotCompetitorId(key)) continue;
       const slotRaw = arenaBotsRaw[key];
       if (!slotRaw || typeof slotRaw !== 'object') continue;
       const rec = slotRaw as Record<string, unknown>;

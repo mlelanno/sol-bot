@@ -1,10 +1,10 @@
-import type { BotSlotId } from '../types';
+import { BOT_COMPETITOR_IDS, type BotSlotId } from './arenaEngine';
 
 export type ExportBotTarget = 'arena' | BotSlotId;
 
 export async function downloadSessionExport(
   format: 'md' | 'json',
-  botId: ExportBotTarget = 'baseline'
+  botId: ExportBotTarget = 'baseline__s1_migrated'
 ): Promise<string> {
   const res = await fetch(`/api/session/export?format=${format}&botId=${encodeURIComponent(botId)}`);
   if (!res.ok) {
@@ -33,18 +33,12 @@ export async function downloadSessionExport(
 }
 
 export async function downloadAllArenaReports(format: 'md' | 'json'): Promise<string[]> {
-  const targets: ExportBotTarget[] = [
-    'arena',
-    'baseline',
-    'ai_postmortem',
-    'ai_terminal_veto',
-    'ai_pump_free',
-  ];
+  const targets: ExportBotTarget[] = ['arena', ...BOT_COMPETITOR_IDS];
   const downloaded: string[] = [];
   for (const target of targets) {
     const fname = await downloadSessionExport(format, target);
     downloaded.push(fname);
-    await new Promise((r) => setTimeout(r, 320));
+    await new Promise((r) => setTimeout(r, 150));
   }
   return downloaded;
 }
