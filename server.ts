@@ -1,4 +1,5 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+import crypto from 'node:crypto';
 import express from 'express';
 import type { Request, Response } from 'express';
 import fs from 'node:fs';
@@ -35,7 +36,7 @@ import {
   type TrenchToken,
   type WalletTradeEvent,
   type WalletTradeSample,
-} from './src/lib/tradingEngine';
+} from './src/lib/engines/tradingEngine';
 import {
   IGNORED_MINTS,
   analyzeOhlcvMomentum,
@@ -50,19 +51,19 @@ import {
   startPumpPortalStream,
   type LiveSourceStatus,
   type OhlcvMomentumSummary,
-} from './src/lib/liveSolanaFeed';
+} from './src/lib/feeds/liveSolanaFeed';
 import {
   FreeLlmBackoffTracker,
   normalizeOpenAiBaseUrl,
   pingFreeLlmApi,
   queryFreeLlmNarrativeJudge,
   requestFreeLlmChat,
-} from './src/lib/llmJudge';
+} from './src/lib/ai/llmJudge';
 import {
   loadPaperLedgerFromDisk,
   savePaperLedgerToDisk,
   type BotSlotSnapshot,
-} from './src/lib/ledgerPersistence';
+} from './src/lib/telemetry/ledgerPersistence';
 import {
   buildFullSessionExportMarkdown,
   parseAiProposedStrategy,
@@ -72,7 +73,7 @@ import {
   type LearningState,
   type StrategyParams,
   type TokenReplaySample,
-} from './src/lib/selfLearningEngine';
+} from './src/lib/engines/selfLearningEngine';
 import {
   BOT_COMPETITORS,
   BOT_COMPETITOR_IDS,
@@ -100,42 +101,60 @@ import {
   type ArenaBotSummary,
   type BotSlotId,
   type PostMortemLesson,
-} from './src/lib/arenaEngine';
+} from './src/lib/engines/arenaEngine';
 import {
   createApiAuthMiddleware,
   createWebhookAuthMiddleware,
   logSecurityEnvWarnings,
-} from './src/lib/apiAuth';
-import { scheduleSlippageCalibrationCheck } from './src/lib/slippageCalibration';
+} from './src/lib/security/apiAuth';
+import { scheduleSlippageCalibrationCheck } from './src/lib/telemetry/slippageCalibration';
 import {
   computeRollingWalletWinrates,
   loadWalletRollingStatsFromDisk,
   saveWalletRollingStatsToDisk,
   type WalletRollingQuality,
-} from './src/lib/walletQuality';
+} from './src/lib/telemetry/walletQuality';
 import {
   checkJupiterRoundTrip,
   type JupiterRoundTripResult,
-} from './src/lib/jupiterQuote';
-import { fetchOnChainBondingCurvePrices } from './src/lib/onChainPoolPrice';
+} from './src/lib/feeds/jupiterQuote';
+import { fetchOnChainBondingCurvePrices } from './src/lib/feeds/onChainPoolPrice';
 import {
   evaluateFastCopyBuySignal,
   evaluateMirrorSellTrigger,
-} from './src/lib/fastCopyTrade';
+} from './src/lib/engines/fastCopyTrade';
+import { createSetupRouter } from './src/server/setupRoutes';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const BASE_DIR = __dirname;
+const ENV_DIR = process.env.TRENCHDESK_ENV_DIR
+  ? path.resolve(process.env.TRENCHDESK_ENV_DIR)
+  : BASE_DIR;
+dotenv.config({ path: path.join(ENV_DIR, '.env') });
+
 const DATA_DIR = path.join(BASE_DIR, 'data');
+const WRITABLE_DATA_DIR = process.env.TRENCHDESK_USER_DIR
+  ? path.resolve(process.env.TRENCHDESK_USER_DIR, 'data')
+  : DATA_DIR;
+fs.mkdirSync(WRITABLE_DATA_DIR, { recursive: true });
 
 const SMART_WALLETS_PATH = path.join(DATA_DIR, 'smart_wallets.json');
-const TIER1_PATH = path.join(DATA_DIR, 'smart_wallets_tier1.json');
+const BUNDLED_TIER1_PATH = path.join(DATA_DIR, 'smart_wallets_tier1.json');
+const TIER1_PATH = path.join(WRITABLE_DATA_DIR, 'smart_wallets_tier1.json');
+if (!fs.existsSync(TIER1_PATH) && fs.existsSync(BUNDLED_TIER1_PATH)) {
+  try {
+    fs.copyFileSync(BUNDLED_TIER1_PATH, TIER1_PATH);
+  } catch {
+    // Ignore copy error on bootstrap
+  }
+}
 const AUDIT_NARRATIVES_PATH = path.join(DATA_DIR, 'audit_narratives.json');
 const ML_WEIGHTS_PATH = path.join(DATA_DIR, 'ml_weights.json');
 const PERF_BASELINE_PATH = path.join(DATA_DIR, 'perf_baseline.json');
-const PAPER_LEDGER_PATH = path.join(DATA_DIR, 'paper_ledger.json');
-const SLIPPAGE_CALIBRATION_PATH = path.join(DATA_DIR, 'slippage_calibration.json');
-const WALLET_QUALITY_STATS_PATH = path.join(DATA_DIR, 'wallet_quality_stats.json');
+const PAPER_LEDGER_PATH = path.join(WRITABLE_DATA_DIR, 'paper_ledger.json');
+const SLIPPAGE_CALIBRATION_PATH = path.join(WRITABLE_DATA_DIR, 'slippage_calibration.json');
+const WALLET_QUALITY_STATS_PATH = path.join(WRITABLE_DATA_DIR, 'wallet_quality_stats.json');
 
 interface RawWallet {
   address?: string;
@@ -3011,8 +3030,27 @@ async function executeSelfLearningTraining(
 // ── Express API ───────────────────────────────────────────────────────────────
 
 const app = express();
+const bootstrapSetupToken = crypto.randomBytes(16).toString('hex');
 app.use(express.json({ limit: '2mb' }));
 app.use('/api', createApiAuthMiddleware(() => process.env.DASHBOARD_API_KEY));
+app.use(
+  '/api/setup',
+  createSetupRouter({
+    baseDir: ENV_DIR,
+    exampleBaseDir: BASE_DIR,
+    bootstrapSetupToken,
+    onEnvUpdated: () => {
+      freeLlmTracker.reset();
+      cachedFreeLlmStatus = { ok: false, checkedAt: 0 };
+      cachedOllamaStatus = { ok: false, checkedAt: 0 };
+      for (const id of BOT_COMPETITOR_IDS) {
+        if (BOT_COMPETITORS[id].usesAi && arenaBots[id].lastAiStatus === 'PAUSED_API_LIMIT') {
+          arenaBots[id].lastAiStatus = 'ACTIVE';
+        }
+      }
+    },
+  })
+);
 
 function resolveRequestedBotId(req: Request): BotSlotId {
   const q = typeof req.query.botId === 'string' ? req.query.botId : undefined;
@@ -4268,6 +4306,11 @@ app.get('/health', async (_req: Request, res: Response) => {
     ollamaOnline,
     ledgerPersisted: Boolean(lastLedgerSavedAt),
     realTokensCount: trenchFeed.length,
+    setupConfigured: Boolean(
+      (process.env.HELIUS_RPC_URL || '').trim() ||
+        (process.env.PUMPPORTAL_API_KEY || '').trim() ||
+        (process.env.DASHBOARD_API_KEY || '').trim()
+    ),
   });
 });
 
@@ -4297,6 +4340,9 @@ async function startServer() {
       `TrenchDesk 4x4 (16-Bot) Arena live server on http://0.0.0.0:${PORT} (${walletDirectory.size} real KOL wallets)`
     );
     logSecurityEnvWarnings();
+    if (!(process.env.HELIUS_RPC_URL || '').trim() && !(process.env.PUMPPORTAL_API_KEY || '').trim()) {
+      console.log('[Setup] Assistant graphique prêt sur http://127.0.0.1:3000/?setup=1');
+    }
 
     startPumpPortalStream({
       onStatusChange: (connected) => {

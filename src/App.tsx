@@ -3,6 +3,7 @@ import {
   Activity,
   Bot,
   Brain,
+  KeyRound,
   Layers,
   Moon,
   PauseCircle,
@@ -25,6 +26,7 @@ import { CopytradeSolscanView } from './components/CopytradeSolscanView';
 import { J7NarrativeView } from './components/J7NarrativeView';
 import { AgentsConfigView } from './components/AgentsConfigView';
 import { LearningLabView } from './components/LearningLabView';
+import { SetupModal } from './components/SetupModal';
 import type {
   ActivePosition,
   BotEngineId,
@@ -43,7 +45,7 @@ import {
   makeBotSlotId,
   resolveBotEngineId,
   resolveBotStrategyId,
-} from './lib/arenaEngine';
+} from './lib/engines/arenaEngine';
 
 type TabId = 'arena' | 'squad' | 'trenches' | 'positions' | 'copytrade' | 'j7' | 'learning' | 'config' | 'tape';
 
@@ -64,6 +66,22 @@ const NAV_ITEMS: Array<{
 ];
 
 export default function App() {
+  const [showSetup, setShowSetup] = useState<boolean>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('autostart') === '1') return false;
+      return params.get('setup') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [apiKeyHeader, setApiKeyHeader] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('trenchdesk-api-key') || '';
+    } catch {
+      return '';
+    }
+  });
   const [activeTab, setActiveTab] = useState<TabId>('arena');
   const [selectedBotId, setSelectedBotId] = useState<BotSlotId>('baseline__s1_migrated');
   const [isDark, setIsDark] = useState<boolean>(() => {
@@ -79,6 +97,16 @@ export default function App() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
+  const handleApiKeyChange = useCallback((nextKey: string) => {
+    setApiKeyHeader(nextKey);
+    try {
+      if (nextKey.trim()) sessionStorage.setItem('trenchdesk-api-key', nextKey.trim());
+      else sessionStorage.removeItem('trenchdesk-api-key');
+    } catch {
+      // Ignore storage errors in restricted iframes
+    }
+  }, []);
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
     try {
@@ -90,7 +118,14 @@ export default function App() {
 
   const fetchState = useCallback(async () => {
     try {
-      const res = await fetch(`/api/state?botId=${encodeURIComponent(selectedBotId)}`);
+      const headers: Record<string, string> = {};
+      if (apiKeyHeader.trim()) headers['x-api-key'] = apiKeyHeader.trim();
+      const res = await fetch(`/api/state?botId=${encodeURIComponent(selectedBotId)}`, { headers });
+      if (res.status === 401) {
+        setShowSetup(true);
+        setLoading(false);
+        return;
+      }
       if (!res.ok) throw new Error('Failed to load dashboard state');
       const data = (await res.json()) as DashboardState;
       setState(data);
@@ -100,7 +135,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [selectedBotId]);
+  }, [selectedBotId, apiKeyHeader]);
 
   useEffect(() => {
     void fetchState();
@@ -109,6 +144,14 @@ export default function App() {
     }, 8000);
     return () => clearInterval(timer);
   }, [fetchState]);
+
+  useEffect(() => {
+    const bridge = (window as Window & {
+      trenchdeskDesktop?: { onOpenSetup?: (cb: () => void) => () => void };
+    }).trenchdeskDesktop;
+    if (!bridge?.onOpenSetup) return;
+    return bridge.onOpenSetup(() => setShowSetup(true));
+  }, []);
 
   const activeMints = useMemo(
     () => new Set((state?.positions || []).map((p) => p.mint)),
@@ -643,7 +686,18 @@ export default function App() {
       ? 'Wallet Tape'
       : NAV_ITEMS.find((n) => n.id === activeTab)?.label || 'Agent Orbit';
 
-  if (loading && !state) {
+  const closeSetupModal = useCallback(() => {
+    setShowSetup(false);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('setup');
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    } catch {
+      // Ignore history restrictions
+    }
+  }, []);
+
+  if (loading && !state && !showSetup) {
     return (
       <div className="min-h-screen bg-[#F3F6FA] dark:bg-[#0B0F17] text-slate-800 dark:text-slate-200 flex items-center justify-center p-6">
         <p className="text-sm text-slate-500 dark:text-slate-400">
@@ -657,13 +711,29 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[#F3F6FA] dark:bg-[#0B0F17] text-slate-800 dark:text-slate-200 flex flex-col items-center justify-center p-6 gap-4">
         <p className="text-sm text-red-600 dark:text-red-400">Unable to load TrenchDesk state.</p>
-        <button
-          type="button"
-          onClick={() => void fetchState()}
-          className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-500 rounded-lg"
-        >
-          Retry Connection
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void fetchState()}
+            className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-500 rounded-lg"
+          >
+            Retry Connection
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowSetup(true)}
+            className="px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            Clés API (.env)
+          </button>
+        </div>
+        <SetupModal
+          open={showSetup}
+          apiKeyHeader={apiKeyHeader}
+          onApiKeyHeaderChange={handleApiKeyChange}
+          onEnvSaved={() => void fetchState()}
+          onClose={closeSetupModal}
+        />
       </div>
     );
   }
@@ -709,6 +779,16 @@ export default function App() {
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowSetup(true)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  title="Configurer les clés API (.env)"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Clés API (.env)</span>
+                </button>
+
                 <button
                   type="button"
                   onClick={() => setIsDark((prev) => !prev)}
@@ -1106,6 +1186,14 @@ export default function App() {
           );
         })}
       </nav>
+
+      <SetupModal
+        open={showSetup}
+        apiKeyHeader={apiKeyHeader}
+        onApiKeyHeaderChange={handleApiKeyChange}
+        onEnvSaved={() => void fetchState()}
+        onClose={closeSetupModal}
+      />
     </div>
   );
 }

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Database, RotateCcw, Save } from 'lucide-react';
-import { DEFAULT_TERMINAL_FILTERS, cloneTerminalFilters } from '../lib/tradingEngine';
+import { DEFAULT_TERMINAL_FILTERS, cloneTerminalFilters } from '../lib/engines/tradingEngine';
 import type { DashboardState, TerminalFiltersConfig, TraderConfig } from '../types';
 
 interface AgentsConfigViewProps {

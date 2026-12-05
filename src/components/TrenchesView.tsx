@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { ExternalLink, Play, ShieldAlert, ShieldCheck, Sparkles, RefreshCw } from 'lucide-react';
 import { LiveCandleChart } from './LiveCandleChart';
-import { classifyTerminalToken, cloneTerminalFilters } from '../lib/tradingEngine';
+import { classifyTerminalToken, cloneTerminalFilters } from '../lib/engines/tradingEngine';
 import type {
   ActivePosition,
   PortfolioMetrics,

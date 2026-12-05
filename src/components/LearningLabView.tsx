@@ -13,7 +13,7 @@ import {
   Sparkles,
   Zap,
 } from 'lucide-react';
-import { downloadSessionExport } from '../lib/downloadSessionExport';
+import { downloadSessionExport } from '../lib/telemetry/downloadSessionExport';
 import type { DashboardState, LearningState } from '../types';
 
 interface LearningLabViewProps {

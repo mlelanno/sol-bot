@@ -1,0 +1,15 @@
+node_modules
+dist
+.git
+.env
+.env.*
+!.env.example
+.aistudio
+workspace
+public/assets/aistudio
+data/paper_ledger.json
+data/slippage_calibration.json
+data/wallet_quality_stats.json
+*.log
+*.session
+analysis-bundle.md

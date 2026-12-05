@@ -14,9 +14,9 @@ import type {
   TwitterPulse,
   WalletAnalysis,
   WalletTradeEvent,
-} from './lib/tradingEngine';
+} from './lib/engines/tradingEngine';
 
-import type { LiveSourceStatus, OhlcvCandle } from './lib/liveSolanaFeed';
+import type { LiveSourceStatus, OhlcvCandle } from './lib/feeds/liveSolanaFeed';
 import type {
   BacktestReport,
   BracketInsight,
@@ -25,7 +25,7 @@ import type {
   LearningState,
   ReadinessCriterion,
   StrategyParams,
-} from './lib/selfLearningEngine';
+} from './lib/engines/selfLearningEngine';
 import type {
   AnyBotId,
   ArenaBotSummary,
@@ -36,7 +36,7 @@ import type {
   BotStrategyId,
   BotStrategyMeta,
   PostMortemLesson,
-} from './lib/arenaEngine';
+} from './lib/engines/arenaEngine';
 
 export type {
   ActivePosition,

@@ -26,8 +26,8 @@ import {
   makeBotSlotId,
   resolveBotEngineId,
   resolveBotStrategyId,
-} from '../lib/arenaEngine';
-import { downloadAllArenaReports, downloadSessionExport } from '../lib/downloadSessionExport';
+} from '../lib/engines/arenaEngine';
+import { downloadAllArenaReports, downloadSessionExport } from '../lib/telemetry/downloadSessionExport';
 
 interface ArenaViewProps {
   arena: NonNullable<DashboardState['arena']>;

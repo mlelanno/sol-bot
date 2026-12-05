@@ -19,7 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { LiveCandleChart } from './LiveCandleChart';
-import { downloadSessionExport } from '../lib/downloadSessionExport';
+import { downloadSessionExport } from '../lib/telemetry/downloadSessionExport';
 import type {
   ActivePosition,
   AgentStepReport,

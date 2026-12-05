@@ -1,0 +1,56 @@
+appId: com.trenchdesk.quant
+productName: TrenchDesk
+copyright: Copyright © 2026 TrenchDesk Contributors
+directories:
+  output: dist-electron
+files:
+  - main.cjs
+  - preload.cjs
+  - splash.html
+  - assets/**/*
+  - package.json
+  - node_modules/**/*
+extraResources:
+  - from: ../dist
+    to: runtime/dist
+  - from: ../src
+    to: runtime/src
+  - from: ../data
+    to: runtime/data
+    filter:
+      - "**/*"
+      - "!paper_ledger.json"
+      - "!slippage_calibration.json"
+      - "!wallet_quality_stats.json"
+  - from: ../server.ts
+    to: runtime/server.ts
+  - from: ../package.json
+    to: runtime/package.json
+  - from: ../tsconfig.json
+    to: runtime/tsconfig.json
+  - from: ../vite.config.ts
+    to: runtime/vite.config.ts
+  - from: ../.env.example
+    to: runtime/.env.example
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: assets/icon.ico
+  artifactName: TrenchDesk-${productName}-win-${version}-${arch}.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: TrenchDesk
+  installerIcon: assets/icon.ico
+  uninstallerIcon: assets/icon.ico
+  artifactName: TrenchDesk-Setup-${version}-x64.${ext}
+portable:
+  artifactName: TrenchDesk-Portable-${version}-x64.${ext}

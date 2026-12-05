@@ -1,0 +1,18 @@
+# TrenchDesk — Solana Autonomous Quant Fund
+
+> Modular TypeScript quant paper-trading terminal for Pump.fun and PumpSwap micro-caps on Solana (4 engines x 4 strategies = 16 parallel bots, real market data, zero private-key signing).
+
+## Quick Navigation
+- Main Server Entry: [server.ts](server.ts)
+- Setup API & Security Helpers: [src/server/setupHelpers.ts](src/server/setupHelpers.ts), [src/server/setupRoutes.ts](src/server/setupRoutes.ts)
+- Trading & Risk Engines: [src/lib/engines/tradingEngine.ts](src/lib/engines/tradingEngine.ts), [src/lib/engines/arenaEngine.ts](src/lib/engines/arenaEngine.ts), [src/lib/engines/selfLearningEngine.ts](src/lib/engines/selfLearningEngine.ts), [src/lib/engines/fastCopyTrade.ts](src/lib/engines/fastCopyTrade.ts)
+- Market & On-Chain Feeds: [src/lib/feeds/liveSolanaFeed.ts](src/lib/feeds/liveSolanaFeed.ts), [src/lib/feeds/jupiterQuote.ts](src/lib/feeds/jupiterQuote.ts), [src/lib/feeds/onChainPoolPrice.ts](src/lib/feeds/onChainPoolPrice.ts)
+- Telemetry & Persistence: [src/lib/telemetry/walletQuality.ts](src/lib/telemetry/walletQuality.ts), [src/lib/telemetry/slippageCalibration.ts](src/lib/telemetry/slippageCalibration.ts), [src/lib/telemetry/ledgerPersistence.ts](src/lib/telemetry/ledgerPersistence.ts)
+- AI Judge & Backoff: [src/lib/ai/llmJudge.ts](src/lib/ai/llmJudge.ts)
+- Auth Middlewares: [src/lib/security/apiAuth.ts](src/lib/security/apiAuth.ts)
+- Frontend Views & Setup Modal: [src/App.tsx](src/App.tsx), [src/components/SetupModal.tsx](src/components/SetupModal.tsx), [src/components/ArenaView.tsx](src/components/ArenaView.tsx)
+- Windows Desktop App (Electron): [desktop/main.cjs](desktop/main.cjs), [desktop/electron-builder.yml](desktop/electron-builder.yml)
+- Architecture Guide: [docs/CODEBASE_MAP.md](docs/CODEBASE_MAP.md)
+- Active Experiment (16 Bots 4x4): [docs/EXPERIMENT_16_BOTS_4X4.md](docs/EXPERIMENT_16_BOTS_4X4.md)
+- Historical Experiment (4 Bots): [docs/EXPERIMENT_4_BOTS.md](docs/EXPERIMENT_4_BOTS.md)
+- Test Suite (106+ tests): [tests/](tests/)

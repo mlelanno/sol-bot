@@ -10,7 +10,9 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](tsconfig.json)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](package.json)
 [![React 19](https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=black)](src/App.tsx)
-[![Tests](https://img.shields.io/badge/Tests_Unitaires-93_Pass%C3%A9s-10B981?style=for-the-badge)](src/lib)
+[![Tests](https://img.shields.io/badge/Tests_Unitaires-106_Pass%C3%A9s-10B981?style=for-the-badge)](tests)
+[![License](https://img.shields.io/badge/License-MIT-zinc?style=for-the-badge)](LICENSE)
+[![Codebase Map](https://img.shields.io/badge/Architecture-CODEBASE__MAP-111113?style=for-the-badge)](docs/CODEBASE_MAP.md)
 [![Mode](https://img.shields.io/badge/Ex%C3%A9cution-Paper_Trading_R%C3%A9aliste-F59E0B?style=for-the-badge)](#clause-de-simulation--s%C3%A9curit%C3%A9)
 
 </div>
@@ -34,7 +36,7 @@
 7. [Cartographie Complète des Modules](#cartographie-compl%C3%A8te-des-modules)
 8. [Installation, Configuration (`.env`) & Déploiement](#installation-configuration-env--d%C3%A9ploiement)
 9. [Référence Complète de l'API REST & Webhook](#r%C3%A9f%C3%A9rence-compl%C3%A8te-de-lapi-rest--webhook)
-10. [Sécurité, Tests (`93/93`) & Limites Actuelles](#s%C3%A9curit%C3%A9-tests-9393--limites-actuelles)
+10. [Sécurité, Tests (`106/106`) & Limites Actuelles](#s%C3%A9curit%C3%A9-tests-106106--limites-actuelles)
 
 ---
 
@@ -201,33 +203,37 @@ Le moteur `src/lib/selfLearningEngine.ts` rejoue les tokens réellement observé
 
 ## Cartographie Complète des Modules
 
-### Backend & Moteurs Quant (`server.ts` & `src/lib/`)
+> Consultez également [`docs/CODEBASE_MAP.md`](docs/CODEBASE_MAP.md) et [`llms.txt`](llms.txt), ou générez un pack consolidé pour revue IA avec `npm run analyze:pack`.
 
-| Fichier | Responsabilité |
+### Backend, Serveur & Moteurs Quant (`server.ts`, `src/server/`, `src/lib/`)
+
+| Module | Responsabilité |
 |---|---|
-| `server.ts` | Serveur Express port `3000`, Vite dev / `dist/` prod, boucle scan `24s`, surveillance `2s`, Lab `3m`, arène parallèle, webhook Helius |
-| `src/lib/tradingEngine.ts` | Risk Guard, hiérarchie du capital (réserve `50 %`), `maxPositionPct`, SL dynamique, paliers TP1/TP2/Profit Lock `20x`, métriques portefeuille |
-| `src/lib/arenaEngine.ts` | Orchestration de l'arène, configuration des moteurs/stratégies, prompts IA enrichis, sanitisation anti-injection de prompt (`ticker` / `name`) |
-| `src/lib/jupiterQuote.ts` | Cotation aller-retour `SOL -> Token -> SOL` via Jupiter API, détection honeypot & calcul du `priceImpactPct` réel |
-| `src/lib/onChainPoolPrice.ts` | Dérivation PDA Ed25519 pure JS/Node et décodage binaire `206B` des réserves Bonding Curve Pump.fun via RPC |
-| `src/lib/fastCopyTrade.ts` | Filtre sub-seconde (`Latency <= 12s`, `Anti-Chase <= +25%`, quality gate) et logique `Mirror KOL Sell` |
-| `src/lib/walletQuality.ts` | Calcul du winrate glissant sur les `20` derniers trades par adresse exacte (sans confusion d'alias homonymes) |
-| `src/lib/liveSolanaFeed.ts` | PumpPortal WebSocket (`NewToken`, `Migration`, `AccountTrade`, `TokenTrade`), GeckoTerminal, DexScreener, RugCheck, X-Ray RPC |
-| `src/lib/selfLearningEngine.ts` | Capture de trajectoires `kolArrivals`, simulateur 4 slots, split 60/40 OOS, challengers (`asymmetric_runner`), rapports Markdown |
-| `src/lib/slippageCalibration.ts` | Audit post-exécution à `+10 s` comparant slippage simulé et prix observé (`data/slippage_calibration.json`) |
-| `src/lib/llmJudge.ts` | Client unifié FreeLLMAPI / Ollama / Gemini / OpenRouter / xAI + backoff progressif automatique |
-| `src/lib/apiAuth.ts` | Middleware d'authentification `x-api-key` (`DASHBOARD_API_KEY`) et validation secret webhook (`HELIUS_WEBHOOK_SECRET`) |
-| `src/lib/ledgerPersistence.ts` | Chargement & écriture atomique de `data/paper_ledger.json` (positions, trades, equity, replay samples, arène) |
+| `server.ts` | Point d'entrée Express port `3000`, Vite dev / `dist/` prod, boucle scan `24s`, surveillance `2s`, Lab `3m`, webhook Helius |
+| `src/server/setupRoutes.ts` & `setupHelpers.ts` | Assistant d'installation `.env`, génération CSPRNG de clés, probes de connectivité & garde SSRF |
+| `src/lib/engines/tradingEngine.ts` | Risk Guard, hiérarchie du capital (réserve `50 %`), `maxPositionPct`, SL dynamique, paliers TP1/TP2/Profit Lock `20x` |
+| `src/lib/engines/arenaEngine.ts` | Orchestration de l'arène `4×4` (16 bots), prompts IA enrichis & sanitisation anti-injection |
+| `src/lib/engines/selfLearningEngine.ts` | Capture `kolArrivals`, simulateur 4 slots, split 60/40 OOS, challengers (`asymmetric_runner`) |
+| `src/lib/engines/fastCopyTrade.ts` | Filtre sub-seconde (`Latency <= 12s`, `Anti-Chase <= +25%`, quality gate) et `Mirror KOL Sell` |
+| `src/lib/feeds/liveSolanaFeed.ts` | PumpPortal WS (`NewToken`, `Migration`, `AccountTrade`, `TokenTrade`), GeckoTerminal, DexScreener, RugCheck |
+| `src/lib/feeds/jupiterQuote.ts` | Cotation aller-retour `SOL -> Token -> SOL` via Jupiter API, détection honeypot & impact réel |
+| `src/lib/feeds/onChainPoolPrice.ts` | Dérivation PDA Ed25519 pure TypeScript, décodage `206B` Bonding Curve & audit RPC pre-RugCheck |
+| `src/lib/telemetry/walletQuality.ts` | Winrate glissant sur les `20` derniers trades par adresse exacte (`wallet_quality_stats.json`) |
+| `src/lib/telemetry/slippageCalibration.ts` | Audit post-exécution à `+10 s` comparant slippage simulé et prix observé |
+| `src/lib/telemetry/ledgerPersistence.ts` | Chargement & écriture atomique de `data/paper_ledger.json` |
+| `src/lib/ai/llmJudge.ts` | Client unifié FreeLLMAPI / Ollama / Gemini / OpenRouter / xAI + backoff progressif automatique |
+| `src/lib/security/apiAuth.ts` | Middleware `x-api-key` (`DASHBOARD_API_KEY`) et secret webhook (`HELIUS_WEBHOOK_SECRET`) |
 
 ### Frontend (`src/App.tsx` & `src/components/`)
 
-- `ArenaView.tsx` — Classement live de l'arène, courbe d'équité comparative, exports `.md` / `.json` & reset des portefeuilles (`2.00 SOL` chacun)
-- `AgentSquadView.tsx` — Visualisation **Agent Orbit** (5 agents de décision connectés au cœur) & courbe de réserve `50 %`
-- `TrenchesView.tsx` — Scanner `New / Soon / Migrated`, détail audit holders/sybil, graphique `LiveCandleChart.tsx` & achat manuel paper
+- `SetupModal.tsx` — Fenêtre de configuration `.env` intégrée au terminal (cliquable via **Clés API (.env)** ou `/?setup=1`)
+- `ArenaView.tsx` — Classement live de l'arène `4×4`, courbe d'équité comparative, exports `.md` / `.json` & reset
+- `AgentSquadView.tsx` — Visualisation **Agent Orbit** (5 agents) & courbe de réserve `50 %`
+- `TrenchesView.tsx` — Scanner `New / Soon / Migrated`, détail audit holders/sybil, graphique `LiveCandleChart.tsx`
 - `PositionsView.tsx` — Positions ouvertes en temps réel (ticks `2s`), PnL net, paliers & ventes partielles/totales
 - `CopytradeSolscanView.tsx` — X-Ray on-chain des wallets Solana, gestion Tier 1, import JSON/CSV/TXT
 - `J7NarrativeView.tsx` — Watchlist X ↔ Solana & juge narratif IA
-- `LearningLabView.tsx` — Métriques Walk-Forward 60/40 OOS, comparaison challengers, diagnostic par bracket MC & `Auto-Evolve`
+- `LearningLabView.tsx` — Métriques Walk-Forward 60/40 OOS, comparaison challengers & `Auto-Evolve`
 - `AgentsConfigView.tsx` — Configuration Risk Guard, filtres Terminal, statut serveurs LLM & reset session
 - `WalletTapeSidebar.tsx` — Flux temps réel des `1 897+` wallets suivis avec bouton `Paper Buy` direct
 
@@ -235,19 +241,43 @@ Le moteur `src/lib/selfLearningEngine.ts` rejoue les tokens réellement observé
 
 ## Installation, Configuration (`.env`) & Déploiement
 
-### Prérequis
-- **Node.js 22+** et **npm**
+### Option 1 — Application Desktop Windows (`.exe` natif)
+Téléchargez **`TrenchDesk-Setup-*-x64.exe`** (installateur Windows avec raccourcis Bureau/Démarrer) ou **`TrenchDesk-Portable-*-x64.exe`** (sans installation) depuis l'onglet [**GitHub Releases**](../../releases).
 
-### 1. Installation
+L'application embarque l'interface complète de TrenchDesk dans un client Windows natif (aucun Node.js séparé à installer) :
+- **Écran de démarrage, icône native & barre système (System Tray)** : possibilité de minimiser l'application en arrière-plan pour laisser tourner vos sessions 10h/24h sans encombrer la barre des tâches.
+- **Stockage Windows natif (`%APPDATA%\TrenchDesk`)** : vos clés `.env` et votre ledger (`data/paper_ledger.json`) restent conservés même en cas de mise à jour.
+- **Configuration des clés sans quitter TrenchDesk** : cliquez sur **Clés API (.env)** dans l'en-tête du terminal (ou via l'icône Tray) pour renseigner et tester vos clés Helius, PumpPortal, FreeLLMAPI ou Gemini.
+
+*(Pour compiler l'installateur `.exe` localement depuis les sources Windows, lancez `installers\windows\Install-TrenchDesk.bat`.)*
+
+### Option 2 — Installation Linux / macOS / VPS Ubuntu
 
 ```bash
 git clone https://github.com/mlelanno/sol-bot.git
 cd sol-bot
-npm install
-cp .env.example .env
+chmod +x install.sh && ./install.sh
+
+# Assistant terminal interactif (SSH / headless) :
+npm run setup
+
+# Ou démarrez et ouvrez l'assistant graphique dans le navigateur :
+npm start
+# Puis visitez http://127.0.0.1:3000/?setup=1
 ```
 
-### 2. Variables d'environnement (`.env`)
+### Option 3 — Docker & GitHub Packages (`ghcr.io`)
+
+```bash
+cp .env.example .env
+# Renseignez vos clés dans .env (ou via npm run setup)
+docker compose up -d --build
+```
+
+> [!TIP]
+> Pour publier automatiquement une nouvelle **GitHub Release** (compilant `TrenchDesk-Setup-<version>-x64.exe` et `TrenchDesk-Portable-<version>-x64.exe` sur Windows) et pousser l'image Docker vers **GitHub Packages**, créez un tag `v*` : `git tag v2.1.0 && git push origin v2.1.0` (workflow [`.github/workflows/release.yml`](.github/workflows/release.yml)).
+
+### Variables d'environnement (`.env`)
 
 <details>
 <summary>Voir toutes les variables supportées par <code>.env.example</code> et leur rôle</summary>
@@ -263,7 +293,7 @@ cp .env.example .env
 | `FREELLMAPI_URL` | Optionnelle | URL OpenAI-compatible pour l'arène IA (`http://127.0.0.1:3001/v1`) |
 | `FREELLMAPI_API_KEY` | Optionnelle | Clé d'accès FreeLLMAPI |
 | `FREELLMAPI_MODEL` | Optionnelle (`auto`) | Modèle sélectionné sur FreeLLMAPI |
-| `OLLAMA_URL` / `OLLAMA_MODEL` | Optionnelle | Inférence locale de secours (`http://localhost:11434/api/generate`) |
+| `OLLAMA_URL` / `OLLAMA_MODEL` | Optionnelle | Inférence locale de secours (`http://127.0.0.1:11434/api/generate`) |
 | `GEMINI_API_KEY` | Optionnelle | Juge narratif / fallback cloud Gemini |
 | `XAI_API_KEY` / `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | Optionnelle | Fournisseurs IA alternatifs |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHANNEL_ID` / `TG_*` | Optionnelle | Alertes ou ingestion canaux Telegram |
@@ -271,19 +301,8 @@ cp .env.example .env
 
 </details>
 
-### 3. Lancement Développement & Production
-
-```bash
-# Développement (Express + Vite sur http://localhost:3000)
-npm run dev
-
-# Build production & démarrage
-npm run build
-npm start
-```
-
 > [!TIP]
-> Pour un test long de 24h sur serveur Ubuntu (PM2), lancez `npm run build` puis `pm2 start npm --name trenchdesk -- start` afin d'exécuter `server.ts` sur le port `3000` avec persistance automatique dans `data/paper_ledger.json`.
+> Pour un run continu 24/7 sur serveur Ubuntu via PM2 : `npm run build && pm2 start ecosystem.config.cjs`.
 
 ---
 
@@ -327,18 +346,20 @@ Toutes les routes `/api/*` sont protégées par `DASHBOARD_API_KEY` (si définie
 
 ---
 
-## Sécurité, Tests (`93/93`) & Limites Actuelles
+## Sécurité, Tests (`106/106`) & Limites Actuelles
 
 ### Tests & Qualité
 ```bash
-npm test        # 93/93 tests unitaires (node:test via tsx)
-npm run lint    # Vérification TypeScript stricte (tsc --noEmit)
-npm run build   # Build Vite client + vérification TypeScript serveur
+npm test          # 106 tests unitaires (node:test via tsx, dossier tests/)
+npm run lint      # Vérification TypeScript stricte (tsc --noEmit)
+npm run build     # Build Vite client + vérification TypeScript serveur
+npm run analyze:pack  # Génère analysis-bundle.md pour analyse IA rapide
 ```
 
 ### Mesures de sécurité en place
-- **Authentification API & Webhook (`src/lib/apiAuth.ts`)** : vérification en temps constant (`timingSafeEqual`) pour `DASHBOARD_API_KEY` sur `/api/*` et `HELIUS_WEBHOOK_SECRET` sur `/webhook` (avec avertissement explicite au démarrage si non définis).
-- **Protection Anti-Injection de Prompt (`src/lib/arenaEngine.ts`)** : nettoyage des caractères de contrôle, troncature à 40 caractères et neutralisation des directives (`ignore`, `system:`, `###`) sur `token.ticker` et `token.name` avant envoi aux LLM.
+- **Authentification API & Webhook (`src/lib/security/apiAuth.ts`)** : vérification en temps constant (`timingSafeEqual`) pour `DASHBOARD_API_KEY` sur `/api/*` et `HELIUS_WEBHOOK_SECRET` sur `/webhook`.
+- **Assistant Setup sécurisé (`src/server/setupHelpers.ts`)** : les secrets enregistrés dans `.env` ne sont jamais renvoyés en clair au navigateur, les probes d'URL bloquent les hôtes métadonnées cloud (`169.254.169.254`), et l'écriture `.env` (`chmod 600`) est restreinte à `localhost` ou clé API valide.
+- **Protection Anti-Injection de Prompt (`src/lib/engines/arenaEngine.ts`)** : nettoyage des caractères de contrôle, troncature à 40 caractères et neutralisation des directives (`ignore`, `system:`, `###`) sur `token.ticker` et `token.name`.
 
 ### Limites à connaître avant un run de 24h
 1. **Signaux KOL instantanés** : sans `PUMPPORTAL_API_KEY` ni webhook Helius actif, la détection KOL repose sur le polling et perd l'avantage sub-seconde de `fastCopyTrade.ts`.
