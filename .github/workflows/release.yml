@@ -78,7 +78,7 @@ jobs:
 
       - name: Attach Windows Installers to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             desktop/dist-electron/TrenchDesk-Setup-*.exe
