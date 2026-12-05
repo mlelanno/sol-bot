@@ -962,6 +962,7 @@ export function resolveAiDecisionSizing(params: {
   token: TrenchToken;
   config: TraderConfig;
   metrics: Pick<PortfolioMetrics, 'solBalance' | 'availableSol'> & { lockedSol?: number };
+  solPriceUsd?: number;
 }): {
   canExecute: boolean;
   allocatedSol: number;
@@ -969,7 +970,7 @@ export function resolveAiDecisionSizing(params: {
   convictionTier: ConvictionTier;
   reason?: string;
 } {
-  const { decision, token, config, metrics } = params;
+  const { decision, token, config, metrics, solPriceUsd } = params;
   const maxPct = Math.min(25, Math.max(2, config.maxPositionPct || 10));
   const clampedPct = Math.min(maxPct, Math.max(2, decision.allocationPct));
   const targetSol = Number((metrics.solBalance * (clampedPct / 100)).toFixed(4));
@@ -977,6 +978,7 @@ export function resolveAiDecisionSizing(params: {
     solAmount: targetSol,
     liquidityUsd: token.liquidityUsd,
     side: 'BUY',
+    solPriceUsd,
   });
   const hierarchy = computeCapitalHierarchy(
     {

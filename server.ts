@@ -1006,9 +1006,8 @@ async function triggerFastCopyBuyForMint(ev: {
       if (!BOT_COMPETITORS[id].usesAi) {
         await evaluateBaselineBotCycle(bot, fresh);
       } else {
-        const engineId = resolveBotEngineId(id);
         const hasCachedEngineVerdict = Boolean(
-          getCachedEngineMintDecision(engineId, fresh.mint)
+          getCachedEngineMintDecision(bot.botId, fresh.mint)
         );
         if (
           hasCachedEngineVerdict ||
@@ -1207,7 +1206,7 @@ function buildArenaBotSummary(bot: ArenaBotRuntime): ArenaBotSummary {
     recentLessons: bot.postMortemLessons.slice(0, 12),
     metrics,
     positions: positionsArr,
-    trades: [...bot.tradeHistory].reverse().slice(0, 60),
+    trades: [...bot.tradeHistory].reverse().slice(0, 250),
     rejectedCount: bot.rejectedTokens.length,
   };
 }
@@ -1231,10 +1230,10 @@ const postMortemEngineMintCache = new Map<
 >();
 
 function getCachedEngineMintDecision(
-  engineId: string,
+  slotOrEngineId: string,
   mint: string
 ): { decision: AiTradeDecision; modelUsed: string } | null {
-  const key = `${engineId}:${mint}`;
+  const key = `${slotOrEngineId}:${mint}`;
   const entry = engineMintDecisionCache.get(key);
   if (!entry) return null;
   if (Date.now() - entry.at > SHARED_ENGINE_DECISION_TTL_MS) {
@@ -1245,14 +1244,14 @@ function getCachedEngineMintDecision(
 }
 
 function setCachedEngineMintDecision(
-  engineId: string,
+  slotOrEngineId: string,
   mint: string,
   decision: AiTradeDecision,
   modelUsed: string
 ): void {
-  const key = `${engineId}:${mint}`;
+  const key = `${slotOrEngineId}:${mint}`;
   engineMintDecisionCache.set(key, { at: Date.now(), decision, modelUsed });
-  if (engineMintDecisionCache.size > 120) {
+  if (engineMintDecisionCache.size > 240) {
     const oldest = engineMintDecisionCache.keys().next().value;
     if (oldest) engineMintDecisionCache.delete(oldest);
   }
@@ -2035,7 +2034,8 @@ async function evaluateBaselineBotCycle(
     bot.config,
     metrics,
     bot.activePositions.has(effectiveCandidate.mint),
-    undefined
+    undefined,
+    getEffectiveSolPriceUsd()
   );
 
   let liveGuardVeto: string | null = null;
@@ -2053,7 +2053,8 @@ async function evaluateBaselineBotCycle(
         bot.config,
         metrics,
         bot.activePositions.has(effectiveCandidate.mint),
-        undefined
+        undefined,
+        getEffectiveSolPriceUsd()
       );
       if (!verdict.approved) {
         liveGuardVeto =
@@ -2385,8 +2386,7 @@ async function evaluateAiBotCycle(
     return cycle;
   }
 
-  const engineId = resolveBotEngineId(bot.botId);
-  const cachedEngineDecision = getCachedEngineMintDecision(engineId, liveCandidate.mint);
+  const cachedEngineDecision = getCachedEngineMintDecision(bot.botId, liveCandidate.mint);
 
   let providerLabel: string;
   let parsed: ReturnType<typeof parseAiArenaDecision>;
@@ -2444,7 +2444,7 @@ async function evaluateAiBotCycle(
     providerLabel = `FreeLLMAPI (${chatRes.modelUsed})`;
     parsed = parseAiArenaDecision(chatRes.content, bot.config);
     if (parsed) {
-      setCachedEngineMintDecision(engineId, liveCandidate.mint, parsed, chatRes.modelUsed);
+      setCachedEngineMintDecision(bot.botId, liveCandidate.mint, parsed, chatRes.modelUsed);
     }
   }
 
@@ -2587,6 +2587,7 @@ async function evaluateAiBotCycle(
             availableSol: metrics.availableSol,
             lockedSol: metrics.lockedSol,
           },
+          solPriceUsd: getEffectiveSolPriceUsd(),
         });
     if (!sizing.canExecute) {
       const vetoReason = sizing.reason || 'Sizing IA refusé par Reserve Floor';
@@ -3684,8 +3685,12 @@ app.post('/api/ledger/reset', (req: Request, res: Response) => {
   serverStartedAt = Date.now();
   narrativeAudits.length = 0;
   evolutionLog.length = 0;
+  engineMintDecisionCache.clear();
+  postMortemEngineMintCache.clear();
+  aiRoundRobinCursor = 0;
   if (resetConfig) {
     autoEvolveEnabled = false;
+    squadAutopilot = true;
   }
 
   for (const id of BOT_COMPETITOR_IDS) {

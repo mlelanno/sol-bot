@@ -985,7 +985,8 @@ export function evaluateRiskGuard(
     lockedSol?: number;
   },
   alreadyOpen: boolean,
-  effectiveNarrativeScore?: number
+  effectiveNarrativeScore?: number,
+  solPriceUsd?: number
 ): RiskDecision {
   const reasons: string[] = [];
 
@@ -1122,6 +1123,7 @@ export function evaluateRiskGuard(
     solAmount: targetSol,
     liquidityUsd: token.liquidityUsd,
     side: 'BUY',
+    solPriceUsd,
   });
   const maxAllowedDragPct = strictTerminal && isBondingCurveStage ? 18 : 14;
 
@@ -1612,7 +1614,8 @@ export function evaluateFiveAgentSquad(
     lockedSol?: number;
   },
   alreadyOpen: boolean,
-  narrativeOverride?: { provider: string; strength: number; shill: boolean; summary: string }
+  narrativeOverride?: { provider: string; strength: number; shill: boolean; summary: string },
+  solPriceUsd?: number
 ): {
   approved: boolean;
   allocatedSol: number;
@@ -1682,7 +1685,7 @@ export function evaluateFiveAgentSquad(
   const isShill = narrativeOverride?.shill ?? false;
   const narrativePass = !isShill && effectiveNarrativeScore >= 18;
 
-  const risk = evaluateRiskGuard(token, config, metrics, alreadyOpen, effectiveNarrativeScore);
+  const risk = evaluateRiskGuard(token, config, metrics, alreadyOpen, effectiveNarrativeScore, solPriceUsd);
   const riskPass = risk.approved;
   const allApproved = scoutPass && chainPass && narrativePass && riskPass;
 
