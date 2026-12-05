@@ -644,6 +644,7 @@ let pumpPortalConnected = false;
 let lastMarketSyncMs = 0;
 let inFlightMarketSync: Promise<void> | null = null;
 let inFlightPriceSync: Promise<string[]> | null = null;
+let pendingFastPriceSync = false;
 
 const heliusConfigured = Boolean(process.env.HELIUS_API_KEY || process.env.HELIUS_RPC_URL);
 
@@ -1418,8 +1419,11 @@ async function recordPostMortemLesson(
   persistPaperLedger();
 }
 
-async function syncLivePositionPrices(): Promise<string[]> {
-  if (inFlightPriceSync) return inFlightPriceSync;
+async function syncLivePositionPrices(urgent = false): Promise<string[]> {
+  if (inFlightPriceSync) {
+    if (urgent) pendingFastPriceSync = true;
+    return inFlightPriceSync;
+  }
   inFlightPriceSync = (async () => {
     const allMintsSet = new Set<string>();
     const preferredPools = new Map<string, string>();
@@ -1484,10 +1488,10 @@ async function syncLivePositionPrices(): Promise<string[]> {
       }
     }
 
-    // 3. DexScreener REST fallback for graduated PumpSwap/Raydium/Meteora pools (throttled >= 4s when any exist)
+    // 3. DexScreener REST fallback for graduated PumpSwap/Raydium/Meteora pools (throttled >= 2s when any exist)
     const shouldPollDex =
       needDexMints.length > 0 &&
-      (nowMs - lastDexExitPollMs >= 4_000 || needDexMints.some((m) => !onChainQuotes.has(m)));
+      (nowMs - lastDexExitPollMs >= 2_000 || needDexMints.some((m) => !onChainQuotes.has(m)));
     if (shouldPollDex) {
       lastDexExitPollMs = nowMs;
       const dexPrices = await fetchLiveTokenPrices(needDexMints, preferredPools);
@@ -1763,6 +1767,10 @@ async function syncLivePositionPrices(): Promise<string[]> {
     return await inFlightPriceSync;
   } finally {
     inFlightPriceSync = null;
+    if (pendingFastPriceSync) {
+      pendingFastPriceSync = false;
+      void syncLivePositionPrices(false).catch((err) => console.error('[FastPriceSyncRetry]', err));
+    }
   }
 }
 
@@ -4335,19 +4343,25 @@ async function startServer() {
           const oldest = pumpPortalLiveQuotes.keys().next().value;
           if (oldest) pumpPortalLiveQuotes.delete(oldest);
         }
-        // Trigger sub-second exit evaluation when an open position sees a sharp WS swing
+        // Trigger sub-second exit evaluation when an open position sees a sharp WS swing or crosses SL/TP/Breakeven
         let shouldTriggerFastExit = false;
         for (const id of BOT_COMPETITOR_IDS) {
-          const pos = arenaBots[id].activePositions.get(ev.mint);
+          const bot = arenaBots[id];
+          const pos = bot.activePositions.get(ev.mint);
           if (!pos || pos.currentPriceUsd <= 0 || ev.priceUsd <= 0) continue;
           const pctMoveFromLast = ((ev.priceUsd - pos.currentPriceUsd) / pos.currentPriceUsd) * 100;
-          if (pctMoveFromLast <= -8 || pctMoveFromLast >= 15) {
+          const impliedMult = pos.entryPriceUsd > 0 ? ev.priceUsd / pos.entryPriceUsd : 1;
+          const impliedPnlPct = (impliedMult - 1) * 100;
+          const crossesSl = impliedPnlPct <= pos.botStopLossPct + 1.5;
+          const crossesTp1 = !pos.tp1Hit && impliedMult >= (bot.config.tp1Multiple ?? 2) * 0.96;
+          const crossesBreakeven = pos.tp1Hit && impliedMult <= 1.13;
+          if (pctMoveFromLast <= -4 || pctMoveFromLast >= 8 || crossesSl || crossesTp1 || crossesBreakeven) {
             shouldTriggerFastExit = true;
             break;
           }
         }
         if (shouldTriggerFastExit) {
-          void syncLivePositionPrices().catch(() => undefined);
+          void syncLivePositionPrices(true).catch(() => undefined);
         }
       },
       getSolPriceUsd: getEffectiveSolPriceUsd,

@@ -4,6 +4,7 @@ import {
   decodePumpBondingCurveAccount,
   derivePumpBondingCurvePda,
   fetchOnChainBondingCurvePrices,
+  fetchOnChainPumpMintSafetyAudit,
   PUMP_BONDING_CURVE_DISC_HEX,
   PUMP_PROGRAM_ID,
 } from './onChainPoolPrice';
@@ -67,4 +68,76 @@ test('derivePumpBondingCurvePda dérive exactement la PDA on-chain connue et dé
   assert.ok(q);
   assert.equal(q.marketCapUsd, 10_000);
   assert.equal(q.complete, false);
+});
+
+test('fetchOnChainPumpMintSafetyAudit exclut la PDA bonding curve, vérifie autorités null et détecte concentration > 8%', async () => {
+  const mint = 'bxWxzuCxD5D1uzVp7wZ5PSp2JQriqrauD6FGfiDpump';
+  const bondingCurvePda = derivePumpBondingCurvePda(mint);
+
+  let callIdx = 0;
+  const audit = await fetchOnChainPumpMintSafetyAudit(
+    mint,
+    'https://rpc.example.invalid',
+    async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: 1,
+              result: {
+                value: {
+                  data: {
+                    parsed: {
+                      info: {
+                        mintAuthority: null,
+                        freezeAuthority: null,
+                        supply: '1000000000000000', // 1B * 1e6
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            {
+              id: 2,
+              result: {
+                value: [
+                  { address: 'CurveTokenAcct', amount: '750000000000000' }, // 75% in curve -> excluded
+                  { address: 'Holder1Acct', amount: '95000000000000' },    // 9.5% (>8% danger)
+                  { address: 'Holder2Acct', amount: '30000000000000' },    // 3.0%
+                  { address: 'Holder3Acct', amount: '25000000000000' },    // 2.5%
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          result: {
+            value: [
+              { data: { parsed: { info: { owner: bondingCurvePda } } } },
+              { data: { parsed: { info: { owner: 'WhaleOwner111' } } } },
+              { data: { parsed: { info: { owner: 'TraderOwner222' } } } },
+              { data: { parsed: { info: { owner: 'TraderOwner333' } } } },
+            ],
+          },
+        }),
+      };
+    }
+  );
+
+  assert.ok(audit);
+  assert.equal(audit.mintAuthorityActive, false);
+  assert.equal(audit.freezeAuthorityActive, false);
+  assert.equal(audit.top10HoldersPct, 15.0);
+  assert.equal(audit.maxSingleHolderPct, 9.5);
+  assert.equal(audit.lpLockedPct, 100);
+  assert.equal(audit.topHolderOwners.length, 3);
+  assert.ok(audit.dangerRisks.some((r) => /Single holder > 8%/i.test(r)));
 });

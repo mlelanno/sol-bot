@@ -1121,6 +1121,31 @@ test('updateReplaySamples promotes unaudited samples on RugCheck arrival and rep
   assert.ok(sim.netPnlSol > 0);
 });
 
+test('computeMainnetReadiness counts distinct closed mints rather than TP1+TP2 splits on identical tokens', () => {
+  const repeatedTrades: TradeRecord[] = Array.from({ length: 30 }, (_, idx) => ({
+    id: `split-${idx}`,
+    timestamp: '2026-12-01T10:00:00Z',
+    action: 'SELL',
+    mint: `Mint_${idx % 10}`, // 30 sells across only 10 distinct markets
+    ticker: `TK${idx % 10}`,
+    priceUsd: 0.00004,
+    mcUsd: 40_000,
+    amountSol: 0.1,
+    pnlSol: 0.05,
+    pnlPct: 50,
+    feesSol: 0.002,
+    reason: idx % 2 === 0 ? 'TP1_PARTIAL' : 'TP2_RUNNER',
+    kols: [],
+  }));
+  const readiness = computeMainnetReadiness(repeatedTrades, null, 0.02);
+  assert.equal(readiness.isViableForMainnet, false);
+  assert.match(readiness.readinessVerdict, /10\/30 marchés paper/);
+  const sampleCrit = readiness.readinessCriteria.find((c) => c.id === 'sample_size');
+  assert.ok(sampleCrit);
+  assert.equal(sampleCrit.passed, false);
+  assert.match(sampleCrit.actual, /10 \/ 30 marchés \(30 sorties\)/);
+});
+
 
 
 

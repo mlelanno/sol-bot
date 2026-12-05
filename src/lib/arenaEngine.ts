@@ -1350,11 +1350,29 @@ export function buildArenaComparativeMarkdown(input: {
     matrixSectionLines.push(`| **Moy. Stratégie** | ${stratAvgs.join(' | ')} | — |`, '');
   }
 
+  const getBotDistinctMints = (b: ArenaBotSummary) => {
+    const sellMints = new Set(
+      b.trades.filter((t) => t.action === 'SELL').map((t) => t.mint).filter(Boolean)
+    );
+    return sellMints.size > 0 ? sellMints.size : b.closedTradesCount;
+  };
+  const globalDistinctArenaMints = new Set(
+    input.bots.flatMap((b) =>
+      b.trades.filter((t) => t.action === 'SELL').map((t) => t.mint).filter(Boolean)
+    )
+  ).size;
+  const totalArenaClosedSells = input.bots.reduce((s, b) => s + b.closedTradesCount, 0);
+
   const lines: string[] = [
     title,
     '',
     `> **Session** : Début ${new Date(input.sessionStartedAt).toISOString()} · Export ${generatedAt} · **Durée** : ${hrs}h ${String(mins).padStart(2, '0')}m`,
     `> **LLM Concurrents** : FreeLLMAPI (\`${input.freeLlmModel}\`, état \`${input.freeLlmState}\`) · **Règle d'équité** : pause automatique des achats IA en cas d'indisponibilité API, portefeuilles isolés de **2.0000 SOL** chacun.`,
+    ...(globalDistinctArenaMints > 0
+      ? [
+          `> **Échantillon réel (événements indépendants)** : **${globalDistinctArenaMints} token(s) distinct(s)** clôturé(s) sur ${totalArenaClosedSells} sorties cumulées across la grille.`,
+        ]
+      : []),
     '',
     ...matrixSectionLines,
     isMatrixMode
@@ -1420,8 +1438,8 @@ export function buildArenaComparativeMarkdown(input: {
   }
 
   const MIN_SIGNIFICANT_TRADES = 30;
-  const maxClosedTrades = ranked.reduce((max, b) => Math.max(max, b.closedTradesCount), 0);
-  const hasSignificantWinner = Boolean(bestBot && bestBot.closedTradesCount >= MIN_SIGNIFICANT_TRADES);
+  const maxClosedTrades = ranked.reduce((max, b) => Math.max(max, getBotDistinctMints(b)), 0);
+  const hasSignificantWinner = Boolean(bestBot && getBotDistinctMints(bestBot) >= MIN_SIGNIFICANT_TRADES);
 
   lines.push(
     isMatrixMode
@@ -1430,13 +1448,13 @@ export function buildArenaComparativeMarkdown(input: {
     !bestBot
       ? '- Aucun concurrent évalué.'
       : hasSignificantWinner
-        ? `- **Vainqueur** : **${bestBot.meta.name}** avec **${bestBot.effectiveEquitySol.toFixed(4)} SOL** d'équité effective (PF ${bestBot.profitFactor >= 99 ? '∞' : bestBot.profitFactor.toFixed(2)} · Winrate ${bestBot.winratePct.toFixed(1)}% · Max DD -${bestBot.maxDrawdownPct.toFixed(1)}% · ${bestBot.closedTradesCount} trades fermés).`
-        : `- **Verdict différé** : **écart non significatif (échantillon < ${MIN_SIGNIFICANT_TRADES} trades)** — maximum observé : ${maxClosedTrades} trade(s) fermé(s) (meneur provisoire : **${bestBot.meta.name}** à **${bestBot.effectiveEquitySol.toFixed(4)} SOL**, ${bestBot.closedTradesCount} trade(s) fermé(s)).`,
+        ? `- **Vainqueur** : **${bestBot.meta.name}** avec **${bestBot.effectiveEquitySol.toFixed(4)} SOL** d'équité effective (PF ${bestBot.profitFactor >= 99 ? '∞' : bestBot.profitFactor.toFixed(2)} · Winrate ${bestBot.winratePct.toFixed(1)}% · Max DD -${bestBot.maxDrawdownPct.toFixed(1)}% · ${getBotDistinctMints(bestBot)} marchés distincts / ${bestBot.closedTradesCount} sorties).`
+        : `- **Verdict différé** : **écart non significatif (échantillon < ${MIN_SIGNIFICANT_TRADES} trades)** — maximum observé : ${maxClosedTrades} marché(s) distinct(s) (meneur provisoire : **${bestBot.meta.name}** à **${bestBot.effectiveEquitySol.toFixed(4)} SOL**, ${bestBot.closedTradesCount} trade(s) fermé(s)).`,
     !bestBot
       ? ''
       : hasSignificantWinner
-        ? `- Échantillon exploitable (>= ${MIN_SIGNIFICANT_TRADES} trades fermés) pour arbitrage entre règles fixes et FreeLLMAPI.`
-        : `- **Prudence statistique** : aucune surperformance durable ne peut être conclue tant que le seuil de ${MIN_SIGNIFICANT_TRADES} trades fermés n'est pas atteint.`,
+        ? `- Échantillon exploitable (>= ${MIN_SIGNIFICANT_TRADES} marchés distincts fermés) pour arbitrage entre règles fixes et FreeLLMAPI.`
+        : `- **Prudence statistique** : aucune surperformance durable ne peut être conclue tant que le seuil de ${MIN_SIGNIFICANT_TRADES} marchés distincts fermés n'est pas atteint.`,
     ''
   );
 

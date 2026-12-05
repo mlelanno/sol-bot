@@ -840,6 +840,76 @@ test('Anti-chasing 5m gate blocks overextended tops for AI bots and resolveAiDec
   assert.match(prompt[0].content, /Δ5m > \+45%/);
 });
 
+test('buildArenaComparativeMarkdown gates winner verdict on distinct closed mints rather than duplicate multi-bot sells', () => {
+  const mkRepeatedTrades = (botId: string) =>
+    Array.from({ length: 32 }, (_, idx) => ({
+      id: `${botId}-s-${idx}`,
+      timestamp: '2026-12-05T00:00:00.000Z',
+      action: 'SELL' as const,
+      mint: `SharedMint_${idx % 5}`, // Only 5 distinct market events
+      ticker: `SHR${idx % 5}`,
+      priceUsd: 0.00002,
+      mcUsd: 20_000,
+      amountSol: 0.1,
+      pnlSol: -0.01,
+      pnlPct: -10,
+      feesSol: 0.002,
+      reason: 'SL',
+      kols: [],
+    }));
+
+  const summaryBase = {
+    botId: 'baseline__s1_migrated' as const,
+    meta: BOT_COMPETITORS.baseline__s1_migrated,
+    status: 'ACTIVE' as const,
+    solBalance: 1.9,
+    effectiveEquitySol: 1.9,
+    unrealizedPnlSol: 0,
+    totalPnlSol: -0.1,
+    totalPnlPct: -5,
+    dailyDrawdownPct: 5,
+    winratePct: 0,
+    profitFactor: 0,
+    maxDrawdownPct: 5,
+    closedTradesCount: 32,
+    winsCount: 0,
+    lossesCount: 32,
+    totalBuysCount: 32,
+    activePositionsCount: 0,
+    totalFeesPaidSol: 0.06,
+    apiPausedCycles: 0,
+    apiPausedMinutesApprox: 0,
+    postMortemCount: 0,
+    lastDecisionNote: null,
+    equityHistory: [],
+    recentLessons: [],
+    metrics: baseMetrics,
+    positions: [],
+    trades: mkRepeatedTrades('b1'),
+    rejectedCount: 0,
+  };
+
+  const md = buildArenaComparativeMarkdown({
+    sessionStartedAt: Date.parse('2026-12-05T00:00:00.000Z'),
+    generatedAt: '2026-12-05T10:00:00.000Z',
+    bots: [
+      summaryBase,
+      {
+        ...summaryBase,
+        botId: 'ai_postmortem__s1_migrated',
+        meta: BOT_COMPETITORS.ai_postmortem__s1_migrated,
+        trades: mkRepeatedTrades('b2'),
+      },
+    ],
+    freeLlmModel: 'auto',
+    freeLlmState: 'online',
+  });
+
+  assert.match(md, /5 token\(s\) distinct\(s\).*64 sorties cumulées/);
+  assert.match(md, /Verdict différé.*maximum observé : 5 marché\(s\) distinct\(s\)/);
+  assert.doesNotMatch(md, /\*\*Vainqueur\*\*/);
+});
+
 
 
 

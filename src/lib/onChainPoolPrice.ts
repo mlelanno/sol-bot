@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import { getEffectiveSolPriceUsd } from './liveSolanaFeed';
 
 export const PUMP_PROGRAM_ID = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P';
 export const PUMP_BONDING_CURVE_DISC_HEX = '17b7f83760d8ac60';
@@ -171,7 +170,7 @@ export function decodePumpBondingCurveAccount(
     };
   }
 
-  const safeSolUsd = solPriceUsd > 0 ? solPriceUsd : getEffectiveSolPriceUsd();
+  const safeSolUsd = solPriceUsd > 0 ? solPriceUsd : 140;
   const vSol = Number(virtualSolReserves) / 1e9;
   const vTok = Number(virtualTokenReserves) / 1e6;
   const rSol = Number(realSolReserves) / 1e9;
@@ -289,3 +288,224 @@ export async function fetchOnChainBondingCurvePrices(
 
   return out;
 }
+
+export interface OnChainMintSafetyAudit {
+  mintAuthorityActive: boolean;
+  freezeAuthorityActive: boolean;
+  top10HoldersPct: number;
+  maxSingleHolderPct: number;
+  bundledWallets: number;
+  topHolderOwners: string[];
+  lpLockedPct: number;
+  lpUnlocked: boolean;
+  risks: string[];
+  dangerRisks: string[];
+  fetchedAt: number;
+}
+
+const onChainSafetyCache = new Map<string, { fetchedAt: number; audit: OnChainMintSafetyAudit | null }>();
+
+/**
+ * Audit de sécurité on-chain strict (fail-closed) via Solana RPC pour les tokens Pump.fun
+ * ultra-récents (< 4 min) pas encore indexés par RugCheck :
+ * - Vérifie mintAuthority === null et freezeAuthority === null sur le compte mint
+ * - Exclut la PDA exacte de la bonding curve et calcule Top10 %, plus gros détenteur et clusters égaux
+ */
+export async function fetchOnChainPumpMintSafetyAudit(
+  mint: string,
+  rpcUrl: string,
+  fetchFn?: RpcFetchFn
+): Promise<OnChainMintSafetyAudit | null> {
+  if (!mint || !mint.endsWith('pump') || !rpcUrl) return null;
+
+  const now = Date.now();
+  const cached = onChainSafetyCache.get(mint);
+  if (cached && now - cached.fetchedAt < 45_000) {
+    return cached.audit;
+  }
+
+  let bondingCurvePda: string;
+  try {
+    bondingCurvePda = derivePumpBondingCurvePda(mint);
+  } catch {
+    return null;
+  }
+
+  const runFetch: RpcFetchFn =
+    fetchFn ||
+    ((url, init) => fetch(url, init) as unknown as Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>);
+
+  const saveCache = (audit: OnChainMintSafetyAudit | null) => {
+    onChainSafetyCache.set(mint, { fetchedAt: Date.now(), audit });
+    if (onChainSafetyCache.size > 300) {
+      const oldest = onChainSafetyCache.keys().next().value;
+      if (oldest) onChainSafetyCache.delete(oldest);
+    }
+    return audit;
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2400);
+  try {
+    const batchResp = await runFetch(rpcUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify([
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'getAccountInfo',
+          params: [mint, { encoding: 'jsonParsed' }],
+        },
+        {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'getTokenLargestAccounts',
+          params: [mint],
+        },
+      ]),
+    });
+    if (!batchResp.ok) return null;
+
+    const batchJson = (await batchResp.json()) as Array<{
+      id?: number;
+      result?: {
+        value?:
+          | {
+              data?: {
+                parsed?: {
+                  info?: {
+                    mintAuthority?: string | null;
+                    freezeAuthority?: string | null;
+                    supply?: string;
+                    decimals?: number;
+                  };
+                };
+              };
+            }
+          | Array<{ address?: string; amount?: string; uiAmount?: number | null }>;
+      };
+    }>;
+
+    if (!Array.isArray(batchJson)) return null;
+    const mintEntry = batchJson.find((r) => r.id === 1)?.result?.value as
+      | {
+          data?: {
+            parsed?: {
+              info?: {
+                mintAuthority?: string | null;
+                freezeAuthority?: string | null;
+                supply?: string;
+              };
+            };
+          };
+        }
+      | undefined;
+    const largestEntry = batchJson.find((r) => r.id === 2)?.result?.value as
+      | Array<{ address?: string; amount?: string; uiAmount?: number | null }>
+      | undefined;
+
+    const info = mintEntry?.data?.parsed?.info;
+    if (!info || !Array.isArray(largestEntry) || largestEntry.length === 0) {
+      return saveCache(null);
+    }
+
+    const totalSupplyRaw = Number(info.supply || 0);
+    if (!Number.isFinite(totalSupplyRaw) || totalSupplyRaw <= 0) {
+      return saveCache(null);
+    }
+
+    const mintAuthorityActive = info.mintAuthority !== null && info.mintAuthority !== undefined;
+    const freezeAuthorityActive = info.freezeAuthority !== null && info.freezeAuthority !== undefined;
+
+    const topTokenAccounts = largestEntry
+      .filter((item) => item.address && Number(item.amount || 0) > 0)
+      .slice(0, 12);
+    if (topTokenAccounts.length === 0) return saveCache(null);
+
+    const ownerResp = await runFetch(rpcUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getMultipleAccounts',
+        params: [topTokenAccounts.map((a) => a.address), { encoding: 'jsonParsed' }],
+      }),
+    });
+    if (!ownerResp.ok) return null;
+
+    const ownerJson = (await ownerResp.json()) as {
+      result?: {
+        value?: Array<{
+          data?: { parsed?: { info?: { owner?: string } } };
+        } | null>;
+      };
+    };
+    const ownerAccounts = ownerJson?.result?.value;
+    if (!Array.isArray(ownerAccounts)) return null;
+
+    const nonLpHolders: Array<{ owner: string; pct: number }> = [];
+    for (let i = 0; i < topTokenAccounts.length; i += 1) {
+      const amountRaw = Number(topTokenAccounts[i].amount || 0);
+      const pct = (amountRaw / totalSupplyRaw) * 100;
+      const owner = ownerAccounts[i]?.data?.parsed?.info?.owner || '';
+      if (!owner) continue;
+      if (
+        owner === bondingCurvePda ||
+        owner === PUMP_PROGRAM_ID ||
+        owner === '11111111111111111111111111111111'
+      ) {
+        continue;
+      }
+      nonLpHolders.push({ owner, pct });
+    }
+
+    if (nonLpHolders.length < 3) {
+      return saveCache(null);
+    }
+
+    const top10Slice = nonLpHolders.slice(0, 10);
+    const top10HoldersPct = Number(
+      top10Slice.reduce((sum, h) => sum + h.pct, 0).toFixed(1)
+    );
+    const maxSingleHolderPct = Number(
+      Math.max(...top10Slice.map((h) => h.pct)).toFixed(1)
+    );
+
+    // Heuristic bundle detection: >= 4 wallets holding >= 0.4% within +-1.2% of each other
+    const significant = top10Slice.filter((h) => h.pct >= 0.4);
+    let maxCluster = 0;
+    for (const h of significant) {
+      const clusterSize = significant.filter((o) => Math.abs(o.pct - h.pct) <= 1.2).length;
+      if (clusterSize > maxCluster) maxCluster = clusterSize;
+    }
+    const bundledWallets = maxCluster >= 4 ? maxCluster : 0;
+
+    const dangerRisks: string[] = [];
+    if (mintAuthorityActive) dangerRisks.push('Mint authority active on-chain');
+    if (freezeAuthorityActive) dangerRisks.push('Freeze authority active on-chain');
+    if (maxSingleHolderPct > 8) dangerRisks.push(`Single holder > 8% on-chain (${maxSingleHolderPct}%)`);
+
+    return saveCache({
+      mintAuthorityActive,
+      freezeAuthorityActive,
+      top10HoldersPct,
+      maxSingleHolderPct,
+      bundledWallets,
+      topHolderOwners: top10Slice.map((h) => h.owner).slice(0, 8),
+      lpLockedPct: 100,
+      lpUnlocked: false,
+      risks: ['Audit RPC on-chain (pré-RugCheck)'],
+      dangerRisks,
+      fetchedAt: Date.now(),
+    });
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+

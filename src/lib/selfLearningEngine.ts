@@ -1070,6 +1070,8 @@ export function computeMainnetReadiness(
   readinessCriteria: ReadinessCriterion[];
 } {
   const closedCount = closedSells.length;
+  const distinctClosedMints = new Set(closedSells.map((t) => t.mint).filter(Boolean)).size;
+  const effectiveSampleCount = distinctClosedMints > 0 ? distinctClosedMints : closedCount;
   let wins = 0;
   let grossProfit = 0;
   let grossLoss = 0;
@@ -1113,21 +1115,26 @@ export function computeMainnetReadiness(
 
   const livePf = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 3.0 : 0;
   const liveWinrate = closedCount > 0 ? (wins / closedCount) * 100 : 0;
-  const liveExpectancy = closedCount > 0 ? netPnl / closedCount : 0;
+  const liveExpectancy = effectiveSampleCount > 0 ? netPnl / effectiveSampleCount : 0;
 
-  const pf = closedCount >= 5 ? livePf : baselineReport?.profitFactor ?? 0;
-  const wr = closedCount >= 5 ? liveWinrate : baselineReport?.winratePct ?? 0;
-  const exp = closedCount >= 5 ? liveExpectancy : baselineReport?.expectancySol ?? 0;
-  const dd = closedCount >= 5 ? maxDd : baselineReport?.maxDrawdownPct ?? 0;
+  const pf = effectiveSampleCount >= 5 ? livePf : baselineReport?.profitFactor ?? 0;
+  const wr = effectiveSampleCount >= 5 ? liveWinrate : baselineReport?.winratePct ?? 0;
+  const exp = effectiveSampleCount >= 5 ? liveExpectancy : baselineReport?.expectancySol ?? 0;
+  const dd = effectiveSampleCount >= 5 ? maxDd : baselineReport?.maxDrawdownPct ?? 0;
+
+  const sampleActual =
+    distinctClosedMints > 0 && distinctClosedMints !== closedCount
+      ? `${effectiveSampleCount} / 30 marchés (${closedCount} sorties)`
+      : `${effectiveSampleCount} / 30 trades`;
 
   const criteria: ReadinessCriterion[] = [
     {
       id: 'sample_size',
-      label: 'Échantillon Paper Réaliste',
-      actual: `${closedCount} / 30 trades`,
-      target: '>= 30 fermés',
-      progressPct: Math.min(100, Math.round((closedCount / 30) * 100)),
-      passed: closedCount >= 30,
+      label: 'Échantillon Paper Réaliste (Marchés Distincts)',
+      actual: sampleActual,
+      target: '>= 30 marchés fermés',
+      progressPct: Math.min(100, Math.round((effectiveSampleCount / 30) * 100)),
+      passed: effectiveSampleCount >= 30,
     },
     {
       id: 'profit_factor',
@@ -1135,7 +1142,7 @@ export function computeMainnetReadiness(
       actual: pf.toFixed(2),
       target: '>= 1.35',
       progressPct: Math.min(100, Math.round((pf / 1.35) * 100)),
-      passed: closedCount >= 10 && pf >= 1.35,
+      passed: effectiveSampleCount >= 10 && pf >= 1.35,
     },
     {
       id: 'expectancy',
@@ -1143,15 +1150,15 @@ export function computeMainnetReadiness(
       actual: `${exp >= 0 ? '+' : ''}${exp.toFixed(4)} SOL`,
       target: '> +0.0020 SOL',
       progressPct: exp > 0 ? Math.min(100, Math.round((exp / 0.004) * 100)) : 0,
-      passed: closedCount >= 10 && exp > 0.002,
+      passed: effectiveSampleCount >= 10 && exp > 0.002,
     },
     {
       id: 'drawdown',
       label: 'Drawdown Maximum',
       actual: `-${dd.toFixed(1)}%`,
       target: '<= -25.0%',
-      progressPct: closedCount >= 5 ? (dd <= 25 ? 100 : Math.max(0, Math.round((25 / dd) * 100))) : 0,
-      passed: closedCount >= 10 && dd <= 25,
+      progressPct: effectiveSampleCount >= 5 ? (dd <= 25 ? 100 : Math.max(0, Math.round((25 / dd) * 100))) : 0,
+      passed: effectiveSampleCount >= 10 && dd <= 25,
     },
     {
       id: 'winrate',
@@ -1159,7 +1166,7 @@ export function computeMainnetReadiness(
       actual: `${wr.toFixed(1)}%`,
       target: '>= 38%',
       progressPct: Math.min(100, Math.round((wr / 38) * 100)),
-      passed: closedCount >= 10 && wr >= 38,
+      passed: effectiveSampleCount >= 10 && wr >= 38,
     },
   ];
 
@@ -1171,8 +1178,8 @@ export function computeMainnetReadiness(
 
   const readinessVerdict = isViableForMainnet
     ? 'CRITÈRES PAPER VALIDÉS (données de marché réelles, exécution simulée)'
-    : closedCount < 30
-      ? `NON VIABLE (${closedCount}/30 trades paper · données de marché réelles, exécution simulée)`
+    : effectiveSampleCount < 30
+      ? `NON VIABLE (${effectiveSampleCount}/30 marchés paper · données de marché réelles, exécution simulée)`
       : 'NON VIABLE — Espérance ou Drawdown hors cible (données de marché réelles, exécution simulée)';
 
   return {

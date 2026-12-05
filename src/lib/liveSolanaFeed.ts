@@ -8,6 +8,10 @@ import {
   type WalletTradeEvent,
   type WalletTradeSample,
 } from './tradingEngine';
+import {
+  fetchOnChainPumpMintSafetyAudit,
+  type OnChainMintSafetyAudit,
+} from './onChainPoolPrice';
 
 export const SOL_MINT = 'So11111111111111111111111111111111111111112';
 
@@ -1029,10 +1033,22 @@ export async function fetchSingleLiveToken(
     return Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0);
   })[0];
   if (!bestPair) return null;
+  let effectiveRug = rug;
+  if (!effectiveRug && mint.endsWith('pump')) {
+    const heliusRpc = resolveHeliusRpcUrl();
+    const ageMin = bestPair.pairCreatedAt ? (Date.now() - bestPair.pairCreatedAt) / 60_000 : 99;
+    const dexLow = (bestPair.dexId || '').toLowerCase();
+    if (heliusRpc && ageMin <= 4.0 && dexLow !== 'pumpswap' && dexLow !== 'raydium') {
+      const audit = await fetchOnChainPumpMintSafetyAudit(mint, heliusRpc).catch(() => null);
+      if (audit) {
+        effectiveRug = toRugCheckSummaryFromOnChain(audit);
+      }
+    }
+  }
   const mapped = mapDexAndGeckoToTrenchToken({
     mint,
     pair: bestPair,
-    rug,
+    rug: effectiveRug,
     kolSignals,
     terminalFilters,
   });
@@ -1068,6 +1084,32 @@ function resolveHeliusApiKey(): string | null {
   const rpc = (process.env.HELIUS_RPC_URL || '').trim();
   const match = rpc.match(/[?&]api-key=([^&]+)/i);
   return match?.[1] ? match[1].trim() : null;
+}
+
+function resolveHeliusRpcUrl(): string | null {
+  const direct = (process.env.HELIUS_RPC_URL || '').trim();
+  if (direct) return direct;
+  const key = (process.env.HELIUS_API_KEY || '').trim();
+  return key ? `https://mainnet.helius-rpc.com/?api-key=${key}` : null;
+}
+
+function toRugCheckSummaryFromOnChain(audit: OnChainMintSafetyAudit): RugCheckSummary {
+  return {
+    mintAuthorityActive: audit.mintAuthorityActive,
+    freezeAuthorityActive: audit.freezeAuthorityActive,
+    top10HoldersPct: audit.top10HoldersPct,
+    bundledWallets: audit.bundledWallets,
+    devHoldingPct: 0,
+    snipersHoldingPct: 0,
+    bundlesHoldingPct: 0,
+    rugged: false,
+    lpLockedPct: audit.lpLockedPct,
+    lpUnlocked: audit.lpUnlocked,
+    risks: audit.risks,
+    dangerRisks: audit.dangerRisks,
+    topHolderOwners: audit.topHolderOwners,
+    fetchedAt: audit.fetchedAt,
+  };
 }
 
 export async function checkCommonFunderCluster(
@@ -1419,6 +1461,30 @@ export async function fetchLiveMarketSnapshot(params: {
     if (r) rugOk = true;
     rugByMint.set(m, r);
   });
+
+  // Strict on-chain RPC fallback for ultra-fresh (<4m) Pump.fun launches not yet indexed by RugCheck
+  const heliusRpc = resolveHeliusRpcUrl();
+  if (heliusRpc) {
+    const preRugTargets = rankedForEnrich
+      .filter((x) => {
+        if (rugByMint.get(x.mint)) return false;
+        if (!x.mint.endsWith('pump') || x.ageMin > 4.0) return false;
+        const dexLow = (dexPairsByMint.get(x.mint)?.dexId || '').toLowerCase();
+        return dexLow !== 'pumpswap' && dexLow !== 'raydium';
+      })
+      .slice(0, 4);
+    if (preRugTargets.length > 0) {
+      const audits = await Promise.all(
+        preRugTargets.map((x) => fetchOnChainPumpMintSafetyAudit(x.mint, heliusRpc).catch(() => null))
+      );
+      preRugTargets.forEach((x, idx) => {
+        const audit = audits[idx];
+        if (audit) {
+          rugByMint.set(x.mint, toRugCheckSummaryFromOnChain(audit));
+        }
+      });
+    }
+  }
 
   // Live on-chain swap tape from top active GeckoTerminal pool (cached 60s to avoid 429 rate limits)
   const liveTrades: WalletTradeEvent[] = [];
