@@ -783,7 +783,63 @@ test('Économie requêtes FreeLLMAPI : adaptSharedEngineAiDecision reclamp S1->S
   assert.equal(classifyTerminalToken(newToken, unionFilters).stage, 'NEW');
   assert.equal(classifyTerminalToken(soonToken, unionFilters).stage, 'SOON');
   assert.equal(classifyTerminalToken(migratedToken, unionFilters).stage, 'MIGRATED');
+
+  // Sanitization catches "interdiction d'entrée si MC < $50k" and "inférieur à 20k$"
+  const leak50k = sanitizePostMortemRule("B/S < 1.5x : interdiction d'entrée si MC < $50k, SL -15%.", 'LOSS');
+  assert.doesNotMatch(leak50k, /50k/i);
+  const leak20k = sanitizePostMortemRule('Interdire les entrées Momentum si le Market Cap est inférieur à 20k$', 'LOSS');
+  assert.doesNotMatch(leak20k, /20k/i);
+
+  // S2 Soon Breakout ne duplique plus les <2.5m de S3 Early Sniper
+  const s2Cfg = createMatrixBotConfig('baseline', 's2_soon_breakout');
+  assert.equal(s2Cfg.terminalFilters?.soon.minAgeMinutes, 2.5);
+  assert.equal(classifyTerminalToken(newToken, s2Cfg.terminalFilters).stage, 'OUT_OF_SCOPE');
+  assert.equal(classifyTerminalToken(soonToken, s2Cfg.terminalFilters).stage, 'SOON');
 });
+
+test('Anti-chasing 5m gate blocks overextended tops for AI bots and resolveAiDecisionSizing tightens migrated drag <= 14%', () => {
+  const v2 = createMatrixBotConfig('ai_pump_free', 's2_soon_breakout');
+  const chasedTopGate = evaluateAiBotPreSafetyGate({
+    botId: 'ai_pump_free__s2_soon_breakout',
+    token: { ...validPumpToken, priceChange5mPct: 68, buys5m: 55, sells5m: 40 },
+    config: v2,
+    metrics: baseMetrics,
+    alreadyOpen: false,
+    respectsTerminalFilters: false,
+  });
+  assert.equal(chasedTopGate.passed, false);
+  assert.ok(chasedTopGate.reasons.some((r) => /Essoufflement/i.test(r)));
+
+  // Tiny 2% (0.04 SOL) ticket on migrated PumpSwap pool -> ~16.6% drag > 14% migrated cap -> rejected
+  const tinyMigratedSizing = resolveAiDecisionSizing({
+    decision: {
+      approved: true,
+      allocationPct: 2,
+      tp1Multiple: 1.75,
+      tp2TargetMcUsd: 120_000,
+      stopLossPct: -18,
+      timeStopMinutes: 8,
+      reasoning: 'Tiny probe',
+    },
+    token: { ...validPumpToken, dexId: 'pumpswap', isMigrated: true, liquidityUsd: 6000 },
+    config: v2,
+    metrics: baseMetrics,
+  });
+  assert.equal(tinyMigratedSizing.canExecute, false);
+  assert.match(tinyMigratedSizing.reason || '', /> 14%/);
+
+  const prompt = buildArenaBotPrompt({
+    botId: 'ai_postmortem__s1_migrated',
+    token: validPumpToken,
+    stage: 'MIGRATED',
+    lessons: [],
+    recentTrades: [],
+    metrics: baseMetrics,
+  });
+  assert.match(prompt[0].content, /"allocationPct":4-10/);
+  assert.match(prompt[0].content, /Δ5m > \+45%/);
+});
+
 
 
 

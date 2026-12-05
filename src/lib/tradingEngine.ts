@@ -15,6 +15,7 @@ export interface TerminalFiltersConfig {
     minMarketCapUsd: number;
   };
   soon: {
+    minAgeMinutes?: number;
     maxAgeMinutes: number;
     maxDevHoldingPct: number;
     maxSnipersHoldingPct: number;
@@ -120,6 +121,11 @@ export function cloneTerminalFilters(
           : DEFAULT_TERMINAL_FILTERS.newPairs.minMarketCapUsd,
     },
     soon: {
+      ...(typeof src?.soon?.minAgeMinutes === 'number' &&
+      Number.isFinite(src.soon.minAgeMinutes) &&
+      src.soon.minAgeMinutes > 0
+        ? { minAgeMinutes: Math.max(0, Math.min(240, src.soon.minAgeMinutes)) }
+        : {}),
       maxAgeMinutes:
         typeof src?.soon?.maxAgeMinutes === 'number' && Number.isFinite(src.soon.maxAgeMinutes)
           ? Math.max(1, Math.min(240, src.soon.maxAgeMinutes))
@@ -417,6 +423,10 @@ export function classifyTerminalToken(
 
   if (filters.enabledStages.soon) {
     const soonReasons: string[] = [];
+    const minSoonAge = filters.soon.minAgeMinutes ?? 0;
+    if (minSoonAge > 0 && token.ageMinutes < minSoonAge) {
+      soonReasons.push(`Âge ${token.ageMinutes.toFixed(1)}m < ${minSoonAge}m min (Soon)`);
+    }
     if (token.ageMinutes > filters.soon.maxAgeMinutes) {
       soonReasons.push(`Âge ${token.ageMinutes.toFixed(1)}m > ${filters.soon.maxAgeMinutes}m max (Soon)`);
     }
@@ -603,6 +613,109 @@ export function validatePositionPriceTick(
   }
 
   return { valid: true };
+}
+
+export interface EntryPriceValidationResult {
+  valid: boolean;
+  effectivePriceUsd: number;
+  effectiveMarketCapUsd: number;
+  effectiveLiquidityUsd: number;
+  reason?: string;
+}
+
+/**
+ * Reconciles a candidate DexScreener quote with fresher PumpPortal WS or Solana RPC bonding-curve
+ * quotes right before booking a BUY, preventing 1s phantom stop-losses from stale REST pricing.
+ */
+export function validateBuyEntryPriceFreshness(params: {
+  quotedPriceUsd: number;
+  quotedMarketCapUsd: number;
+  quotedLiquidityUsd: number;
+  fresherOnChainQuote?: LivePriceQuote | null;
+  maxDropPct?: number;
+  maxPumpSpikePct?: number;
+}): EntryPriceValidationResult {
+  const qPrice = params.quotedPriceUsd;
+  const qMc = params.quotedMarketCapUsd;
+  const qLiq = params.quotedLiquidityUsd;
+  const fresher = params.fresherOnChainQuote;
+
+  if (!Number.isFinite(qPrice) || qPrice <= 0) {
+    return {
+      valid: false,
+      effectivePriceUsd: 0,
+      effectiveMarketCapUsd: qMc,
+      effectiveLiquidityUsd: qLiq,
+      reason: 'Prix DexScreener nul ou invalide avant exécution',
+    };
+  }
+
+  if (!fresher || !Number.isFinite(fresher.priceUsd) || fresher.priceUsd <= 0) {
+    return {
+      valid: true,
+      effectivePriceUsd: qPrice,
+      effectiveMarketCapUsd: qMc,
+      effectiveLiquidityUsd: qLiq,
+    };
+  }
+
+  if (qMc > 0 && fresher.marketCapUsd > 0) {
+    const priceRatio = fresher.priceUsd / qPrice;
+    const mcRatio = fresher.marketCapUsd / qMc;
+    if (mcRatio > 0) {
+      const supplyRatio = priceRatio / mcRatio;
+      if (supplyRatio > 2.0 || supplyRatio < 0.5) {
+        return {
+          valid: false,
+          effectivePriceUsd: qPrice,
+          effectiveMarketCapUsd: qMc,
+          effectiveLiquidityUsd: qLiq,
+          reason: `Divergence Prix/MC on-chain vs DexScreener (${priceRatio.toFixed(2)}x vs ${mcRatio.toFixed(2)}x MC) — entrée bloquée`,
+        };
+      }
+    }
+  }
+
+  if (fresher.liquidityUsd > 0 && fresher.liquidityUsd < 1500) {
+    return {
+      valid: false,
+      effectivePriceUsd: fresher.priceUsd,
+      effectiveMarketCapUsd: fresher.marketCapUsd > 0 ? fresher.marketCapUsd : qMc,
+      effectiveLiquidityUsd: fresher.liquidityUsd,
+      reason: `Liquidité on-chain asséchée ($${Math.round(fresher.liquidityUsd)} < $1,500) avant achat`,
+    };
+  }
+
+  const deltaPct = ((fresher.priceUsd - qPrice) / qPrice) * 100;
+  const maxDropPct = params.maxDropPct ?? -10;
+  const maxPumpSpikePct = params.maxPumpSpikePct ?? 35;
+
+  if (deltaPct <= maxDropPct) {
+    return {
+      valid: false,
+      effectivePriceUsd: fresher.priceUsd,
+      effectiveMarketCapUsd: fresher.marketCapUsd > 0 ? fresher.marketCapUsd : qMc,
+      effectiveLiquidityUsd: fresher.liquidityUsd > 0 ? fresher.liquidityUsd : qLiq,
+      reason: `Prix on-chain déjà en chute (${deltaPct.toFixed(1)}% vs cotation DexScreener) — entrée décalée bloquée`,
+    };
+  }
+
+  if (deltaPct >= maxPumpSpikePct) {
+    return {
+      valid: false,
+      effectivePriceUsd: fresher.priceUsd,
+      effectiveMarketCapUsd: fresher.marketCapUsd > 0 ? fresher.marketCapUsd : qMc,
+      effectiveLiquidityUsd: fresher.liquidityUsd > 0 ? fresher.liquidityUsd : qLiq,
+      reason: `Décalage haussier excessif (+${deltaPct.toFixed(1)}% on-chain vs DexScreener) — anti-chasing`,
+    };
+  }
+
+  return {
+    valid: true,
+    effectivePriceUsd: fresher.priceUsd,
+    effectiveMarketCapUsd: fresher.marketCapUsd > 0 ? fresher.marketCapUsd : qMc,
+    effectiveLiquidityUsd: fresher.liquidityUsd > 0 ? fresher.liquidityUsd : qLiq,
+  };
 }
 
 export interface RealisticExecutionCost {
@@ -982,6 +1095,18 @@ export function evaluateRiskGuard(
   if (typeof token.priceChange5mPct === 'number' && token.priceChange5mPct <= -25) {
     reasons.push(`Chute 5m brutale (${token.priceChange5mPct.toFixed(1)}% <= -25%)`);
   }
+  if (typeof token.priceChange5mPct === 'number' && token.priceChange5mPct >= 120 && token.kolSignals.length < 2) {
+    reasons.push(`Extension 5m parabolique (+${token.priceChange5mPct.toFixed(0)}% >= +120% — anti-chasing)`);
+  } else if (
+    typeof token.priceChange5mPct === 'number' &&
+    token.priceChange5mPct >= 65 &&
+    token.sells5m > 0 &&
+    bsRatio < 1.5
+  ) {
+    reasons.push(
+      `Essoufflement après hausse 5m (+${token.priceChange5mPct.toFixed(0)}% · B/S ${bsRatio.toFixed(2)}x < 1.50x)`
+    );
+  }
   if (token.agentScore < config.minScore) {
     reasons.push(`Agent score ${token.agentScore.toFixed(0)} < ${config.minScore} threshold`);
   }
@@ -998,7 +1123,7 @@ export function evaluateRiskGuard(
     liquidityUsd: token.liquidityUsd,
     side: 'BUY',
   });
-  const maxAllowedDragPct = strictTerminal && isBondingCurveStage ? 22 : 15;
+  const maxAllowedDragPct = strictTerminal && isBondingCurveStage ? 18 : 14;
 
   if (targetSol < 0.025) {
     reasons.push(`Ticket trop petit (${targetSol.toFixed(4)} SOL < 0.025 SOL : mangé par les frais Jito)`);
@@ -1085,17 +1210,17 @@ export function evaluatePositionExits(
   // 3. Post-TP1 Protections: never let a de-risked runner round-trip into a deep loss
   if (pos.tp1Hit) {
     const peakPnl = pos.peakPnlPct ?? pnlPct;
-    // 3a. Peak-giveback profit lock adaptatif : 58% sous +350% de pic, puis 72% au-dessus pour sécuriser les gros runners
-    const givebackKeepRatio = peakPnl >= 350 ? 0.72 : 0.58;
-    if (peakPnl >= 160 && pnlPct <= peakPnl * givebackKeepRatio && multiple > 1.15) {
+    // 3a. Peak-giveback profit lock adaptatif : 52% dès +95%, 58% sous +350%, puis 72% au-dessus pour sécuriser les gros runners
+    const givebackKeepRatio = peakPnl >= 350 ? 0.72 : peakPnl >= 160 ? 0.58 : 0.52;
+    if (peakPnl >= 95 && pnlPct <= peakPnl * givebackKeepRatio && multiple > 1.16) {
       return {
         type: 'TP2_RUNNER',
         sellFraction: 1.0,
         reason: `Runner Profit Lock (+${pnlPct.toFixed(1)}% après pic +${peakPnl.toFixed(0)}%)`,
       };
     }
-    // 3b. Hard Breakeven Shield (+8% raw price buffer covers exit AMM slippage & DEX fee)
-    if (multiple <= 1.08) {
+    // 3b. Hard Breakeven Shield (+12% raw price buffer covers exit AMM slippage, 1% DEX fee & Jito tip on moonbag)
+    if (multiple <= 1.12) {
       return {
         type: 'BREAKEVEN_STOP',
         sellFraction: 1.0,

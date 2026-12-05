@@ -15,6 +15,7 @@ import {
   isPumpEcosystemPool,
   normalizeTickerKey,
   parseTrackedWalletsImport,
+  validateBuyEntryPriceFreshness,
   validatePositionPriceTick,
   type ActivePosition,
   type TradeRecord,
@@ -1036,6 +1037,113 @@ test('validatePositionPriceTick bloque les spikes <12s même sans changement de 
   assert.equal(hasRecentTickerTrade(recentTrades, [], 'BRAIN', now, 25 * 60_000), true);
   assert.equal(hasRecentTickerTrade(recentTrades, [], 'BRAIN', now + 20 * 60_000, 25 * 60_000), false);
 });
+
+test('validateBuyEntryPriceFreshness blocks stale DexScreener entries when on-chain price already dumped and soon.minAgeMinutes isolates SOON stage', () => {
+  const dumpedOnChain = validateBuyEntryPriceFreshness({
+    quotedPriceUsd: 0.00003,
+    quotedMarketCapUsd: 30_000,
+    quotedLiquidityUsd: 12_000,
+    fresherOnChainQuote: {
+      priceUsd: 0.000022, // -26.7% dump already on bonding curve -> would cause 1s SL
+      marketCapUsd: 22_000,
+      liquidityUsd: 10_000,
+    },
+  });
+  assert.equal(dumpedOnChain.valid, false);
+  assert.match(dumpedOnChain.reason || '', /en chute/i);
+
+  const healthyOnChain = validateBuyEntryPriceFreshness({
+    quotedPriceUsd: 0.00003,
+    quotedMarketCapUsd: 30_000,
+    quotedLiquidityUsd: 12_000,
+    fresherOnChainQuote: {
+      priceUsd: 0.000031, // +3.3% fresh tick -> adopt fresher quote cleanly
+      marketCapUsd: 31_000,
+      liquidityUsd: 12_400,
+    },
+  });
+  assert.equal(healthyOnChain.valid, true);
+  assert.equal(healthyOnChain.effectivePriceUsd, 0.000031);
+
+  const soonWithMinAge = {
+    ...DEFAULT_TERMINAL_FILTERS,
+    enabledStages: { newPairs: false, soon: true, migrated: false },
+    soon: { ...DEFAULT_TERMINAL_FILTERS.soon, minAgeMinutes: 2.5 },
+  };
+  assert.equal(
+    classifyTerminalToken(
+      { ...sampleToken, ageMinutes: 1.5, marketCapUsd: 15_000, volume5mUsd: 10_000 },
+      soonWithMinAge
+    ).stage,
+    'OUT_OF_SCOPE'
+  );
+  assert.equal(
+    classifyTerminalToken(
+      { ...sampleToken, ageMinutes: 3.5, marketCapUsd: 15_000, volume5mUsd: 10_000 },
+      soonWithMinAge
+    ).stage,
+    'SOON'
+  );
+});
+
+test('Anti-chasing blocks parabolic/exhaustion 5m candles, Breakeven Shield triggers <= 1.12x, and mid-runner Profit Lock fires >= +95% peak', () => {
+  // Chasing +72% 5m candle while B/S ratio cooled to 1.35x -> blocked
+  const overextended = evaluateRiskGuard(
+    { ...sampleToken, priceChange5mPct: 72, buys5m: 54, sells5m: 40 },
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(overextended.approved, false);
+  assert.ok(overextended.reasons.some((r) => /Essoufflement|anti-chasing/i.test(r)));
+
+  // Parabolic +135% without 2+ KOLs -> blocked
+  const parabolic = evaluateRiskGuard(
+    { ...sampleToken, priceChange5mPct: 135, kolSignals: [] },
+    DEFAULT_TRADER_CONFIG,
+    { solBalance: 2.0, availableSol: 2.0, dailyDrawdownPct: 0 },
+    false
+  );
+  assert.equal(parabolic.approved, false);
+  assert.ok(parabolic.reasons.some((r) => /parabolique/i.test(r)));
+
+  const now = Date.now();
+  const postTp1Pos: ActivePosition = {
+    mint: sampleToken.mint,
+    ticker: 'BE12',
+    name: 'BE Buffer',
+    entryPriceUsd: 0.00002,
+    currentPriceUsd: 0.000022,
+    entryMcUsd: 20_000,
+    currentMcUsd: 22_000,
+    investedSol: 0.1,
+    remainingSol: 0.04,
+    pnlPct: 10,
+    peakPnlPct: 115,
+    tp1Hit: true,
+    botStopLossPct: -22,
+    score: 76,
+    kols: [],
+    openedAt: now - 120_000,
+    exitPlan: 'TP1 1.75x',
+  };
+
+  // At 1.10x (+10%), Breakeven Shield triggers (<= 1.12x) so net exit after slip/DEX/Jito stays >= 0
+  const beExit = evaluatePositionExits(postTp1Pos, 0.000022, 22_000, now, DEFAULT_TRADER_CONFIG);
+  assert.equal(beExit.type, 'BREAKEVEN_STOP');
+
+  // At +120% peak, pulling back to +58% (<= 120 * 0.52 = 62.4%, mult = 1.58 > 1.16) triggers Runner Profit Lock
+  const midLock = evaluatePositionExits(
+    { ...postTp1Pos, peakPnlPct: 120, pnlPct: 58 },
+    0.0000316,
+    31_600,
+    now,
+    DEFAULT_TRADER_CONFIG
+  );
+  assert.equal(midLock.type, 'TP2_RUNNER');
+  assert.match(midLock.reason, /Runner Profit Lock/);
+});
+
 
 
 

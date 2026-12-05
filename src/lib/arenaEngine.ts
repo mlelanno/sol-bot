@@ -418,7 +418,7 @@ export function createMatrixBotConfig(
         pumpOnly: true,
         enabledStages: { newPairs: false, soon: true, migrated: false },
         newPairs: { ...defaultNewPairs },
-        soon: { ...defaultSoon },
+        soon: { ...defaultSoon, minAgeMinutes: 2.5 },
         migrated: { ...defaultMigrated },
       };
       overrides = {
@@ -576,9 +576,10 @@ export function createArenaV2Config(botId?: AnyBotId): TraderConfig {
 }
 
 const ARBITRARY_MC_RULE_PATTERNS: RegExp[] = [
-  /(?:mc|market\s*cap|capitalisation)\s*(?:>=|>|min(?:imal|imum)?|sup[eé]rieur(?:e)?\s*[aà]|d['’]au\s+moins)?\s*\$?\s*(?:2[5-9]|[3-9]\d|\d{3,})(?:\s*k|,?000)/i,
-  /(?:[eé]viter|rejeter|veto|bloquer|interdire|ignorer)[^.]{0,60}(?:mc|market\s*cap)\s*(?:<|<=|sous|inf[eé]rieur(?:e)?\s*[aà])?\s*\$?\s*(?:2[5-9]|[3-9]\d|\d{3,})(?:\s*k|,?000)/i,
-  /(?:liquidit[eé]|liq)\s*(?:>=|>|min(?:imal|imum)?|sup[eé]rieur(?:e)?\s*[aà])\s*\$?\s*(?:1[2-9]|[2-9]\d|\d{3,})(?:\s*k|,?000)/i,
+  /(?:mc|market\s*cap|capitalisation)[^.]{0,28}(?:<|<=|>|>=|min(?:imal|imum)?|sous|sup[eé]rieur(?:e)?\s*[aà]|inf[eé]rieur(?:e)?\s*[aà]|d['’]au\s+moins)\s*\$?\s*(?:1[5-9]|[2-9]\d|\d{3,})(?:\s*k\b|\s*k\$|,?000)/i,
+  /(?:mc|market\s*cap|capitalisation)\s*\$?\s*(?:2[5-9]|[3-9]\d|\d{3,})(?:\s*k\b|\s*k\$|,?000)/i,
+  /(?:[eé]viter|rejeter|veto|bloquer|interdire|interdiction|ignorer)[^.]{0,60}(?:mc|market\s*cap|capitalisation)[^.]{0,28}\$?\s*(?:1[5-9]|[2-9]\d|\d{3,})(?:\s*k\b|\s*k\$|,?000)/i,
+  /(?:liquidit[eé]|liq)\s*(?:>=|>|min(?:imal|imum)?|sup[eé]rieur(?:e)?\s*[aà])\s*\$?\s*(?:1[2-9]|[2-9]\d|\d{3,})(?:\s*k\b|\s*k\$|,?000)/i,
   /(?:liquidit[eé]|liq)\s*(?:<|<=|sous|inf[eé]rieur(?:e)?\s*[aà])\s*\$?\s*\d+/i,
   /pumpl\.fun|flux\s+5m\s+d[eé]passe\s+\d+%\s+du\s+mc/i,
   /\bsl\s*(?:[aà=:]|\s)\s*0\.[1-9]\s*x\b/i,
@@ -868,8 +869,21 @@ export function evaluateAiBotPreSafetyGate(params: {
     reasons.push(`Ratio Liq/MC anormal (${liqMcRatioPct.toFixed(0)}% > 115%)`);
   }
 
+  const preBsRatio = token.sells5m > 0 ? token.buys5m / token.sells5m : token.buys5m;
   if (typeof token.priceChange5mPct === 'number' && token.priceChange5mPct <= -25) {
     reasons.push(`Chute 5m brutale (${token.priceChange5mPct.toFixed(1)}% <= -25%)`);
+  }
+  if (typeof token.priceChange5mPct === 'number' && token.priceChange5mPct >= 120 && token.kolSignals.length < 2) {
+    reasons.push(`Extension 5m parabolique (+${token.priceChange5mPct.toFixed(0)}% >= +120% — anti-chasing)`);
+  } else if (
+    typeof token.priceChange5mPct === 'number' &&
+    token.priceChange5mPct >= 65 &&
+    token.sells5m > 0 &&
+    preBsRatio < 1.5
+  ) {
+    reasons.push(
+      `Essoufflement après hausse 5m (+${token.priceChange5mPct.toFixed(0)}% · B/S ${preBsRatio.toFixed(2)}x < 1.50x)`
+    );
   }
 
   // Anti-junk & strategy-aligned floor for Bot 4 AI Libre (free of Terminal age/MC stage locks, respects strategy mandate)
@@ -982,13 +996,14 @@ export function resolveAiDecisionSizing(params: {
       reason: `Ticket IA trop petit (${targetSol.toFixed(4)} SOL < 0.025 SOL)`,
     };
   }
-  if (execCost.roundTripDragPct > 22) {
+  const maxAllowedDragPct = isTokenMigratedPool(token) ? 14 : 18;
+  if (execCost.roundTripDragPct > maxAllowedDragPct) {
     return {
       canExecute: false,
       allocatedSol: 0,
       allocationPct: 0,
       convictionTier: 'REJECTED',
-      reason: `Friction AMM excessive (${execCost.roundTripDragPct.toFixed(1)}% > 22%)`,
+      reason: `Friction AMM excessive (${execCost.roundTripDragPct.toFixed(1)}% > ${maxAllowedDragPct}%)`,
     };
   }
   if (hierarchy.deployableSol < targetSol || metrics.availableSol < targetSol || targetSol <= execCost.totalFeeSol * 2) {
@@ -1174,11 +1189,12 @@ export function buildArenaBotPrompt(params: {
     ? ` ${strategyMeta.name}: TP1 ${config?.tp1Multiple ?? 1.75}x, TP2 $${Math.round((config?.tp2TargetMcUsd ?? 65000) / 1000)}k, SL [${maxSl}%,${minSl}%], TS ${config?.timeStopMinutes ?? 6}m.`
     : '';
 
+  const minSuggestedAllocPct = Math.min(maxAllocPct, 4);
   const systemContent =
     `${roleDesc}${strategyLine}\n` +
-    'RugCheck/anti-Sybil/planchers déjà validés : ne VETO pas juste pour MC < $50k. Base-toi sur B/S 5m, bougies 1m et holders.\n' +
+    'RugCheck/anti-Sybil/planchers déjà validés : ne VETO pas juste pour MC < $50k. Évite de chasser les mèches déjà étendues (Δ5m > +45% si B/S ralentit) et privilégie >= 4% pour amortir les frais Jito fixes.\n' +
     'JSON strict UNIQUEMENT (zéro markdown) : ' +
-    `{"decision":"BUY"|"VETO","allocationPct":2-${maxAllocPct},"tp1Multiple":1.5-3.5,"tp2TargetMcUsd":35000-250000,"stopLossPct":${minSl} à ${maxSl},"timeStopMinutes":${minTs}-${maxTs},"reasoning":"1 phrase FR concise"}.`;
+    `{"decision":"BUY"|"VETO","allocationPct":${minSuggestedAllocPct}-${maxAllocPct},"tp1Multiple":1.5-3.5,"tp2TargetMcUsd":35000-250000,"stopLossPct":${minSl} à ${maxSl},"timeStopMinutes":${minTs}-${maxTs},"reasoning":"1 phrase FR concise"}.`;
 
   const ohlcvLine = ohlcv ? `\n- Bougies 1m OHLCV: ${ohlcv.summary}` : '';
   const delta5mText =

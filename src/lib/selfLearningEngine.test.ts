@@ -13,6 +13,7 @@ import {
   buildDailyDebriefReport,
   buildFullSessionExportMarkdown,
   computeMainnetReadiness,
+  extractStrategyParams,
   generateChallengerStrategies,
   parseAiProposedStrategy,
   reconstructKolSignalsAt,
@@ -996,6 +997,130 @@ test('Lab Auto-IA : pénalise 0T à -999, préserve les tokens $1.5k+ du replay 
   assert.equal(portfolioMetrics.maxDrawdownPct, 5);
   assert.equal(ddCriterion.actual, '-5.0%');
 });
+
+test('updateReplaySamples promotes unaudited samples on RugCheck arrival and replay handles PumpSwap 0% false lock trap', () => {
+  const t0 = 1_700_000_000_000;
+  const unaudited = updateReplaySamples(
+    [],
+    [
+      {
+        mint: 'PromotePumpSwap11111111111111111111111pump',
+        ticker: 'PROMO',
+        name: 'Promo',
+        launchpad: 'pump.fun',
+        dexId: 'pumpswap',
+        isMigrated: true,
+        ageMinutes: 25,
+        priceUsd: 0.000025,
+        marketCapUsd: 25_000,
+        liquidityUsd: 14_000,
+        volume5mUsd: 15_000,
+        volume1hUsd: 45_000,
+        totalFeesSol: 5,
+        buys5m: 40,
+        sells5m: 15,
+        top10HoldersPct: 100,
+        bundledWallets: 0,
+        mintAuthorityActive: true,
+        freezeAuthorityActive: true,
+        narrativeScore: 28,
+        kolSignals: [],
+        agentScore: 72,
+        discoveredAt: t0,
+        rugChecked: false,
+      },
+    ],
+    t0
+  );
+  assert.equal(unaudited[0].rugChecked, false);
+
+  const promoted = updateReplaySamples(
+    unaudited,
+    [
+      {
+        mint: 'PromotePumpSwap11111111111111111111111pump',
+        ticker: 'PROMO',
+        name: 'Promo',
+        launchpad: 'pump.fun',
+        dexId: 'pumpswap',
+        isMigrated: true,
+        ageMinutes: 25.5,
+        priceUsd: 0.00003,
+        marketCapUsd: 30_000,
+        liquidityUsd: 15_000,
+        volume5mUsd: 18_000,
+        volume1hUsd: 50_000,
+        totalFeesSol: 6,
+        buys5m: 45,
+        sells5m: 15,
+        top10HoldersPct: 15,
+        bundledWallets: 0,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        lpLockedPct: 0,
+        lpUnlocked: false,
+        narrativeScore: 30,
+        kolSignals: [],
+        agentScore: 76,
+        discoveredAt: t0,
+        rugChecked: true,
+      },
+    ],
+    t0 + 20_000
+  );
+  assert.equal(promoted[0].rugChecked, true);
+  assert.equal(promoted[0].discoveredAt, t0 + 20_000);
+  assert.equal(promoted[0].initialPriceUsd, 0.00003);
+  assert.equal(promoted[0].priceSamples.length, 1);
+
+  const withSecondPt = updateReplaySamples(
+    promoted,
+    [
+      {
+        mint: 'PromotePumpSwap11111111111111111111111pump',
+        ticker: 'PROMO',
+        name: 'Promo',
+        launchpad: 'pump.fun',
+        dexId: 'pumpswap',
+        isMigrated: true,
+        ageMinutes: 26,
+        priceUsd: 0.000065,
+        marketCapUsd: 65_000,
+        liquidityUsd: 24_000,
+        volume5mUsd: 30_000,
+        volume1hUsd: 65_000,
+        totalFeesSol: 8,
+        buys5m: 70,
+        sells5m: 20,
+        top10HoldersPct: 15,
+        bundledWallets: 0,
+        mintAuthorityActive: false,
+        freezeAuthorityActive: false,
+        lpLockedPct: 0,
+        lpUnlocked: false,
+        narrativeScore: 30,
+        kolSignals: [],
+        agentScore: 76,
+        discoveredAt: t0,
+        rugChecked: true,
+      },
+    ],
+    t0 + 40_000
+  );
+  const sim = simulateStrategyOnReplaySamples(
+    {
+      id: 'baseline',
+      name: 'Active',
+      description: 'Test',
+      source: 'baseline',
+      params: extractStrategyParams(DEFAULT_TRADER_CONFIG),
+    },
+    withSecondPt
+  );
+  assert.equal(sim.tradesCount, 1);
+  assert.ok(sim.netPnlSol > 0);
+});
+
 
 
 

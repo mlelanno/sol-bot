@@ -684,6 +684,96 @@ test('extractRugCheckLpLockedPct évite les faux vetos PumpSwap LP 0% et getEffe
   }
 });
 
+test('mapDexAndGeckoToTrenchToken normalizes false PumpSwap/pump-fun 0% lpLockedPct and fetchRugCheckReport negative-caches misses', async () => {
+  const now = Date.now();
+  const pumpSwapFalseZero = mapDexAndGeckoToTrenchToken({
+    mint: 'PumpSwapZeroFalse111111111111111111111pump',
+    nowMs: now,
+    pair: {
+      dexId: 'pumpswap',
+      pairAddress: 'PumpSwapPoolZero',
+      baseToken: { address: 'PumpSwapZeroFalse111111111111111111111pump', name: 'ZeroFalse', symbol: 'ZFL' },
+      priceUsd: '0.00003',
+      marketCap: 30_000,
+      liquidity: { usd: 14_000 },
+      volume: { m5: 10_000, h1: 35_000 },
+      txns: { m5: { buys: 40, sells: 10 } },
+      pairCreatedAt: now - 40 * 60_000,
+    },
+    rug: {
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      top10HoldersPct: 16,
+      bundledWallets: 0,
+      lpLockedPct: 0,
+      lpUnlocked: false,
+      risks: [],
+      fetchedAt: now,
+    },
+  });
+  assert.equal(pumpSwapFalseZero.lpLockedPct, undefined);
+  assert.equal(pumpSwapFalseZero.lpUnlocked, false);
+
+  assert.equal(
+    extractRugCheckLpLockedPct([{ marketType: 'pump-fun', lp: { lpLockedPct: 0 } }, { marketType: 'pump_amm', lp: { lpLockedPct: 0 } }], false),
+    undefined
+  );
+
+  // Per-mint miss cache avoids hammering RugCheck repeatedly on <5 holders
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  try {
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return new Response(
+        JSON.stringify({ topHolders: [{ pct: 50 }, { pct: 10 }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+    const missMint = `MissCacheMint_${now}_pump`;
+    assert.equal(await fetchRugCheckReport(missMint), null);
+    assert.equal(await fetchRugCheckReport(missMint), null);
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('computeRealNarrativeAndScore does not award +8 buy momentum bonus when sells5m > buys5m', () => {
+  const netBuying = computeRealNarrativeAndScore({
+    mcUsd: 20_000,
+    liqUsd: 8_000,
+    vol5mUsd: 6_000,
+    buys5m: 20,
+    sells5m: 15,
+    hasOfficialX: false,
+    boostsActive: 0,
+    top10Pct: 16,
+    bundledWallets: 0,
+    mintAuth: false,
+    freezeAuth: false,
+    kolCount: 0,
+    ageMinutes: 5,
+  });
+  const netSelling = computeRealNarrativeAndScore({
+    mcUsd: 20_000,
+    liqUsd: 8_000,
+    vol5mUsd: 6_000,
+    buys5m: 15,
+    sells5m: 20,
+    hasOfficialX: false,
+    boostsActive: 0,
+    top10Pct: 16,
+    bundledWallets: 0,
+    mintAuth: false,
+    freezeAuth: false,
+    kolCount: 0,
+    ageMinutes: 5,
+  });
+  assert.ok(netBuying.narrativeScore - netSelling.narrativeScore >= 10);
+});
+
+
 
 
 

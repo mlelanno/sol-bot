@@ -486,9 +486,9 @@ export function computeRealNarrativeAndScore(params: {
   if (params.hasOfficialX) nar += 14;
   if (params.boostsActive > 0) nar += Math.min(8, 3 + Math.floor(params.boostsActive / 10));
   if (params.buys5m >= 40 && params.buys5m > params.sells5m) nar += 11;
-  else if (params.buys5m >= 15 && params.buys5m >= params.sells5m * 0.9) nar += 8;
+  else if (params.buys5m >= 15 && params.buys5m >= params.sells5m) nar += 8;
   else if (params.buys5m >= 10 && params.buys5m >= params.sells5m) nar += 7;
-  else if (params.buys5m >= 6) nar += 4;
+  else if (params.buys5m >= 6 && params.buys5m >= params.sells5m) nar += 4;
 
   if (params.vol5mUsd >= 15000) nar += 6;
   else if (params.vol5mUsd >= 4000) nar += 4;
@@ -498,6 +498,7 @@ export function computeRealNarrativeAndScore(params: {
     nar += 2;
   }
   if (params.sells5m > params.buys5m * 1.45 && params.sells5m >= 8) nar -= 8;
+  else if (params.sells5m > params.buys5m * 1.15 && params.sells5m >= 10) nar -= 5;
 
   const narrativeScore = Math.max(0, Math.min(45, Math.round(nar)));
 
@@ -618,13 +619,16 @@ export function mapDexAndGeckoToTrenchToken(params: {
   const mintAuthorityActive = rug ? rug.mintAuthorityActive : true;
   const freezeAuthorityActive = rug ? rug.freezeAuthorityActive : true;
   const rugged = Boolean(rug?.rugged);
-  const lpLockedPct = rug?.lpLockedPct;
-  const isPumpSwapPool = /pumpswap|pump_fun_amm/i.test(dexLower);
+  const isPumpNativePool = /pumpswap|pump_fun_amm|pump_amm|pumpfun|pump\.fun|pump-fun/i.test(dexLower);
+  const lpLockedPct =
+    isPumpNativePool && !rug?.lpUnlocked && rug?.lpLockedPct === 0
+      ? undefined
+      : rug?.lpLockedPct;
   const lpUnlocked = Boolean(
     rug?.lpUnlocked ||
       (isMigrated &&
         typeof lpLockedPct === 'number' &&
-        (isPumpSwapPool ? lpLockedPct > 0 && lpLockedPct < 80 : lpLockedPct < 80))
+        lpLockedPct < 80)
   );
   const mayhemMode = Boolean(
     rug?.risks?.some((r) => /mayhem/i.test(r)) || /mayhem/i.test(dexLower)
@@ -712,12 +716,18 @@ export function mapDexAndGeckoToTrenchToken(params: {
 // ── Network Fetchers (Cached + Timeout Protected) ─────────────────────────────
 
 const rugCache = new Map<string, RugCheckSummary>();
+const rugMissCache = new Map<string, number>();
+let rugGlobal429Until = 0;
 const pumpPortalBuffer: Array<{ mint: string; ticker: string; name: string; mcUsd: number; createdAt: number }> = [];
 const pumpPortalMigratedMints = new Map<string, number>();
 let geckoPoolsCache: { fetchedAt: number; pools: GeckoPoolRaw[] } | null = null;
 let geckoTradesCache: { fetchedAt: number; trades: WalletTradeEvent[] } | null = null;
 
-async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 5000): Promise<T | null> {
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  timeoutMs = 5000,
+  onHttpStatus?: (status: number) => void
+): Promise<T | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -728,6 +738,7 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 5000): Promise<T
       },
       signal: controller.signal,
     });
+    onHttpStatus?.(res.status);
     if (!res.ok) return null;
     const json = (await res.json()) as T & {
       status?: { error_code?: number };
@@ -762,14 +773,14 @@ export function extractRugCheckLpLockedPct(
   const externalZeroExists = markets.some((m) => {
     const pct = Number(m?.lp?.lpLockedPct);
     const mType = String(m?.marketType || '').toLowerCase();
-    const isPumpNative = /pump_fun|pumpfun|pumpswap/.test(mType);
+    const isPumpNative = /pump_fun|pump-fun|pumpfun|pumpswap|pump_amm/.test(mType);
     return Number.isFinite(pct) && pct === 0 && !isPumpNative;
   });
   for (const m of markets) {
     const pct = Number(m?.lp?.lpLockedPct);
     if (!Number.isFinite(pct) || pct < 0) continue;
     const mType = String(m?.marketType || '').toLowerCase();
-    const isPumpNative = /pump_fun|pumpfun|pumpswap/.test(mType);
+    const isPumpNative = /pump_fun|pump-fun|pumpfun|pumpswap|pump_amm/.test(mType);
     // Pump.fun bonding curves & PumpSwap AMM lock/burn LP natively without Raydium lockers,
     // so RugCheck frequently emits lpLockedPct: 0 unless LP is genuinely flagged unlocked in risks.
     if (isPumpNative && pct === 0 && !lpUnlockedFlag) {
@@ -784,11 +795,20 @@ export function extractRugCheckLpLockedPct(
 }
 
 export async function fetchRugCheckReport(mint: string): Promise<RugCheckSummary | null> {
+  const now = Date.now();
   const cached = rugCache.get(mint);
-  if (cached && Date.now() - cached.fetchedAt < 90_000) {
+  if (cached && now - cached.fetchedAt < 90_000) {
     return cached;
   }
+  if (now < rugGlobal429Until) {
+    return null;
+  }
+  const missAt = rugMissCache.get(mint);
+  if (missAt && now - missAt < 15_000) {
+    return null;
+  }
 
+  let httpStatus = 0;
   const data = await fetchJsonWithTimeout<{
     error?: unknown;
     rugged?: boolean;
@@ -799,14 +819,36 @@ export async function fetchRugCheckReport(mint: string): Promise<RugCheckSummary
     insiderNetworks?: RugCheckInsiderNetwork[];
     markets?: Array<{ marketType?: string; lp?: { lpLockedPct?: number } }>;
     risks?: Array<{ name?: string; level?: string }>;
-  }>(`https://api.rugcheck.xyz/v1/tokens/${encodeURIComponent(mint)}/report`, 4500);
+  }>(
+    `https://api.rugcheck.xyz/v1/tokens/${encodeURIComponent(mint)}/report`,
+    4500,
+    (status) => {
+      httpStatus = status;
+    }
+  );
 
-  if (!data || data.error) return null;
+  if (httpStatus === 429) {
+    rugGlobal429Until = Date.now() + 25_000;
+  }
+
+  const recordMiss = () => {
+    rugMissCache.set(mint, Date.now());
+    if (rugMissCache.size > 300) {
+      const oldest = rugMissCache.keys().next().value;
+      if (oldest) rugMissCache.delete(oldest);
+    }
+  };
+
+  if (!data || data.error) {
+    recordMiss();
+    return null;
+  }
 
   const validHoldersCount = (data.topHolders || []).filter(
     (h) => Number.isFinite(Number(h?.pct ?? 0)) && Number(h?.pct ?? 0) > 0
   ).length;
   if (validHoldersCount < 5) {
+    recordMiss();
     return null;
   }
 
@@ -1362,12 +1404,12 @@ export async function fetchLiveMarketSnapshot(params: {
     .sort((a, b) => b.scoreHint - a.scoreHint)
     .slice(0, 20);
 
-  // RugCheck enrichment for ALL ranked candidates (staggered batches of 8 so none get rug=null fallback)
+  // RugCheck enrichment for ALL ranked candidates (staggered batches of 5 so API 429s don't drop audits)
   const rugTargetMints = rankedForEnrich.map((x) => x.mint);
   const rugResults: Array<RugCheckSummary | null> = [];
-  for (let i = 0; i < rugTargetMints.length; i += 8) {
-    if (i > 0) await sleep(120);
-    const batch = await Promise.all(rugTargetMints.slice(i, i + 8).map((m) => fetchRugCheckReport(m)));
+  for (let i = 0; i < rugTargetMints.length; i += 5) {
+    if (i > 0) await sleep(180);
+    const batch = await Promise.all(rugTargetMints.slice(i, i + 5).map((m) => fetchRugCheckReport(m)));
     rugResults.push(...batch);
   }
   const rugByMint = new Map<string, RugCheckSummary | null>();
@@ -1398,12 +1440,17 @@ export async function fetchLiveMarketSnapshot(params: {
       }))
       .filter((x) => Boolean(x.gecko?.attributes?.address || x.pair?.pairAddress))
       .sort((a, b) => Number(Boolean(b.gecko?.attributes?.address)) - Number(Boolean(a.gecko?.attributes?.address)))
-      .slice(0, 1);
+      .slice(0, 2);
 
     if (poolsForTrades.length > 0 && didFetchGeckoThisCycle) {
       await sleep(1250);
     }
-    for (const item of poolsForTrades) {
+    for (let idx = 0; idx < poolsForTrades.length; idx += 1) {
+      const item = poolsForTrades[idx];
+      if (idx > 0) {
+        if (Date.now() < geckoBackoffUntil) break;
+        await sleep(1150);
+      }
       const poolAddr = item.gecko?.attributes?.address || item.pair?.pairAddress;
       if (!poolAddr) continue;
       const res = await fetchJsonWithTimeout<{ data?: GeckoTradeRaw[] }>(

@@ -21,11 +21,13 @@ import {
   isPumpEcosystemPool,
   isTokenMigratedPool,
   parseTrackedWalletsImport,
+  validateBuyEntryPriceFreshness,
   validatePositionPriceTick,
   type ActivePosition,
   type AgentStepReport,
   type ConvictionTier,
   type KolSignal,
+  type LivePriceQuote,
   type SquadCycleReport,
   type TerminalFiltersConfig,
   type TradeRecord,
@@ -1878,6 +1880,44 @@ function findNextCandidateForBot(
   );
 }
 
+async function resolveFresherOnChainEntryQuote(token: TrenchToken): Promise<LivePriceQuote | null> {
+  const nowMs = Date.now();
+  const solPriceUsd = getEffectiveSolPriceUsd();
+  const ws = pumpPortalLiveQuotes.get(token.mint);
+  if (ws && nowMs - ws.at <= 3_500 && ws.priceUsd > 0) {
+    const dynMcUsd = ws.marketCapSol ? Math.round(ws.marketCapSol * solPriceUsd) : ws.marketCapUsd;
+    const dynPriceUsd = ws.marketCapSol ? dynMcUsd / 1_000_000_000 : ws.priceUsd;
+    const dynLiqUsd = ws.vSolInBondingCurve
+      ? Math.round(ws.vSolInBondingCurve * 2 * solPriceUsd)
+      : ws.liquidityUsd;
+    return {
+      priceUsd: dynPriceUsd,
+      marketCapUsd: dynMcUsd,
+      liquidityUsd: dynLiqUsd,
+      pairAddress: token.poolAddress,
+    };
+  }
+
+  if (!isTokenMigratedPool(token)) {
+    const onChainQuotes = await fetchOnChainBondingCurvePrices(
+      [token.mint],
+      getSolanaRpcUrl(),
+      solPriceUsd
+    ).catch(() => new Map());
+    const chain = onChainQuotes.get(token.mint);
+    if (chain && !chain.complete && chain.priceUsd > 0) {
+      return {
+        priceUsd: chain.priceUsd,
+        marketCapUsd: chain.marketCapUsd,
+        liquidityUsd: chain.liquidityUsd,
+        pairAddress: token.poolAddress,
+      };
+    }
+  }
+
+  return null;
+}
+
 async function verifyCandidateLiveAndAntiSybil(
   bot: ArenaBotRuntime,
   candidate: TrenchToken,
@@ -1893,6 +1933,31 @@ async function verifyCandidateLiveAndAntiSybil(
       ok: false,
       token: candidate,
       reason: 'Cotation live indisponible ou liquidité asséchée (< $1,500) au moment de l’achat',
+    };
+  }
+
+  if (candidate.rugChecked === true && fresh.rugChecked !== true) {
+    // Do NOT overwrite an already-audited trenchFeed entry with a temporary RugCheck 429/miss
+    const idx = trenchFeed.findIndex((t) => t.mint === fresh.mint);
+    if (idx !== -1) {
+      trenchFeed[idx] = {
+        ...trenchFeed[idx],
+        priceUsd: fresh.priceUsd,
+        marketCapUsd: fresh.marketCapUsd,
+        liquidityUsd: fresh.liquidityUsd,
+        volume5mUsd: fresh.volume5mUsd,
+        volume1hUsd: fresh.volume1hUsd,
+        volume24hUsd: fresh.volume24hUsd,
+        buys5m: fresh.buys5m,
+        sells5m: fresh.sells5m,
+        priceChange5mPct: fresh.priceChange5mPct,
+        poolAddress: fresh.poolAddress || trenchFeed[idx].poolAddress,
+      };
+    }
+    return {
+      ok: false,
+      token: candidate,
+      reason: 'RugCheck temporairement indisponible au rafraîchissement live',
     };
   }
 
@@ -1993,6 +2058,26 @@ async function evaluateBaselineBotCycle(
           liveGuardVeto = `Chute libre 1m OHLCV (${ohlcv.summary})`;
         }
       }
+    }
+  }
+
+  if (verdict.approved && !liveGuardVeto) {
+    const fresherQuote = await resolveFresherOnChainEntryQuote(effectiveCandidate);
+    const entryFreshness = validateBuyEntryPriceFreshness({
+      quotedPriceUsd: effectiveCandidate.priceUsd,
+      quotedMarketCapUsd: effectiveCandidate.marketCapUsd,
+      quotedLiquidityUsd: effectiveCandidate.liquidityUsd,
+      fresherOnChainQuote: fresherQuote,
+    });
+    if (!entryFreshness.valid) {
+      liveGuardVeto = entryFreshness.reason || 'Prix on-chain trop décalé vs DexScreener avant achat';
+    } else {
+      effectiveCandidate = {
+        ...effectiveCandidate,
+        priceUsd: entryFreshness.effectivePriceUsd,
+        marketCapUsd: entryFreshness.effectiveMarketCapUsd,
+        liquidityUsd: entryFreshness.effectiveLiquidityUsd,
+      };
     }
   }
 
@@ -2439,7 +2524,7 @@ async function evaluateAiBotCycle(
       liveCandidate.marketCapUsd > 0 &&
       postLlmLive.marketCapUsd > liveCandidate.marketCapUsd * 1.8
     );
-    const execCandidate: TrenchToken =
+    const baseExecCandidate: TrenchToken =
       postLlmLive && postLlmLive.priceUsd > 0
         ? {
             ...liveCandidate,
@@ -2450,7 +2535,30 @@ async function evaluateAiBotCycle(
           }
         : liveCandidate;
 
-    const sizing = postLlmDrained || postLlmMigratedSpike
+    const fresherOnChain =
+      postLlmDrained || postLlmMigratedSpike
+        ? null
+        : await resolveFresherOnChainEntryQuote(baseExecCandidate);
+    const entryFreshness =
+      postLlmDrained || postLlmMigratedSpike
+        ? { valid: true, effectivePriceUsd: baseExecCandidate.priceUsd, effectiveMarketCapUsd: baseExecCandidate.marketCapUsd, effectiveLiquidityUsd: baseExecCandidate.liquidityUsd }
+        : validateBuyEntryPriceFreshness({
+            quotedPriceUsd: baseExecCandidate.priceUsd,
+            quotedMarketCapUsd: baseExecCandidate.marketCapUsd,
+            quotedLiquidityUsd: baseExecCandidate.liquidityUsd,
+            fresherOnChainQuote: fresherOnChain,
+          });
+
+    const execCandidate: TrenchToken = entryFreshness.valid
+      ? {
+          ...baseExecCandidate,
+          priceUsd: entryFreshness.effectivePriceUsd,
+          marketCapUsd: entryFreshness.effectiveMarketCapUsd,
+          liquidityUsd: entryFreshness.effectiveLiquidityUsd,
+        }
+      : baseExecCandidate;
+
+    const sizing = postLlmDrained || postLlmMigratedSpike || !entryFreshness.valid
       ? {
           canExecute: false as const,
           allocatedSol: 0,
@@ -2458,7 +2566,9 @@ async function evaluateAiBotCycle(
           convictionTier: 'REJECTED' as const,
           reason: postLlmDrained
             ? 'Liquidité tombée < $1,500 pendant la décision IA'
-            : 'Migration/changement de pool pendant la décision IA — entrée bloquée',
+            : postLlmMigratedSpike
+              ? 'Migration/changement de pool pendant la décision IA — entrée bloquée'
+              : entryFreshness.reason || 'Prix on-chain trop décalé avant achat IA',
         }
       : resolveAiDecisionSizing({
           decision: parsed,
@@ -4225,6 +4335,20 @@ async function startServer() {
           const oldest = pumpPortalLiveQuotes.keys().next().value;
           if (oldest) pumpPortalLiveQuotes.delete(oldest);
         }
+        // Trigger sub-second exit evaluation when an open position sees a sharp WS swing
+        let shouldTriggerFastExit = false;
+        for (const id of BOT_COMPETITOR_IDS) {
+          const pos = arenaBots[id].activePositions.get(ev.mint);
+          if (!pos || pos.currentPriceUsd <= 0 || ev.priceUsd <= 0) continue;
+          const pctMoveFromLast = ((ev.priceUsd - pos.currentPriceUsd) / pos.currentPriceUsd) * 100;
+          if (pctMoveFromLast <= -8 || pctMoveFromLast >= 15) {
+            shouldTriggerFastExit = true;
+            break;
+          }
+        }
+        if (shouldTriggerFastExit) {
+          void syncLivePositionPrices().catch(() => undefined);
+        }
       },
       getSolPriceUsd: getEffectiveSolPriceUsd,
       getSubscribedMints: getOpenPositionMintsList,
@@ -4232,7 +4356,12 @@ async function startServer() {
         syncTokenTradeSubscriptions = ctrl.syncTokenSubscriptions;
         syncPumpPortalOpenPositionSubscriptions();
       },
-      trackedKeys: tier1Wallets.map((w) => w.address),
+      trackedKeys: Array.from(
+        new Set([
+          ...tier1Wallets.map((w) => w.address),
+          ...Array.from(walletDirectory.keys()).filter((addr) => addr && !addr.startsWith('0x')),
+        ])
+      ).slice(0, 500),
       pumpPortalApiKey: process.env.PUMPPORTAL_API_KEY,
     });
 

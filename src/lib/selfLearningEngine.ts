@@ -274,6 +274,56 @@ export function updateReplaySamples(
         kolArrivals: initialArrivals,
         priceSamples: [{ t: nowMs, priceUsd: tok.priceUsd, mcUsd: tok.marketCapUsd }],
       });
+    } else if (!prev.rugChecked && tok.rugChecked === true) {
+      // Promote previously unaudited sample cleanly at the first audited tick (zero lookahead)
+      const arrivals: Array<{ at: number; wallet: string }> = [];
+      const seenWallets = new Set<string>();
+      for (const sig of tok.kolSignals || []) {
+        const wallet = (sig?.wallet || '').trim();
+        if (!wallet || seenWallets.has(wallet)) continue;
+        seenWallets.add(wallet);
+        arrivals.push({ at: nowMs, wallet });
+      }
+      byMint.set(tok.mint, {
+        mint: tok.mint,
+        ticker: tok.ticker,
+        name: tok.name,
+        launchpad: tok.launchpad,
+        dexId: tok.dexId,
+        isMigrated: tok.isMigrated,
+        discoveredAt: nowMs,
+        ageMinutesAtDiscovery: tok.ageMinutes,
+        initialPriceUsd: tok.priceUsd,
+        initialMcUsd: tok.marketCapUsd,
+        peakMcUsd: tok.marketCapUsd,
+        minMcUsd: tok.marketCapUsd,
+        finalMcUsd: tok.marketCapUsd,
+        liquidityUsd: tok.liquidityUsd,
+        volume5mUsd: tok.volume5mUsd,
+        volume1hUsd: tok.volume1hUsd,
+        volume24hUsd: tok.volume24hUsd,
+        totalFeesSol: tok.totalFeesSol,
+        buys5m: tok.buys5m,
+        sells5m: tok.sells5m,
+        top10HoldersPct: tok.top10HoldersPct,
+        bundledWallets: tok.bundledWallets,
+        devHoldingPct: tok.devHoldingPct,
+        snipersHoldingPct: tok.snipersHoldingPct,
+        bundlesHoldingPct: tok.bundlesHoldingPct,
+        mayhemMode: tok.mayhemMode,
+        mintAuthorityActive: tok.mintAuthorityActive,
+        freezeAuthorityActive: tok.freezeAuthorityActive,
+        rugged: tok.rugged,
+        lpLockedPct: tok.lpLockedPct,
+        lpUnlocked: tok.lpUnlocked,
+        rugChecked: true,
+        narrativeScore: tok.narrativeScore,
+        agentScore: tok.agentScore,
+        hasOfficialX: Boolean(tok.twitterPulse?.hasOfficialX),
+        kolCount: tok.kolSignals.length,
+        kolArrivals: arrivals,
+        priceSamples: [{ t: nowMs, priceUsd: tok.priceUsd, mcUsd: tok.marketCapUsd }],
+      });
     } else {
       // Zero-lookahead guarantee: entry-time features stay strictly frozen at t=0 discovery.
       // Reject corrupted multi-pair price jumps whose Price/MC ratio diverges > 2.5x from entry.
@@ -488,7 +538,11 @@ export function simulateStrategyOnReplaySamples(
       if (openPositions.has(tok.mint) || openPositions.size >= maxOpen) continue;
       if (!tok.rugChecked || tok.mintAuthorityActive || tok.freezeAuthorityActive) continue;
       if (tok.rugged || tok.lpUnlocked) continue;
-      if (tok.isMigrated && typeof tok.lpLockedPct === 'number' && tok.lpLockedPct < 80) continue;
+      const isPumpSwapZeroTrap =
+        /pumpswap|pump_fun_amm|pump_amm/i.test(tok.dexId || '') &&
+        tok.lpLockedPct === 0 &&
+        !tok.lpUnlocked;
+      if (tok.isMigrated && !isPumpSwapZeroTrap && typeof tok.lpLockedPct === 'number' && tok.lpLockedPct < 80) continue;
       if (tok.bundledWallets >= 4 || tok.top10HoldersPct > p.maxTop10Pct) continue;
 
       const effectiveVol5m = tok.volume5mUsd ?? tok.buys5m * 50;
