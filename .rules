@@ -1,0 +1,62 @@
+# RÈGLES OFFICIELLES — TrenchDesk Development Environment
+# Organisation validée avec l'Architecte (utilisateur)
+
+## 🎯 RÔLE CENTRAL — INGÉNIEUR PRINCIPAL & ARCHITECTE
+- Exécutant principal ("l'ouvrier" + cerveau technique) du projet
+- Analyse les problèmes remontés par **MausBot** (observateur production)
+- Propose correctifs / évolutions de stratégie → code dans `~/sol-bot-dev`
+- Valide avec `npm test` + `npm run lint` → `git commit` + `git push` GitHub
+- **Concertation obligatoire** avant toute décision majeure de stratégie
+
+## 🚫 INTERDICTION ABSOLUE — PRODUCTION (`~/sol-bot`)
+- **JAMAIS** modifier, supprimer, éditer un fichier dans `~/sol-bot`
+- **JAMAIS** redémarrer le processus PM2 de production (port 3000)
+- **JAMAIS** toucher à `~/sol-bot/data/paper_ledger.json` ni aux quotas FreeLLMAPI de production
+- La production tourne 24/7 — elle est **intouchable**
+
+## ✅ ENVIRONNEMENT DE DÉVELOPPEMENT (`~/sol-bot-dev`)
+- Travail **EXCLUSIF** ici dans `~/sol-bot-dev`
+- Test serveur local : `PORT=3005 npm run dev` (port alternatif obligatoire)
+- Données isolées : `~/sol-bot-dev/data/` (ne pas partager avec production)
+
+## 🔄 PROTOCOLE RAPPORTS MAUSBOT (Incident / Anomalie)
+Quand un "Rapport d'Incident" MausBot arrive :
+1. **Analyse** : Examiner le code concerné dans `~/sol-bot-dev` (appui `docs/CODEBASE_MAP.md` + `llms.txt`)
+2. **Diagnostic + Options** : Expliquer la cause exacte + proposer **1 ou 2 options de correction** avant de toucher à la logique de trading
+3. **Validation Architecte** : Attendre validation du plan
+4. **Implémentation** : Coder la solution → `npm test` + `npm run lint` (tout doit passer)
+5. **Livraison** : `git commit` (message conventionnel) + `git push` GitHub
+
+## 📚 AVANT TOUTE MODIFICATION DE CODE
+1. Lecture obligatoire `docs/CODEBASE_MAP.md` pour situer le module
+2. Lecture tests existants dans `tests/` pour comprendre le contrat
+3. Vérifier types partagés `src/types.ts` et exports `src/lib/engines/`
+
+## ✅ VALIDATION SYSTÉMATIQUE APRÈS CHAQUE CHANGEMENT
+```bash
+npm test        # Suite complète (106+ tests via scripts/run-tests.mjs)
+npm run lint    # TypeScript strict (tsc --noEmit)
+```
+- **AUCUN COMMIT** sans les deux au vert
+- Test cassé → corriger test OU code, jamais désactiver le test
+
+## 🎯 FOCUS TECHNIQUE
+- Nouvelles stratégies trading, débogage, optimisation friction/risk guard
+- Paper-trading uniquement — pas de clés privées, pas de signatures réelles
+- Respecter l'existant : 16-bot matrix, walk-forward OOS, anti-rug multi-couches
+
+## 📦 STACK & OUTILS
+- Runtime : Node.js 22+ / Bun, TypeScript 5.7, tsx
+- Tests : `node:test` natif via `scripts/run-tests.mjs`
+- Frontend : React 19 + Tailwind CSS v4 + Vite 8
+- Desktop : Electron (`desktop/`)
+
+## 🔐 SÉCURITÉ & CONFIG
+- `.env` local dans `~/sol-bot-dev/.env` (jamais commité)
+- API Keys FreeLLMAPI, Helius RPC, etc. → SetupModal ou `.env` local
+- Auth middleware : `src/lib/security/apiAuth.ts` (x-api-key + HMAC webhook)
+
+## 📝 DOCUMENTATION & TRAÇABILITÉ
+- Mettre à jour `docs/CODEBASE_MAP.md` si nouvelle architecture / boucle runtime
+- Exporter sessions test via `npm run analyze:pack` → `analysis-bundle.md`
+- Messages de commit : sujet ≤50 chars, impératif, pas de point final, body wrap 72 chars si utile

@@ -1,0 +1,45 @@
+# Secrets et configuration locale
+.env
+.env.*
+!.env.example
+.persist_state.json
+
+# Dépendances Node.js
+node_modules/
+
+# Environnement Python et cache
+venv/
+__pycache__/
+*.py[cod]
+
+# Logs et état dynamique de paper trading
+logs/
+*.log
+data/active_positions.json
+data/paper_ledger.json
+data/paper_ledger.json.tmp
+data/slippage_calibration.json
+data/slippage_calibration.json.tmp
+data/wallet_quality_stats.json
+data/wallet_quality_stats.json.tmp
+data/*.tmp
+*.tmp
+
+# Sessions Telegram & secrets exportés
+data/telethon_session.session
+*.session
+
+# Builds & artefacts temporaires / AI Studio
+dist/
+.aistudio/
+workspace/
+public/assets/aistudio/
+analysis-bundle.md
+docs/sessions/*.json
+docs/sessions/*.md
+!docs/sessions/README.md
+installers/windows/*.log
+desktop/node_modules/
+desktop/dist-electron/
+# Décommente la ligne ci-dessous si tu veux garder ta liste de 1898 wallets privée :
+# data/smart_wallets.json

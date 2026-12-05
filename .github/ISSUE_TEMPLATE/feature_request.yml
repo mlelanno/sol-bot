@@ -1,0 +1,17 @@
+name: Feature / Strategy Proposal
+description: Proposer un nouveau filtre, source on-chain ou variante de stratégie 4x4
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Objectif quantitatif ou UX
+      description: Quel problème concret cette proposition améliore-t-elle ?
+    validations:
+      required: true
+  - type: textarea
+    id: spec
+    attributes:
+      label: Critères d'acceptation & Garde-fous Risk Guard
+      description: Précisez l'impact attendu sur l'arène, le Lab Auto-IA ou la sécurité.

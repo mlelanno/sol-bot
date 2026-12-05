@@ -1,0 +1,29 @@
+name: Bug Report
+description: Signaler une anomalie moteur, flux WS/RPC, UI ou calcul PnL
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description du problème
+      description: Que s'est-il passé et quel comportement attendiez-vous ?
+    validations:
+      required: true
+  - type: input
+    id: bot_slot
+    attributes:
+      label: Bot / Stratégie concerné(e)
+      placeholder: "ex: ai_pump_free__s3_early_sniper ou global"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs PM2 / Console ou extrait de session (sans clés privées/API)
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Vérifications effectuées
+      options:
+        - label: J'ai vérifié qu'aucune clé API ni `.env` n'est collé dans ce ticket
+          required: true

@@ -1,0 +1,22 @@
+{
+  "name": "trenchdesk-desktop",
+  "version": "2.0.0",
+  "description": "TrenchDesk Windows & Desktop Quant Terminal Application",
+  "main": "main.cjs",
+  "author": "TrenchDesk Contributors",
+  "license": "MIT",
+  "scripts": {
+    "dev": "electron .",
+    "dist:win": "electron-builder --win nsis portable --config electron-builder.yml"
+  },
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "tsx": "^4.19.2"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^26.0.12"
+  }
+}

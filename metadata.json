@@ -1,0 +1,6 @@
+{
+  "name": "Solana Autonomous Quant Fund",
+  "description": "Autonomous paper-trading quant terminal on Solana with real-time telemetry, risk filtering, ML bracket calibration, and manual override controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
