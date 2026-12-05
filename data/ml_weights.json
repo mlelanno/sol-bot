@@ -1,0 +1,38 @@
+{
+  "last_optimized": "2026-11-13T21:03:39.466445Z",
+  "total_analyzed_trades": 13,
+  "global_winrate_pct": 7.69,
+  "best_mc_bracket": "Mid",
+  "mc_brackets_stats": {
+    "Micro": {
+      "count": 0,
+      "winrate": 0,
+      "avg_pnl_sol": 0
+    },
+    "Low": {
+      "count": 0,
+      "winrate": 0,
+      "avg_pnl_sol": 0
+    },
+    "Mid": {
+      "count": 13,
+      "winrate": 7.69,
+      "avg_pnl_sol": 0.245938
+    }
+  },
+  "recommended_action": "Privilégiez les tokens à forte capitalisation (Mid) pour des trades plus stables et mieux capitalisés.",
+  "Micro": {
+    "count": 8,
+    "wins": 2,
+    "total_pnl": -0.0918,
+    "winrate": 25,
+    "avg_pnl": -0.011475
+  },
+  "Low": {
+    "count": 4,
+    "wins": 2,
+    "total_pnl": -0.0223,
+    "winrate": 50,
+    "avg_pnl": -0.005575
+  }
+}
