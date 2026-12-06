@@ -1035,7 +1035,7 @@ export async function fetchSingleLiveToken(
   if (!bestPair) return null;
   let effectiveRug = rug;
   if (!effectiveRug && mint.endsWith('pump')) {
-    const heliusRpc = resolveHeliusRpcUrl();
+    const heliusRpc = resolveHeliusRpcUrlWithFailover();
     const ageMin = bestPair.pairCreatedAt ? (Date.now() - bestPair.pairCreatedAt) / 60_000 : 99;
     const dexLow = (bestPair.dexId || '').toLowerCase();
     if (heliusRpc && ageMin <= 4.0 && dexLow !== 'pumpswap' && dexLow !== 'raydium') {
@@ -1091,6 +1091,17 @@ function resolveHeliusRpcUrl(): string | null {
   if (direct) return direct;
   const key = (process.env.HELIUS_API_KEY || '').trim();
   return key ? `https://mainnet.helius-rpc.com/?api-key=${key}` : null;
+}
+
+function resolveHeliusRpcUrlWithFailover(): string | null {
+  const primary = resolveHeliusRpcUrl();
+  if (primary) return primary;
+
+  const fallback = (process.env.HELIUS_RPC_URL_2 || '').trim();
+  if (fallback) return fallback;
+
+  const fallbackKey = (process.env.HELIUS_API_KEY_2 || '').trim();
+  return fallbackKey ? `https://mainnet.helius-rpc.com/?api-key=${fallbackKey}` : null;
 }
 
 function toRugCheckSummaryFromOnChain(audit: OnChainMintSafetyAudit): RugCheckSummary {
@@ -1463,7 +1474,7 @@ export async function fetchLiveMarketSnapshot(params: {
   });
 
   // Strict on-chain RPC fallback for ultra-fresh (<4m) Pump.fun launches not yet indexed by RugCheck
-  const heliusRpc = resolveHeliusRpcUrl();
+  const heliusRpc = resolveHeliusRpcUrlWithFailover();
   if (heliusRpc) {
     const preRugTargets = rankedForEnrich
       .filter((x) => {
