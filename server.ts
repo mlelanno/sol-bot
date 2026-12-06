@@ -124,6 +124,13 @@ import {
   evaluateMirrorSellTrigger,
 } from './src/lib/engines/fastCopyTrade';
 import { createSetupRouter } from './src/server/setupRoutes';
+import {
+  loadVetoPnlRecords,
+  scheduleVetoPnlPoint,
+  summarizeVetoPnlRecords,
+  type VetoCategory,
+  type VetoPnlTrackingPoint,
+} from './src/lib/telemetry/vetoPnlTracker';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -154,6 +161,7 @@ const ML_WEIGHTS_PATH = path.join(DATA_DIR, 'ml_weights.json');
 const PERF_BASELINE_PATH = path.join(DATA_DIR, 'perf_baseline.json');
 const PAPER_LEDGER_PATH = path.join(WRITABLE_DATA_DIR, 'paper_ledger.json');
 const SLIPPAGE_CALIBRATION_PATH = path.join(WRITABLE_DATA_DIR, 'slippage_calibration.json');
+const VETO_PNL_TRACKING_PATH = path.join(WRITABLE_DATA_DIR, 'veto_pnl_tracking.json');
 const WALLET_QUALITY_STATS_PATH = path.join(WRITABLE_DATA_DIR, 'wallet_quality_stats.json');
 
 interface RawWallet {
@@ -735,6 +743,67 @@ function schedulePaperSellSlippageCalibration(params: {
       return { priceUsd: live.priceUsd, liquidityUsd: live.liquidityUsd };
     },
   });
+}
+
+// ── Veto PnL 10-min tracker (task veto-pumpfree-tracking) ──────────────────────
+// Pour chaque mint rejeté, on capture le prix 10 min après le veto afin d'étiqueter
+// le résultat (le veto était-il bon ?). Seuil de revalidation : 50 points étiquetés.
+// Seuls les rejets du moteur ai_pump_free sont suivis (premier rejet par mint par
+// fenêtre de 20 min) pour garder le suivi compact et aligné sur l'incident d'origine.
+const VETO_PNL_TRACK_MINTS = new Set<string>();
+let vetoPnlThresholdAnnounced = false;
+
+function trackVetoPnlPoint(params: {
+  botId: string;
+  vetoCategory: VetoCategory;
+  reason: string;
+  token: { mint: string; ticker: string; priceUsd: number; marketCapUsd: number; poolAddress?: string };
+}): void {
+  if (resolveBotEngineId(params.botId) !== 'ai_pump_free') return;
+  if (VETO_PNL_TRACK_MINTS.has(params.token.mint)) return;
+  VETO_PNL_TRACK_MINTS.add(params.token.mint);
+  // Purge périodique : on ne suit qu'un seul point par mint pendant 20 min.
+  setTimeout(() => {
+    VETO_PNL_TRACK_MINTS.delete(params.token.mint);
+  }, 20 * 60_000).unref?.();
+  scheduleVetoPnlPoint({
+    filePath: VETO_PNL_TRACKING_PATH,
+    delayMs: 600_000,
+    input: {
+      botId: params.botId,
+      mint: params.token.mint,
+      ticker: params.token.ticker,
+      poolAddress: params.token.poolAddress,
+      vetoCategory: params.vetoCategory,
+      reason: params.reason,
+      priceUsdAtVeto: params.token.priceUsd,
+      mcUsdAtVeto: params.token.marketCapUsd,
+      fetchQuote: async (mint, poolAddress) => {
+        const preferred = poolAddress ? new Map([[mint, poolAddress]]) : undefined;
+        const quotes = await fetchLiveTokenPrices([mint], preferred);
+        const live = quotes.get(mint);
+        if (!live || live.priceUsd <= 0) return null;
+        return { priceUsd: live.priceUsd, liquidityUsd: live.liquidityUsd };
+      },
+      onLabeled: (point: VetoPnlTrackingPoint) => {
+        // Journalisation + signal de seuil : dès 50 points étiquetés, la revalidation
+        // de l'assouplissement des seuils est débloquée (à trancher avec @Shadow).
+        const status = summarizeVetoPnlRecords(loadVetoPnlRecords(VETO_PNL_TRACKING_PATH));
+        const thresholdHit = status.labeledCount >= status.threshold && !vetoPnlThresholdAnnounced;
+        if (thresholdHit) {
+          vetoPnlThresholdAnnounced = true;
+        }
+        console.info(
+          `[VetoPnlTracker] ${point.botId} ${point.ticker} ${point.outcomeLabel} (10m: ${point.pnl10mPct >= 0 ? '+' : ''}${point.pnl10mPct}%) — étiquetés: ${status.labeledCount}/${status.threshold}${thresholdHit ? ' → SEUIL ATTEINT, revalidation des seuils débloquée' : ''}`
+        );
+      },
+    },
+  });
+}
+
+function getVetoPnlTrackerStatus() {
+  const records = loadVetoPnlRecords(VETO_PNL_TRACKING_PATH);
+  return { filePath: VETO_PNL_TRACKING_PATH, ...summarizeVetoPnlRecords(records) };
 }
 
 let walletRollingStats = loadWalletRollingStatsFromDisk(WALLET_QUALITY_STATS_PATH);
@@ -2302,6 +2371,7 @@ async function evaluateAiBotCycle(
       if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
     }
     bot.lastDecisionNote = `Pre-Gate VETO $${candidate.ticker}: ${reason}`;
+    trackVetoPnlPoint({ botId: bot.botId, vetoCategory: 'PRE_GATE', reason, token: candidate });
     const cycle = buildArenaSquadReport({
       token: candidate,
       stage: preGate.stage,
@@ -2379,6 +2449,7 @@ async function evaluateAiBotCycle(
       if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
     }
     bot.lastDecisionNote = `Live Guard VETO $${liveCandidate.ticker}: ${postLiveVeto}`;
+    trackVetoPnlPoint({ botId: bot.botId, vetoCategory: 'LIVE_GUARD', reason: postLiveVeto, token: liveCandidate });
     const cycle = buildArenaSquadReport({
       token: liveCandidate,
       stage: finalStage,
@@ -2503,6 +2574,7 @@ async function evaluateAiBotCycle(
     });
     if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
     bot.lastDecisionNote = `VETO $${candidate.ticker}: ${vetoReason}`;
+    trackVetoPnlPoint({ botId: bot.botId, vetoCategory: 'IA_VETO', reason: vetoReason, token: candidate });
     steps.push({
       agentId: 'narrative',
       agentName: `Juge ${BOT_COMPETITORS[bot.botId].shortName}`,
@@ -2524,6 +2596,7 @@ async function evaluateAiBotCycle(
     });
     if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
     bot.lastDecisionNote = `VETO $${candidate.ticker}: ${parsed.reasoning}`;
+    trackVetoPnlPoint({ botId: bot.botId, vetoCategory: 'IA_VETO', reason: vetoReason, token: candidate });
     steps.push({
       agentId: 'narrative',
       agentName: `Juge ${BOT_COMPETITORS[bot.botId].shortName}`,
@@ -2620,6 +2693,7 @@ async function evaluateAiBotCycle(
       });
       if (bot.rejectedTokens.length > 500) bot.rejectedTokens.pop();
       bot.lastDecisionNote = `VETO $${execCandidate.ticker}: ${vetoReason}`;
+      trackVetoPnlPoint({ botId: bot.botId, vetoCategory: 'SIZING_REJECT', reason: vetoReason, token: execCandidate });
       steps.push({
         agentId: 'executor',
         agentName: 'Reserve Floor & AMM Friction',
@@ -3149,6 +3223,18 @@ app.get('/api/state', async (req: Request, res: Response) => {
       };
     })(),
   });
+});
+
+app.get('/api/veto-pnl-tracker', async (_req: Request, res: Response) => {
+  try {
+    const status = getVetoPnlTrackerStatus();
+    res.json({
+      timestamp: new Date().toISOString(),
+      ...status,
+    });
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
 });
 
 app.post('/api/config', (req: Request, res: Response) => {
